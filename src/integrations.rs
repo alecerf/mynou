@@ -2588,7 +2588,7 @@ fn search_candidates_mode(
         window: BTreeMap::new(),
         pack_limit: if pack { PACK_CANDIDATES } else { 0 },
         packs: BTreeMap::new(),
-        configured: config.sources.len(),
+        configured: 0,
         successful: 0,
         pick: choice.candidate.map(str::to_owned),
         picked: None,
@@ -2596,6 +2596,11 @@ fn search_candidates_mode(
     let mut used_sources = Vec::new();
     for source in &config.sources {
         remaining_search_time(deadline)?;
+        // A disabled source is not asked, so it is no failure either.
+        if !source.options.effective_enabled() {
+            continue;
+        }
+        result.configured += 1;
         if let Ok(releases) = source_releases(source, request, deadline) {
             used_sources.push(source);
             result.successful += 1;
@@ -2734,7 +2739,12 @@ pub fn search_report_page_with(
         report.insert("next", Value::Null);
         report.insert("selected_candidate_id", Value::Null);
         let mut indexers = Value::object();
-        indexers.insert("configured", Value::Number(config.sources.len() as f64));
+        let enabled = config
+            .sources
+            .iter()
+            .filter(|source| source.options.effective_enabled())
+            .count();
+        indexers.insert("configured", Value::Number(enabled as f64));
         indexers.insert("successful", Value::Number(0.0));
         indexers.insert("failed", Value::Number(0.0));
         report.insert("indexers", indexers);
