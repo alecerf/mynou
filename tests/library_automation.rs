@@ -957,3 +957,38 @@ fn plex_scans_the_replaced_file_before_an_upgrade_becomes_current() {
     );
     assert_eq!(plex.refreshes.load(Ordering::Relaxed), 3);
 }
+
+#[test]
+fn with_downloads_off_checks_of_a_long_queue_leave_room_for_every_job() {
+    // Parked jobs come back to their place by creation: one back every
+    // minute would stay ahead of newer jobs never checked.
+    let parked = |requests: usize| {
+        let directory = Directory::new();
+        let engine = Engine::open(config(&directory.0, None, HD)).unwrap();
+        let ids: Vec<String> = (0..requests)
+            .map(|n| {
+                let request = movie(&format!("Fixture Movie {n}"));
+                engine.submit(request).unwrap().remove(0).id
+            })
+            .collect();
+        let before = mynou::store::now();
+        assert!(engine.tick().unwrap());
+        let after = mynou::store::now();
+        let mut store = lock(&engine.store).unwrap();
+        let jobs: Vec<_> = ids
+            .iter()
+            .map(|id| store.get(id).unwrap().unwrap())
+            .filter(|job| job.next_attempt_at > 0)
+            .collect();
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        assert_eq!((job.state.as_str(), job.attempts), ("queued", 0));
+        (job.next_attempt_at - before, job.next_attempt_at - after)
+    };
+    // A short queue is checked again within a minute.
+    let (most, least) = parked(3);
+    assert!((least..=most).contains(&60), "{least}..{most}");
+    // With one worker, 120 open jobs get a second each in between.
+    let (most, least) = parked(120);
+    assert!((least..=most).contains(&120), "{least}..{most}");
+}
