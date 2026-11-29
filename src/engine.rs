@@ -1102,6 +1102,17 @@ impl Engine {
         }
     }
 
+    /// Seconds a job waits for its next Plex check while downloads are off.
+    /// The queue serves the oldest jobs first and a waiting job keeps its
+    /// place, so jobs back every minute would stay ahead of newer ones that
+    /// were never checked. The wait leaves the workers time to check every
+    /// open job once, at a second a check, and is never under a minute.
+    fn downloads_off_wait(&self) -> Result<u64> {
+        let active = lock(&self.store)?.counts()?.active;
+        let workers = self.config.workers.max(1) as u64;
+        Ok((active / workers).max(60))
+    }
+
     /// No request is in progress, so a restart interrupts nothing.
     fn idle(&self) -> bool {
         try_lock(&self.store)
@@ -1324,7 +1335,7 @@ impl Engine {
             if job.download_id.is_none() {
                 job.state = "queued".into();
             }
-            job.next_attempt_at = store::now().saturating_add(60);
+            job.next_attempt_at = store::now().saturating_add(self.downloads_off_wait()?);
             return Ok(());
         }
         if crate::irc::routing::selection_from_irc(
