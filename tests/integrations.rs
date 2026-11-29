@@ -338,6 +338,130 @@ fn plex_episode_readiness_requires_matching_show_season_episode_and_part() {
     assert!(integrations::available(&config, &episode).unwrap());
 }
 
+/// One percent-encoded query parameter of a request path, decoded.
+fn parameter(path: &str, name: &str) -> Option<String> {
+    let query = path.split_once('?')?.1;
+    let value = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))?;
+    let mut bytes = Vec::new();
+    let mut rest = value.bytes();
+    while let Some(byte) = rest.next() {
+        if byte == b'%' {
+            let hex = [rest.next()?, rest.next()?];
+            let hex = std::str::from_utf8(&hex).ok()?;
+            bytes.push(u8::from_str_radix(hex, 16).ok()?);
+        } else {
+            bytes.push(byte);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+#[test]
+fn plex_finds_a_title_it_shows_under_another_name_by_its_tmdb_id() {
+    // Plex filters `title` on the titles it shows, here in French, not on
+    // the catalog's. Each item: the text the filter reads, then the item.
+    const FILMS: [(&str, &str); 3] = [
+        (
+            "Opération Portugal 2 : La Vie de château",
+            r#"{"title":"Opération Portugal 2 : La Vie de château","year":2024,"Guid":[{"id":"tmdb://1155840"}],"Media":[{"Part":[{"file":"/plex/portugal.mkv"}]}]}"#,
+        ),
+        (
+            "L'Âge de glace : Les Lois de l'Univers / Ice Age: Collision Course",
+            r#"{"title":"L'Âge de glace : Les Lois de l'Univers","year":2016,"Guid":[{"id":"tmdb://278154"}],"Media":[{"Part":[{"file":"/plex/ice-age.mkv"}]}]}"#,
+        ),
+        (
+            "Colisión",
+            r#"{"title":"Colisión","year":2026,"Guid":[{"id":"tmdb://1571955"}],"Media":[{"Part":[{"file":"/plex/colision.mkv"}]}]}"#,
+        ),
+    ];
+    const SERIES: [(&str, &str); 1] = [(
+        "LOL : Qui rit, sort !",
+        r#"{"title":"LOL : Qui rit, sort !","year":2021,"ratingKey":"7","Guid":[{"id":"tmdb://122228"}]}"#,
+    )];
+    const LEAVES: &str = r#"{"MediaContainer":{"size":1,"Metadata":[{"parentIndex":1,"index":1,"Media":[{"Part":[{"file":"/plex/lol-s01e01.mkv"}]}]}]}}"#;
+    let whole = Arc::new(AtomicUsize::new(0));
+    let listed = whole.clone();
+    let fixture = Fixture::open(move |path, _| {
+        let items: &[(&str, &str)] = if path.starts_with("/library/sections/1/all") {
+            &FILMS
+        } else if path.starts_with("/library/sections/2/all") {
+            &SERIES
+        } else if path.starts_with("/library/metadata/7/allLeaves") {
+            return (200, LEAVES.into());
+        } else {
+            panic!("unexpected path: {path}");
+        };
+        let filter = parameter(path, "title").map(|title| title.to_lowercase());
+        if filter.is_none() {
+            listed.fetch_add(1, Ordering::AcqRel);
+        }
+        let shown: Vec<&str> = items
+            .iter()
+            .filter(|(text, _)| {
+                filter
+                    .as_deref()
+                    .is_none_or(|wanted| text.to_lowercase().contains(wanted))
+            })
+            .map(|(_, item)| *item)
+            .collect();
+        (
+            200,
+            format!(
+                r#"{{"MediaContainer":{{"size":{},"Metadata":[{}]}}}}"#,
+                shown.len(),
+                shown.join(",")
+            ),
+        )
+    });
+    let mut config = config();
+    config.plex.enabled = true;
+    config.plex.url = fixture.url.clone();
+    config.plex.token_override = Some("fixture".into());
+    let film = |title: &str, tmdb_id| Request {
+        title: title.into(),
+        year: 2024,
+        tmdb_id,
+        ..movie()
+    };
+    let episode = |title: &str, number| Request {
+        kind: "episode".into(),
+        title: title.into(),
+        year: 2021,
+        season: 1,
+        episode: number,
+        tmdb_id: Some(122228),
+        ..movie()
+    };
+    let portugal = "Operation Portugal 2 - La vie de chateau";
+
+    // The catalog title finds nothing; the TMDB ID finds the French one.
+    assert!(integrations::available(&config, &film(portugal, Some(1155840))).unwrap());
+    // The title finds another film, which never stands for this one.
+    let collision = Request {
+        year: 2026,
+        ..film("Collision Course", Some(1571955))
+    };
+    assert!(integrations::available(&config, &collision).unwrap());
+    let unknown = Request {
+        tmdb_id: Some(1),
+        ..collision.clone()
+    };
+    assert!(!integrations::available(&config, &unknown).unwrap());
+    let lol = "LOL: Last One Laughing France";
+    assert!(integrations::available(&config, &episode(lol, 1)).unwrap());
+    assert!(!integrations::available(&config, &episode(lol, 2)).unwrap());
+
+    // Without a TMDB ID only the title identifies a film, and a series the
+    // title finds is not read again for a missing episode.
+    let listings = whole.load(Ordering::Acquire);
+    assert!(!integrations::available(&config, &film(portugal, None)).unwrap());
+    let shown = "LOL : Qui rit, sort !";
+    assert!(!integrations::available(&config, &episode(shown, 2)).unwrap());
+    assert_eq!(whole.load(Ordering::Acquire), listings);
+}
+
 #[test]
 fn torznab_network_feed_selects_enclosure_without_including_details_page() {
     let fixture = Fixture::open(|path, _| {
