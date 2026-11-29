@@ -442,10 +442,11 @@ fn rate_limits_and_disabled_sources_reject_without_repeated_network_calls() {
     let c = config::from_json(&v, &d.0).unwrap();
     assert!(integrations::search(&c, &movie()).is_err());
     assert_eq!(p.searches.load(Ordering::Acquire), 1);
-    assert_eq!(
-        health(&c).get("last_error").unwrap().as_str(),
-        Some("disabled")
-    );
+    // A disabled source is skipped before any request, so it records no error.
+    let state = health(&c);
+    assert_eq!(state.get("enabled"), Some(&Value::Bool(false)));
+    assert_eq!(state.get("requests").unwrap().as_str(), Some("0"));
+    assert_eq!(state.get("last_error"), Some(&Value::Null));
 }
 #[test]
 fn numeric_retry_after_stops_immediate_fetches_and_other_sources_remain_available() {
