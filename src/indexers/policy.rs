@@ -70,7 +70,7 @@ impl Options {
     pub(super) fn identity(&self, source: &Source) -> String {
         self.id.clone().unwrap_or_else(|| self.binding(source))
     }
-    pub(super) fn effective_enabled(&self) -> bool {
+    pub(crate) fn effective_enabled(&self) -> bool {
         if self.policy_initialized.load(Ordering::Acquire) {
             self.policy_enabled.load(Ordering::Acquire)
         } else {
@@ -91,6 +91,9 @@ struct Record {
     id: String,
     binding: String,
     enabled: bool,
+    /// The `enabled` setting this policy last applied. Policies stored before
+    /// it was recorded have none.
+    configured: Option<bool>,
     revision: u64,
     action: String,
     at: u64,
@@ -101,13 +104,27 @@ impl Record {
         v.insert("id", self.id.clone());
         v.insert("binding", self.binding.clone());
         v.insert("enabled", self.enabled);
+        if let Some(configured) = self.configured {
+            v.insert("configured", configured);
+        }
         v.insert("revision", self.revision.to_string());
         v.insert("action", self.action.clone());
         v.insert("at", self.at.to_string());
         v
     }
     fn from_json(v: &Value) -> Result<Self> {
-        crate::numbering::only(v, &["id", "binding", "enabled", "revision", "action", "at"])?;
+        crate::numbering::only(
+            v,
+            &[
+                "id",
+                "binding",
+                "enabled",
+                "configured",
+                "revision",
+                "action",
+                "at",
+            ],
+        )?;
         let r = Self {
             id: text(v, "id")?,
             binding: text(v, "binding")?,
@@ -115,6 +132,11 @@ impl Record {
                 .get("enabled")
                 .and_then(Value::as_bool)
                 .ok_or("Indexer policy: invalid enabled")?,
+            configured: match v.get("configured") {
+                None => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => return Err("Indexer policy: invalid configured".into()),
+            },
             revision: num(v, "revision")?,
             action: text(v, "action")?,
             at: num(v, "at")?,
@@ -131,6 +153,41 @@ impl Record {
         }
         Ok(r)
     }
+}
+/// The policy a source's `enabled` setting calls for, when it differs from the
+/// stored one. A new source starts from the setting. Afterwards the setting
+/// wins only when it changed since the policy last applied it, so an operator
+/// pause or enable outlives restarts until the setting itself changes.
+fn settled(stored: Option<&Record>, source: &Source, at: u64) -> Result<Option<Record>> {
+    let wanted = source.options.enabled;
+    let Some(row) = stored else {
+        return Ok(Some(Record {
+            id: source.options.identity(source),
+            binding: source.options.binding(source),
+            enabled: wanted,
+            configured: Some(wanted),
+            revision: 1,
+            action: "initial".into(),
+            at,
+        }));
+    };
+    if row.configured == Some(wanted) {
+        return Ok(None);
+    }
+    // A policy stored before the setting was recorded last applied its own state.
+    let applied = row.configured.unwrap_or(row.enabled);
+    let mut next = row.clone();
+    next.configured = Some(wanted);
+    if applied != wanted && row.enabled != wanted {
+        next.enabled = wanted;
+        next.revision = row
+            .revision
+            .checked_add(1)
+            .ok_or("Indexer policy: revision overflow")?;
+        next.action = if wanted { "enable" } else { "pause" }.into();
+        next.at = at;
+    }
+    Ok(Some(next))
 }
 pub(crate) struct SourceStore {
     storage: storage::Storage,
@@ -178,14 +235,12 @@ impl SourceStore {
         if !self.read_only {
             return self.row(&id);
         }
-        Ok(self.storage.row(&id)?.unwrap_or_else(|| Record {
-            id,
-            binding: source.options.binding(source),
-            enabled: source.options.enabled,
-            revision: 1,
-            action: "initial".into(),
-            at: 0,
-        }))
+        // A read-only engine reports the policy a writable start would apply.
+        let stored = self.storage.row(&id)?;
+        match settled(stored.as_ref(), source, 0)? {
+            Some(row) => Ok(row),
+            None => stored.ok_or_else(|| "Indexer policy: source not configured".into()),
+        }
     }
     pub(crate) fn initialize(&mut self, config: &Config) -> Result<()> {
         self.storage.initialize()?;
@@ -194,16 +249,8 @@ impl SourceStore {
         }
         for source in &config.sources {
             let id = source.options.identity(source);
-            if self.storage.row(&id)?.is_none() {
-                let mut row = Record {
-                    id: id.clone(),
-                    binding: source.options.binding(source),
-                    enabled: source.options.enabled,
-                    revision: 1,
-                    action: "initial".into(),
-                    at: 0,
-                };
-                row.at = store::now();
+            let stored = self.storage.row(&id)?;
+            if let Some(row) = settled(stored.as_ref(), source, store::now())? {
                 self.storage.commit(row)?;
             }
             source.options.publish(&self.row(&id)?);

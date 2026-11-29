@@ -25,6 +25,7 @@ fn record(n: u64) -> Record {
         id: format!("source-{n:057x}"),
         binding: format!("{n:064x}"),
         enabled: n.is_multiple_of(2),
+        configured: None,
         revision: u64::MAX,
         action: "reset_session".into(),
         at: u64::MAX,
@@ -92,6 +93,27 @@ fn point_operations_and_restart_have_a_fixed_request_budget() {
     assert_eq!(storage.row(&changed.id).unwrap(), Some(changed));
     assert_eq!(storage.total().unwrap(), 401);
     assert_eq!(contents(&directory.0), before);
+}
+#[test]
+fn the_applied_setting_round_trips_and_older_records_stay_readable() {
+    let directory = Directory::new();
+    let mut storage = Storage::open(&directory.0, false).unwrap();
+    storage.initialize().unwrap();
+    let older = record(1);
+    let mut current = record(2);
+    current.configured = Some(false);
+    storage.commit(older.clone()).unwrap();
+    storage.commit(current.clone()).unwrap();
+    drop(storage);
+    let mut reader = Storage::open(&directory.0, true).unwrap();
+    assert_eq!(reader.row(&older.id).unwrap(), Some(older.clone()));
+    assert_eq!(reader.row(&current.id).unwrap(), Some(current));
+    let mut stored = older.to_json();
+    assert!(stored.get("configured").is_none());
+    stored.insert("configured", "yes");
+    assert!(Record::from_json(&stored).is_err());
+    stored.insert("configured", crate::json::Value::Null);
+    assert!(Record::from_json(&stored).is_err());
 }
 #[test]
 fn uncertain_control_blocks_all_reads_until_writable_recovery() {

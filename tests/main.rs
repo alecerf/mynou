@@ -71,6 +71,7 @@ mod shared_file_management;
 mod shared_group_management;
 mod shared_group_replacements;
 mod source_policy_inventory;
+mod source_policy_settings;
 mod title_profiles;
 mod torrent_inspection;
 mod torrent_tracker_lifecycle;
