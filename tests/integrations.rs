@@ -721,7 +721,10 @@ fn plex_availability_scans_listings_beyond_the_former_item_limit_one_page_at_a_t
     absent.tmdb_id = Some(7);
     served.store(0, Ordering::Release);
     assert!(!integrations::available(&config, &absent).unwrap());
-    assert_eq!(served.load(Ordering::Acquire), 1001);
+    // No item has its TMDB ID: the title's listing is read, then the whole
+    // section in case Plex shows it under another name. Every item here
+    // carries the request's title, so both reads cover every page.
+    assert_eq!(served.load(Ordering::Acquire), 2002);
     // A match on the first page stops reading at once.
     let mut listing_now = items.lock().unwrap();
     let last = listing_now.pop().unwrap();
