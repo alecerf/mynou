@@ -22,10 +22,12 @@ use std::time::{Duration, Instant};
 type Listings = Arc<Mutex<BTreeMap<String, Vec<Value>>>>;
 
 /// Plex answering every listing route from a fixed list of items; any
-/// other route (a section refresh) gets an empty listing.
+/// other route (a section refresh) gets an empty listing. Once told to, it
+/// filters `title` as Plex does: on the title it shows.
 struct Plex {
     url: String,
     listings: Listings,
+    titles: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -36,8 +38,10 @@ impl Plex {
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let listings = Listings::default();
+        let titles = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
-        let (thread_listings, thread_stopped) = (listings.clone(), stopped.clone());
+        let (thread_listings, thread_titles, thread_stopped) =
+            (listings.clone(), titles.clone(), stopped.clone());
         let thread = thread::spawn(move || {
             while !thread_stopped.load(Ordering::Acquire) {
                 let (mut stream, _) = match listener.accept() {
@@ -65,12 +69,21 @@ impl Plex {
                 let route = header.split_whitespace().nth(1).unwrap();
                 let path = route.split('?').next().unwrap();
                 // Every listing fits in its first page.
-                let items = thread_listings
+                let mut items = thread_listings
                     .lock()
                     .unwrap()
                     .get(path)
                     .cloned()
                     .unwrap_or_default();
+                if thread_titles.load(Ordering::Acquire)
+                    && let Some(wanted) = title_filter(route)
+                {
+                    items.retain(|item| {
+                        item.get("title")
+                            .and_then(Value::as_str)
+                            .is_some_and(|shown| shown.to_lowercase().contains(&wanted))
+                    });
+                }
                 let mut container = Value::object();
                 container.insert("size", Value::Number(items.len() as f64));
                 container.insert("Metadata", Value::Array(items));
@@ -88,9 +101,14 @@ impl Plex {
         Self {
             url,
             listings,
+            titles,
             stopped,
             thread: Some(thread),
         }
+    }
+
+    fn filter_titles(&self) {
+        self.titles.store(true, Ordering::Release);
     }
 
     fn list(&self, route: &str, items: Vec<Value>) {
@@ -128,6 +146,26 @@ impl Drop for Plex {
             std::panic::resume_unwind(error);
         }
     }
+}
+
+/// The lowercased, percent-decoded `title` filter of a listing route.
+fn title_filter(route: &str) -> Option<String> {
+    let (_, query) = route.split_once('?')?;
+    let value = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("title")?.strip_prefix('='))?;
+    let mut bytes = Vec::new();
+    let mut rest = value.bytes();
+    while let Some(byte) = rest.next() {
+        if byte == b'%' {
+            let hex = [rest.next()?, rest.next()?];
+            let hex = std::str::from_utf8(&hex).ok()?;
+            bytes.push(u8::from_str_radix(hex, 16).ok()?);
+        } else {
+            bytes.push(byte);
+        }
+    }
+    Some(String::from_utf8(bytes).ok()?.to_lowercase())
 }
 
 fn media(files: &[&str]) -> Value {
@@ -309,6 +347,43 @@ fn episodes_join_the_season_folder_plex_already_uses() {
     }
     // No second folder for a season the series already has.
     assert_eq!(names(&show), ["Season 2", "Specials"]);
+}
+
+#[test]
+fn an_episode_joins_the_series_plex_shows_under_another_title() {
+    let scratch = Scratch::new();
+    let plex = Plex::open();
+    plex.filter_titles();
+    let cfg = plex.engine_config(&scratch.0.join("engine"));
+    let folder = "LOL - Qui rit, sort ! (2021)";
+    let season = cfg.series_root.join(folder).join("Season 1");
+    fs::create_dir_all(&season).unwrap();
+    // Plex shows the French title; the request carries the catalog's.
+    plex.list(
+        "/library/sections/2/all",
+        vec![item("LOL : Qui rit, sort !", 2021, 122228, "7", &[])],
+    );
+    let played = format!("/plex/tv/{folder}/Season 1/LOL - S01E01.mkv");
+    plex.list("/library/metadata/7/allLeaves", vec![leaf(1, 1, &played)]);
+    let engine = Engine::open(cfg.clone()).unwrap();
+    let mut episode = request(
+        "episode",
+        "LOL: Last One Laughing France",
+        2021,
+        Some(122228),
+    );
+    episode.season = 1;
+    episode.episode = 2;
+    let path = source(&scratch, "lol 1 2.mp4", DEMO);
+    let job = import(&engine, from_path(episode, &path));
+    let imported = Path::new(&job.imports[0]);
+    assert_eq!(
+        imported.parent(),
+        Some(season.as_path()),
+        "{:?}",
+        notes(&job)
+    );
+    assert_eq!(fs::read(imported).unwrap(), DEMO);
 }
 
 #[test]

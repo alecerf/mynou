@@ -3315,16 +3315,6 @@ pub(crate) fn plex_title_files(
             None => path.to_owned(),
         }
     };
-    let url = query(
-        &endpoint(
-            &config.plex.url,
-            &format!("library/sections/{}/all", plex_section(config, request)?),
-        )?,
-        &[
-            ("type", if episode { "2" } else { "1" }.into()),
-            ("title", request.title.clone()),
-        ],
-    )?;
     let mut files = Vec::new();
     let mut collect = |item: &Value, index: usize, season: Option<u32>| -> Result<()> {
         for media in item
@@ -3354,10 +3344,8 @@ pub(crate) fn plex_title_files(
         Ok(())
     };
     let mut items = 0_usize;
-    plex_find_before(&url, &headers, deadline, |item| {
-        if !identity_matches(item, request) {
-            return Ok(false);
-        }
+    let kind = if episode { "2" } else { "1" };
+    plex_identified_before(config, request, kind, &headers, deadline, |item| {
         remaining_search_time(deadline)?;
         let index = items;
         items += 1;
@@ -3441,6 +3429,50 @@ fn absolute_path_components(path: &str) -> Option<Vec<&str>> {
     Some(components)
 }
 
+/// Visits the items of the request's Plex section that carry its identity,
+/// until `visit` returns true. Plex filters `title` on the title it shows, in
+/// its library's language and punctuation, which can differ from the catalog
+/// title. When that listing holds no item with the request's identity and the
+/// request has a TMDB ID, the whole section is read and matched on that ID.
+fn plex_identified_before(
+    config: &Config,
+    request: &Request,
+    kind: &str,
+    headers: &[(String, String)],
+    deadline: Instant,
+    mut visit: impl FnMut(&Value) -> Result<bool>,
+) -> Result<bool> {
+    let section = endpoint(
+        &config.plex.url,
+        &format!("library/sections/{}/all", plex_section(config, request)?),
+    )?;
+    let titled = query(
+        &section,
+        &[("type", kind.into()), ("title", request.title.clone())],
+    )?;
+    let mut identified = false;
+    let found = plex_find_before(&titled, headers, deadline, |item| {
+        if !identity_matches(item, request) {
+            return Ok(false);
+        }
+        identified = true;
+        visit(item)
+    })?;
+    if identified {
+        return Ok(found);
+    }
+    let Some(id) = request.tmdb_id else {
+        return Ok(false);
+    };
+    let whole = query(&section, &[("type", kind.into())])?;
+    plex_find_before(&whole, headers, deadline, |item| {
+        if tmdb_guid(item) != Some(id) {
+            return Ok(false);
+        }
+        visit(item)
+    })
+}
+
 fn plex_available(
     config: &Config,
     request: &Request,
@@ -3456,22 +3488,9 @@ fn plex_available_before(
 ) -> Result<bool> {
     remaining_search_time(deadline)?;
     let headers = plex_headers(config)?;
-    let url = endpoint(
-        &config.plex.url,
-        &format!("library/sections/{}/all", plex_section(config, request)?),
-    )?;
     let episode = request.kind == "episode";
-    let url = query(
-        &url,
-        &[
-            ("type", if episode { "2" } else { "1" }.into()),
-            ("title", request.title.clone()),
-        ],
-    )?;
-    plex_find_before(&url, &headers, deadline, |item| {
-        if !identity_matches(item, request) {
-            return Ok(false);
-        }
+    let kind = if episode { "2" } else { "1" };
+    plex_identified_before(config, request, kind, &headers, deadline, |item| {
         remaining_search_time(deadline)?;
         if !episode {
             return Ok(matches(item));
