@@ -170,7 +170,7 @@ Mac.
 
 | | |
 | --- | --- |
-| **Requests** | Plex watchlists, yours and your Plex friends' through your own Plex connection, or other accounts with their own token; the web interface and an HTTP API. |
+| **Requests** | Plex watchlists, yours and your Plex friends' through your own Plex connection, or other accounts with their own token; the web interface and an HTTP API. Exclusions keep chosen films, series, seasons or episodes from ever being fetched, whoever asks. |
 | **Sources** | RSS, JSON and Torznab indexers with optional authentication, opt-in feed watching for new releases, and opt-in IRC announcement channels, invite-only ones included. |
 | **Release selection** | Quality profiles for films and series on quality, source, language (each title's original language included), size, codec and preferred words, with French versions told apart (VFF, VFQ, VFI, VOSTFR) and previews that explain every decision. |
 | **BitTorrent** | v1, v2 and hybrid torrents, magnets, trackers, DHT and PEX, TCP and uTP peers, pause and resume, priorities, bandwidth limits and seeding policies. |
@@ -390,6 +390,66 @@ import fails with `runtime_mismatch` and both lengths, nothing is written, and
 the release is not picked again for that title. The job's **Files & quality**
 tab, and `import_notes` in the API, say which folder was used and why, and
 whether the length was checked.
+</details>
+
+<details>
+<summary><strong>Can I keep Mynou from ever fetching a title?</strong></summary>
+
+Yes: exclude it. Open a film or a series in **Library** or **New request** and
+choose **Exclude this film** or **Exclude this series**; a series page also
+excludes the selected season, and each episode has its own button. The same
+button lifts the exclusion. **Library → Exclusions** lists everything excluded
+and how many of your friends' requests each exclusion holds back.
+
+An exclusion wins over every way a title arrives: your requests and your
+friends' watchlists, followed series, monitored films, searches, feeds, IRC
+announces, season packs and upgrades. Excluding a series covers all its
+seasons and episodes, future ones included, and excluding a season covers its
+episodes. A request of an excluded title is refused (HTTP 409, "Excluded: …").
+A friend's request stays recorded with the state `excluded` in
+`GET /api/requesters/{id}` and starts nothing.
+
+Excluding never deletes, moves or stops sharing anything. A request that has
+not started yet is cancelled. One that is already downloading keeps its
+torrent, which goes on seeding, but its files are never added to the library.
+A file already in the library stays, and Mynou no longer upgrades it. A
+season pack still serves the season's other episodes: Mynou downloads only the
+files of episodes that are not excluded. A pack whose episodes are all
+excluded, or a file that holds several episodes one of which is excluded, is
+refused.
+
+Lifting an exclusion brings back what was asked, without asking again:
+requests the exclusion cancelled are queued again, and friends' requests that
+waited start on the next pass.
+
+Through the API, `POST /api/exclusions/control` takes up to 200 items:
+
+```json
+{"action": "add", "items": [
+  {"kind": "movie", "tmdb_id": 101},
+  {"kind": "series", "tmdb_id": 202},
+  {"kind": "season", "tmdb_id": 303, "season": 2},
+  {"kind": "episode", "tmdb_id": 303, "season": 1, "episode": 3, "title": "Some Series"}
+]}
+```
+
+`kind` is `movie`, `series`, `season` or `episode`, and `tmdb_id` is the TMDB
+identity of the film or the series. A season takes `season` (0 for
+specials), and an episode takes `season` and `episode`. An item may also give
+the `title` and `year` to show; without them, Mynou uses what it already knows
+of the title. `{"action": "remove", "items": […]}` lifts exclusions. The
+answer gives each item's `result` (`added`, `unchanged`, `removed` or
+`absent`) and `requests`: how many were `cancelled`, `held` (downloading, kept
+but never added), `restored` or `deferred` to the next pass because they were
+being worked on. `GET /api/exclusions` lists exclusions with their `label`
+and the `requests` and `requesters` they hold back, `limit` at a time (1 to
+200, 100 by default), with `after` set to the previous page's `next`. Add
+`kind` and `tmdb_id` to list one film's, or one series' with its seasons and
+episodes.
+
+An exclusion is not the same as an unmonitored episode of a followed series:
+an unmonitored episode is only left out of automatic requests, while an
+excluded one is never fetched, even when you ask for it.
 </details>
 
 <details>
