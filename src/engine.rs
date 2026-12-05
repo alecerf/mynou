@@ -642,7 +642,18 @@ impl Engine {
     }
 
     pub fn transfer_page(&self, id: &str, after: Option<&str>, limit: usize) -> Result<Value> {
-        let mut value = self.native_client()?.transfer(id)?;
+        let value = self.native_client()?.transfer(id)?;
+        self.with_requests(value, id, after, limit)
+    }
+
+    /// A transfer's status with a page of the requests it serves.
+    fn with_requests(
+        &self,
+        mut value: Value,
+        id: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Value> {
         let (jobs, next) = lock(&self.store)?.transfer_jobs_page(id, after, limit)?;
         let requests = jobs
             .into_iter()
@@ -739,8 +750,10 @@ impl Engine {
                 cancelled += 1;
             }
         }
-        client.remove(id, delete_files)?;
-        let mut value = self.transfer(id)?;
+        // The status comes from the removal itself: once idle, the transfer
+        // is forgotten, so reading it afterwards could find it gone.
+        let removing = client.remove(id, delete_files)?;
+        let mut value = self.with_requests(removing, id, None, 200)?;
         value.insert("cancelled_requests", cancelled);
         Ok(value)
     }
