@@ -380,8 +380,7 @@ impl Source {
     }
     /// Every configured announcer.
     pub(crate) fn senders(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.sender.as_str())
-            .chain(self.other_senders.iter().map(String::as_str))
+        std::iter::once(self.sender.as_str()).chain(self.other_senders.iter().map(String::as_str))
     }
     /// Whether a message prefix is a configured announcer: an exact
     /// `nick!user@host`, or any prefix with a configured bare nickname.
