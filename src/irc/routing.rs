@@ -886,6 +886,7 @@ impl Engine {
                     "waiting_for_admitted_job"
                 }
                 "IRC: acquisition has no admitted demand" => "admission_required",
+                "IRC: admitted request is excluded" => "excluded",
                 "IRC: selected requester has no compatible admitted demand" => "requester_mismatch",
                 "IRC: request acquisition has no committed origin" => "requester_mismatch",
                 "IRC: claim differs from the admitted canonical title or source labels" => {
@@ -926,6 +927,10 @@ impl Engine {
                 self.title_binding(r)
             })?
         };
+        // Exclusion wins over an announcement, as over any other release.
+        if self.excluded_job(&job)? {
+            return Err("IRC: admitted request is excluded".into());
+        }
         let source = self.config.irc.source(&record.source_id)?;
         drop(self.source_publication(source.protection)?);
         let deadline = Instant::now() + Duration::from_secs(10);

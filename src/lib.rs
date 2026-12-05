@@ -10,6 +10,7 @@ pub mod date;
 #[allow(unsafe_code)]
 pub mod disk;
 pub mod engine;
+pub mod exclusions;
 pub mod gzip;
 pub mod indexers;
 pub mod integrations;

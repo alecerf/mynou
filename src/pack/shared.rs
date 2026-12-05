@@ -331,6 +331,8 @@ impl Engine {
                     "Shared owners require known catalog identities and already aired dates".into(),
                 );
             }
+            // One file holds every owner: none of them may be excluded.
+            self.refuse_excluded(&initial.episode_request(episode))?;
         }
         // Metadata-only I/O precedes both storage locks. No transfer or payload is scheduled.
         let metadata = inspect_metadata(&*self.torrent_network, &query.source_url, deadline)?;

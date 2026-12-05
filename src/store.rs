@@ -3127,6 +3127,32 @@ impl Store {
         })
     }
 
+    /// Cancels a request an exclusion covers, as `cancel` does, keeping
+    /// `note` as its last error so that lifting the exclusion finds it again.
+    /// A request that is ready, cancelled, being worked on, or that already
+    /// drives a transfer is left as it is: `None`.
+    pub(crate) fn exclude(&mut self, id: &str, note: &str) -> Result<Option<Job>> {
+        self.mutate(|db| {
+            let Some(mut job) = db.get(id)? else {
+                return Ok(None);
+            };
+            let at = now();
+            if matches!(job.state.as_str(), "ready" | "cancelled")
+                || crate::exclusions::holds_transfer(&job)
+                || (job.lease_id.is_some() && job.lease_until > at)
+            {
+                return Ok(None);
+            }
+            job.state = "cancelled".to_owned();
+            job.lease_id = None;
+            job.lease_until = 0;
+            job.last_error = Some(note.to_owned());
+            job.updated_at = at;
+            db.commit_jobs(vec![job.clone()], "request excluded")?;
+            Ok(Some(job))
+        })
+    }
+
     pub fn retry(&mut self, id: &str) -> Result<Job> {
         self.mutate(|db| {
             let mut job = db.get(id)?.ok_or_else(|| "unknown job".to_owned())?;

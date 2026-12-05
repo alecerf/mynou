@@ -713,6 +713,8 @@ impl Engine {
         let mut settled = 0;
         // Seasons offered their packs in this window.
         let mut seasons = BTreeSet::new();
+        // An excluded request takes no release from a feed.
+        let excluded = self.exclusion_set()?;
         for job in &page.jobs {
             if tally.routed as usize + tally.upgrades as usize >= MAX_ROUTES_PER_POLL
                 || Instant::now() >= deadline
@@ -720,7 +722,7 @@ impl Engine {
             {
                 break;
             }
-            let eligible = if progress.library || !routable(job) {
+            let eligible = if progress.library || !routable(job) || excluded.job(job).is_some() {
                 false
             } else {
                 let requesters = lock(&self.requester_store)?;
@@ -880,6 +882,10 @@ impl Engine {
         seasons: &mut BTreeSet<(String, u32)>,
         timing: (Instant, bool),
     ) -> Result<Attach> {
+        // An excluded title keeps the file it has: no upgrade, no pack.
+        if self.excluded_job(job)? {
+            return Ok(Attach::Changed);
+        }
         // Most of a large library is not in a given feed: a title no
         // entry names is passed over without a lock.
         if crate::library::offered(job, fresh) {

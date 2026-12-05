@@ -330,6 +330,9 @@ impl Engine {
     ) -> Result<(Record, Vec<Job>)> {
         let mut submitted = Vec::new();
         let mut pack_errors = Vec::new();
+        // Excluded seasons and episodes are neither counted for a pack nor
+        // requested; a series exclusion leaves nothing to request.
+        let excluded = self.exclusion_set()?;
         // A pack search reads indexers and torrent metadata from peers: not
         // while downloads are off.
         let pack_plan = if self.config.series_packs_enabled && self.config.downloads_enabled {
@@ -348,14 +351,15 @@ impl Engine {
             let today = date::today();
             let mut seasons = BTreeMap::<u32, usize>::new();
             for episode in &record.plan.episodes {
+                let request = record.episode_request(episode);
                 if record.episode_monitored(episode)
                     && episode.catalog_id.is_some()
                     && episode
                         .air_date
                         .as_deref()
                         .is_some_and(|day| day <= today.as_str())
-                    && !lock(&self.store)?
-                        .media_exists(&record.episode_request(episode).media_key())?
+                    && excluded.covering(&request).is_none()
+                    && !lock(&self.store)?.media_exists(&request.media_key())?
                 {
                     *seasons.entry(episode.season).or_default() += 1;
                 }
@@ -453,7 +457,9 @@ impl Engine {
                     .is_some_and(|date| date <= today.as_str())
             {
                 let request = record.episode_request(episode);
-                if !jobs.media_exists(&request.media_key())? {
+                if excluded.covering(&request).is_none()
+                    && !jobs.media_exists(&request.media_key())?
+                {
                     candidates.push((episode.air_date.clone(), request));
                 }
             }

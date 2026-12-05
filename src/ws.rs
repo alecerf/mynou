@@ -282,8 +282,10 @@ fn call(engine: &Arc<Engine>, route: Route, message: &Value) -> String {
     if method == "GET" && !body.is_empty() {
         return reply(&id, 400, &failure("GET calls have no body"));
     }
-    let (status, value) = route(engine, method, path, &body)
-        .unwrap_or_else(|e| (400, json::parse(&failure(&e)).unwrap_or(Value::Null)));
+    let (status, value) = route(engine, method, path, &body).unwrap_or_else(|e| {
+        let status = crate::exclusions::status(&e);
+        (status, json::parse(&failure(&e)).unwrap_or(Value::Null))
+    });
     reply(&id, status, &json::stringify(&value))
 }
 

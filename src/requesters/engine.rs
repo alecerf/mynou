@@ -137,6 +137,19 @@ fn public_account(
     Ok(value)
 }
 
+/// A demand as the API shows it: `excluded` while an exclusion covers it,
+/// with that exclusion. The stored state is kept for when it is lifted.
+fn public_demand(demand: &Demand, excluded: &crate::exclusions::Set) -> Value {
+    let mut value = demand.to_json();
+    if demand.state != "removed"
+        && let Some(exclusion) = excluded.covering(&demand.request)
+    {
+        value.insert("state", "excluded");
+        value.insert("exclusion", exclusion.scope.to_json());
+    }
+    value
+}
+
 fn requester_value(
     ledger: &super::RequesterStore,
     id: &str,
@@ -144,6 +157,7 @@ fn requester_value(
     next: Option<crate::inventory::Key>,
     limit: usize,
     config: &crate::config::Config,
+    excluded: &crate::exclusions::Set,
 ) -> Result<Value> {
     if !valid_id(id) || limit == 0 || limit > 200 {
         return Err("Requester: invalid account or page bounds".into());
@@ -162,7 +176,12 @@ fn requester_value(
     value.insert("sequence", ledger.sequence()?.to_string());
     value.insert(
         "demands",
-        Value::Array(demands.iter().map(Demand::to_json).collect()),
+        Value::Array(
+            demands
+                .iter()
+                .map(|demand| public_demand(demand, excluded))
+                .collect(),
+        ),
     );
     Ok(value)
 }
@@ -240,10 +259,11 @@ impl Engine {
         if !valid_id(id) || limit == 0 || limit > 200 {
             return Err("Requester: invalid account or page bounds".into());
         }
+        let excluded = self.exclusion_set()?;
         let ledger = lock(&self.requester_store)?;
         let after = after.map(super::decode_cursor).transpose()?;
         let (page, next) = ledger.account_page(id, after, limit)?;
-        requester_value(&ledger, id, page, next, limit, &self.config)
+        requester_value(&ledger, id, page, next, limit, &self.config, &excluded)
     }
     pub fn requester_control(&self, id: &str, query: &ControlRequest) -> Result<Value> {
         query.validate()?;
@@ -300,6 +320,10 @@ impl Engine {
                         return Err(
                             "Requester: retry requires retained admitted acquisition".into()
                         );
+                    }
+                    // Exclusion wins: lifting it brings the request back.
+                    if let Some(exclusion) = self.excluded(&d.request)? {
+                        return Err(crate::exclusions::refusal(&exclusion));
                     }
                     let job = jobs
                         .get(d.job_id.as_deref().ok_or("Requester: missing job")?)?
@@ -400,12 +424,13 @@ impl Engine {
                 .map_or_else(|| record.policy.to_json(), Policy::to_json),
         );
         if let Some(demand) = &query.demand_id {
+            let excluded = self.exclusion_set()?;
             result.insert(
                 "demand",
                 ledger
                     .demand(demand)?
                     .as_ref()
-                    .map_or(Value::Null, Demand::to_json),
+                    .map_or(Value::Null, |demand| public_demand(demand, &excluded)),
             );
         }
         Ok(result)
@@ -419,6 +444,7 @@ impl Engine {
         jobs: &mut Store,
     ) -> Result<()> {
         let now = store::now();
+        let excluded = self.exclusion_set()?;
         let mut patch = ledger.state.clone();
         let mut planned = BTreeMap::new();
         let mut admitted = Vec::new();
@@ -445,6 +471,11 @@ impl Engine {
                     .get(&demand.account_id)
                     .ok_or("Requester: missing demand account")?;
                 if !record.policy.enabled || !super::admits(&self.config, &*ledger, record) {
+                    continue;
+                }
+                // An excluded demand keeps its place and starts nothing; once
+                // the exclusion is lifted, a later pass admits it as it is.
+                if excluded.covering(&demand.request).is_some() {
                     continue;
                 }
                 if demand.revision != record.revision && demand.admitted_at.is_none() {
@@ -632,8 +663,12 @@ impl Engine {
     }
     pub(crate) fn claim_requester_job(&self) -> Result<Option<Job>> {
         let ledger = lock(&self.requester_store)?;
+        let excluded = self.exclusion_set()?;
         lock(&self.store)?.claim_filtered(store::now(), self.config.lease_duration_secs, |job| {
-            Ok(interest(&*ledger, job, &self.config)?
+            // An excluded request is held where it is: never searched,
+            // downloaded further by its worker, or imported.
+            Ok(excluded.job(job).is_none()
+                && interest(&*ledger, job, &self.config)?
                 && !crate::irc::routing::waits_for_candidate(
                     &self.config,
                     job,

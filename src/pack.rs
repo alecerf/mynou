@@ -188,12 +188,28 @@ impl Engine {
             request.validate()?;
             requests.push((request, mapping.file_path.clone()));
         }
+        // An excluded episode is left out of the pack: its file is never
+        // imported, and the pack still serves the other episodes.
+        let excluded = self.exclusion_set()?;
+        let mut held = Vec::new();
+        requests.retain(|(request, _)| match excluded.covering(request) {
+            Some(exclusion) => {
+                held.push((request.season, request.episode, exclusion.clone()));
+                false
+            }
+            None => true,
+        });
+        if requests.is_empty()
+            && let Some((_, _, exclusion)) = held.first()
+        {
+            return Err(crate::exclusions::refusal(exclusion));
+        }
         let mut store = lock(&self.store)?;
         if let Some(origin) = origin {
             origin.validate()?;
             if origin.series_id != id
                 || origin.series_revision != record.revision
-                || automatic::capture_scope(&record, &mut store, origin.season)?.id
+                || automatic::capture_scope(&record, &mut store, origin.season, &excluded)?.id
                     != origin.scope_id
             {
                 return Err("Pack catalog or request scope changed; acquisition discarded".into());
@@ -239,6 +255,15 @@ impl Engine {
         value.insert("submitted", submitted);
         value.insert("reused", jobs.len() as u32 - submitted);
         value.insert("jobs", Value::Array(jobs));
+        let mut rows = Vec::with_capacity(held.len());
+        for (season, episode, exclusion) in &held {
+            let mut row = Value::object();
+            row.insert("season", *season);
+            row.insert("episode", *episode);
+            row.insert("exclusion", exclusion.scope.to_json());
+            rows.push(row);
+        }
+        value.insert("excluded", Value::Array(rows));
         Ok(value)
     }
 }
