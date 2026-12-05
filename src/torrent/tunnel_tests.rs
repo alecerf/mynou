@@ -1,7 +1,7 @@
 //! Real torrent protocol paths over two native WireGuard owners. No host peer,
 //! tracker, DNS service or HTTP server is bound by these fixtures.
 use super::*;
-use crate::{bencode, config, engine::Engine, tunnel_http::tests::Pair};
+use crate::{bencode, config, engine::Engine, store::GatedOutput, tunnel_http::tests::Pair};
 use std::io;
 
 /// Also invoked explicitly by the macOS observer runner with interception active.
@@ -329,7 +329,7 @@ fn https_torrent_tracker_authenticates_the_host_over_the_native_tunnel() {
             .args(["--exact", "torrent::tunnel_tests::https_torrent_tracker_authenticates_the_host_over_the_native_tunnel", "--nocapture"])
             .env(CHILD, "1")
             .env("MYNOU_CA_FILE", Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pki/fixtures/rsa-root.pem"))
-            .output().unwrap();
+            .gated_output().unwrap();
         assert!(
             output.status.success(),
             "{}{}",
