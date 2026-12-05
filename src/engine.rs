@@ -1176,7 +1176,21 @@ impl Engine {
         let wanted = result.as_ref().err().and_then(|error| {
             crate::wanted::unfulfilled(error).filter(|_| crate::wanted::searchable(&job))
         });
-        if let (Err(error), Some(reason)) = (&result, wanted) {
+        if let Err(error) = &result
+            && crate::disk::waits(error)
+        {
+            // A disk short of space is no fault of the request: it spends no
+            // attempt, and looks for room again a few minutes later.
+            job.state = "queued".into();
+            job.next_attempt_at = store::now().saturating_add(crate::disk::RETRY_SECS);
+            job.last_error = Some(error.clone());
+            crate::warn!(
+                "{}: {error}; trying again in {} min [job {}]",
+                job.request.title,
+                crate::disk::RETRY_SECS / 60,
+                job.id
+            );
+        } else if let (Err(error), Some(reason)) = (&result, wanted) {
             // No release yet, or no indexer to ask: wanted, not failed, and
             // no attempt spent. The wanted search tries again later.
             crate::wanted::settle(&mut job, reason, &self.config.wanted, store::now());
@@ -1617,6 +1631,12 @@ impl Engine {
         } else {
             &config.movies_root
         };
+        // The copy must leave the free space the setting keeps on the disk.
+        let size = std::fs::metadata(source).map_or(0, |file| file.len());
+        let minimum = config.downloads.min_free_bytes;
+        if let Some(reason) = crate::disk::short(root, size, minimum, "in the library") {
+            return Err(reason);
+        }
         self.import_version(&config, source, root, job, &available, active)?;
         job.progress = 1.0;
         job.state = "imported".into();

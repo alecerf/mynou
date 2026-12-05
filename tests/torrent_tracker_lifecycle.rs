@@ -34,6 +34,7 @@ fn config(root: &std::path::Path, seed: bool) -> DownloadConfig {
         max_active: 2,
         max_seeding: 0,
         max_peers: 4,
+        min_free_bytes: 0,
     }
 }
 fn wait(mut predicate: impl FnMut() -> bool) {

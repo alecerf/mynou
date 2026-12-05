@@ -156,6 +156,7 @@ fn download_config(root: &Path, seed: bool, max_active: usize, max_peers: usize)
         max_active,
         max_seeding: 0,
         max_peers,
+        min_free_bytes: 0,
     }
 }
 

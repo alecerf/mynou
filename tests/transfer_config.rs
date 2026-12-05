@@ -21,6 +21,31 @@ fn configured(field: &str, setting: Value) -> Value {
     value
 }
 
+fn kept_free(value: &Value) -> Result<u64, String> {
+    config::from_json(value, Path::new("."))
+        .map(|configuration| configuration.downloads.min_free_bytes)
+}
+
+#[test]
+fn free_space_kept_defaults_to_a_hundred_megabytes_and_is_bounded() {
+    let value = config::default_json();
+    let downloads = value.get("downloads").unwrap();
+    let default = downloads.get("min_free_bytes").unwrap().as_u64();
+    assert_eq!(default, Some(100_000_000));
+    let mut legacy = config::default_json();
+    let Value::Object(fields) = legacy.get_mut("downloads").unwrap() else {
+        panic!("downloads object");
+    };
+    fields.remove("min_free_bytes");
+    assert_eq!(kept_free(&legacy), Ok(100_000_000));
+    let none = configured("min_free_bytes", 0_u32.into());
+    assert_eq!(kept_free(&none), Ok(0));
+    let petabytes = configured("min_free_bytes", Value::Number(2e15));
+    assert!(kept_free(&petabytes).is_err());
+    let text = configured("min_free_bytes", "10".into());
+    assert!(kept_free(&text).is_err());
+}
+
 fn policy(value: &Value) -> TransferPolicy {
     config::from_json(value, Path::new("."))
         .unwrap()

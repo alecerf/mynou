@@ -559,6 +559,7 @@ impl Seeder {
             max_active: 1,
             max_seeding: 0,
             max_peers: 4,
+            min_free_bytes: 0,
         })
         .unwrap();
         client.ensure(metadata.to_str().unwrap()).unwrap();
@@ -956,6 +957,41 @@ fn plex_scans_the_replaced_file_before_an_upgrade_becomes_current() {
         include_bytes!("fixtures/demo.mp4")
     );
     assert_eq!(plex.refreshes.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn an_import_short_of_disk_space_waits_without_spending_an_attempt() {
+    let directory = Directory::new();
+    let mut settings = config(&directory.0, None, HD);
+    // More free space to keep than any disk has: the copy must wait.
+    settings.downloads.min_free_bytes = u64::MAX;
+    let library = settings.movies_root.clone();
+    let engine = Engine::open(settings).unwrap();
+    let source = directory.0.join("film.mp4");
+    let demo = include_bytes!("fixtures/demo.mp4");
+    fs::write(&source, demo).unwrap();
+    let mut request = movie("Fixture Movie");
+    request.source_path = Some(source.to_str().unwrap().into());
+    let id = engine.submit(request).unwrap().remove(0).id;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let job = loop {
+        engine.tick().unwrap();
+        let job = lock(&engine.store).unwrap().get(&id).unwrap().unwrap();
+        if job.last_error.is_some() || Instant::now() > deadline {
+            break job;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    let error = job.last_error.clone().unwrap_or_default();
+    assert!(error.starts_with("Waiting for disk space"), "{error}");
+    assert!(error.contains("free in the library"), "{error}");
+    // Not failed, though one attempt is all this configuration allows.
+    assert_eq!(job.state, "queued");
+    assert_eq!(job.attempts, 0);
+    assert!(job.next_attempt_at > 0);
+    assert!(job.imports.is_empty());
+    assert!(!library.join("Fixture Movie (2024)").exists());
+    assert!(source.exists());
 }
 
 #[test]

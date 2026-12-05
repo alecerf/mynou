@@ -916,6 +916,7 @@ mod tests {
                 max_active: 1,
                 max_seeding: 0,
                 max_peers: 1,
+                min_free_bytes: 0,
             };
             mkdir_private(&config.state_dir).unwrap();
             mkdir_private(&config.data_dir).unwrap();
@@ -1210,6 +1211,7 @@ mod growth_report {
             max_active: 1,
             max_seeding: 0,
             max_peers: 1,
+            min_free_bytes: 0,
         };
         mkdir_private(&config.state_dir).unwrap();
         mkdir_private(&config.data_dir).unwrap();

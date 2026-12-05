@@ -24,6 +24,7 @@ fn main() -> Result<(), String> {
         max_active: 2,
         max_seeding: 0,
         max_peers: 4,
+        min_free_bytes: 0,
     };
     let policy = TransferPolicy {
         download_limit_bps: args[5].parse().map_err(|_| "invalid rate")?,

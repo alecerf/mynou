@@ -5,6 +5,10 @@ pub mod bencode;
 pub mod config;
 pub mod crypto;
 pub mod date;
+// Reads free disk space with `fstatfs`, which the standard library lacks:
+// the one exception to `unsafe_code` besides the SHA instructions.
+#[allow(unsafe_code)]
+pub mod disk;
 pub mod engine;
 pub mod gzip;
 pub mod indexers;

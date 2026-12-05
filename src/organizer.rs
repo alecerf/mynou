@@ -1309,6 +1309,16 @@ pub(crate) fn import_placed(
     import_destination(source, library, destination, replaced, active, copy_source)
 }
 
+/// A failed copy into the library: on a full disk the import waits for room
+/// instead of failing.
+fn copy_error(error: &std::io::Error) -> String {
+    if crate::disk::full(error) {
+        crate::disk::full_message("of the library", error)
+    } else {
+        format!("cannot copy media: {error}")
+    }
+}
+
 /// Removes `.mynou-*.tmp` regular files that an interrupted import left in
 /// `directory`. The caller holds the library import lock, so no live import can
 /// own one. Best effort: a failure here must not fail the import.
@@ -1431,7 +1441,7 @@ fn import_destination(
                 owns_temporary = true;
                 // `fs::copy` clones with `fclonefileat` on macOS.
                 fs::copy(source, &temporary)
-                    .map_err(|error| format!("cannot copy media: {error}"))?;
+                    .map_err(|error| copy_error(&error))?;
                 fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
                     .map_err(|error| error.to_string())?;
                 // The path still names the file that was opened and checked,
@@ -1478,7 +1488,7 @@ fn import_destination(
                     hasher.update(&buffer[..count]);
                     output
                         .write_all(&buffer[..count])
-                        .map_err(|error| format!("cannot copy media: {error}"))?;
+                        .map_err(|error| copy_error(&error))?;
                     copied = copied
                         .checked_add(count as u64)
                         .ok_or_else(|| "media too large".to_owned())?;
@@ -1489,7 +1499,7 @@ fn import_destination(
                 output
                     .flush()
                     .and_then(|_| output.sync_all())
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| copy_error(&error))?;
                 drop(output);
                 if fingerprint(&input)? != before {
                     return Err("source changed during copying".to_owned());
@@ -2231,5 +2241,14 @@ mod tests {
         );
         let short = check_runtime(&episode("Show", 1, 1), Some(20.0 * 60.0), Ok(45)).unwrap_err();
         assert!(short.contains("the episode runs 45 min"), "{short}");
+    }
+
+    #[test]
+    fn a_copy_that_finds_the_library_disk_full_waits_for_room() {
+        let full = copy_error(&std::io::Error::from_raw_os_error(28));
+        assert!(crate::disk::waits(&full), "{full}");
+        assert!(full.contains("the disk of the library is full"), "{full}");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(copy_error(&denied).starts_with("cannot copy media: "));
     }
 }

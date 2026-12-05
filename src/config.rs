@@ -240,6 +240,11 @@ pub struct Config {
 
 /// What a cross-seed may download by default: 50 MB of extras.
 const CROSS_SEED_MISSING_BYTES: u64 = 50_000_000;
+/// Free space kept by default on every disk Mynou writes media to: 100 MB,
+/// the default of Radarr and Sonarr.
+const MIN_FREE_BYTES: u64 = 100_000_000;
+/// The largest free space to keep that the setting accepts: 1 PB.
+const MAX_FREE_BYTES: u64 = 1_000_000_000_000_000;
 
 fn object(items: Vec<(&str, Value)>) -> Value {
     Value::Object(items.into_iter().map(|(k, v)| (k.into(), v)).collect())
@@ -301,6 +306,7 @@ pub fn default_json() -> Value {
                 ("seed_ratio_milli", Value::Null),
                 ("seed_time_secs", Value::Null),
                 ("cross_seed_missing_bytes", n(CROSS_SEED_MISSING_BYTES)),
+                ("min_free_bytes", n(MIN_FREE_BYTES)),
             ]),
         ),
         (
@@ -772,6 +778,7 @@ pub fn from_json(v: &Value, base: &Path) -> Result<Config> {
             max_active,
             max_seeding: number(d, "max_seeding", 0, u32::MAX as u64)? as usize,
             max_peers,
+            min_free_bytes: number(d, "min_free_bytes", MIN_FREE_BYTES, MAX_FREE_BYTES)?,
         },
         download_policy: download_policy(d)?,
         downloads_enabled: boolean(d, "enabled", true)?,
