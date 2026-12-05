@@ -8,11 +8,12 @@ use crate::{
     engine::{Engine, lock, try_lock},
     integrations::{self, FeedEntry, WatchCandidate},
     json::Value,
+    pack::FeedPack,
     requesters::engine::interest,
     store::{self, Job, RecordedRelease},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, atomic::Ordering},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -99,6 +100,8 @@ enum Attach {
     Unverified,
     Changed,
     Upgraded,
+    /// Upgrades of this many episodes from one season pack.
+    Packed(u32),
     Revoked,
     Retry,
 }
@@ -504,6 +507,8 @@ impl Engine {
             )?
         };
         let mut settled = 0;
+        // Seasons offered their packs in this window.
+        let mut seasons = BTreeSet::new();
         for job in &page.jobs {
             if tally.routed as usize + tally.upgrades as usize >= MAX_ROUTES_PER_POLL
                 || Instant::now() >= deadline
@@ -517,12 +522,17 @@ impl Engine {
                 let requesters = lock(&self.requester_store)?;
                 interest(&*requesters, job, &self.config)?
             };
-            // Most of a large library is not in a given feed: a title no
-            // entry names is passed over without a lock.
-            let action = if progress.library && crate::library::offered(job, &fresh) {
-                self.attach_upgrade(source, header.policy_revision, job, &fresh)?
-            } else if progress.library {
-                Attach::Changed
+            let action = if progress.library {
+                // A season pack is read only at the start of a window.
+                let timing = (deadline, tally.examined == 0);
+                self.library_offer(
+                    source,
+                    header.policy_revision,
+                    job,
+                    &fresh,
+                    &mut seasons,
+                    timing,
+                )?
             } else if eligible {
                 let config = self.configuration_for(job)?;
                 match best(
@@ -557,12 +567,16 @@ impl Engine {
                 }
                 Attach::Routed => tally.routed += 1,
                 Attach::Upgraded => tally.upgrades += 1,
+                Attach::Packed(count) => tally.upgrades += count,
                 Attach::Available => tally.available += 1,
                 Attach::Changed => tally.changed += 1,
             }
             progress.after = Some(format!("{:016x}{}", job.created_at, job.id));
             settled += 1;
-            if matches!(action, Attach::Routed | Attach::Upgraded) {
+            if matches!(
+                action,
+                Attach::Routed | Attach::Upgraded | Attach::Packed(_)
+            ) {
                 if !lock(&self.feed_store)?.checkpoint(&durable, Some(&progress))? {
                     tally.pending = false;
                     return Ok(());
@@ -649,6 +663,37 @@ impl Engine {
         });
         jobs.update(next)?;
         Ok(Attach::Routed)
+    }
+
+    /// Offers a feed's new entries to the library title `job`: a release of
+    /// the title itself, else, with series packs on, a pack of its season.
+    fn library_offer(
+        &self,
+        source: &Source,
+        policy_revision: u64,
+        job: &Job,
+        fresh: &[&FeedEntry],
+        seasons: &mut BTreeSet<(String, u32)>,
+        timing: (Instant, bool),
+    ) -> Result<Attach> {
+        // Most of a large library is not in a given feed: a title no
+        // entry names is passed over without a lock.
+        if crate::library::offered(job, fresh) {
+            let action = self.attach_upgrade(source, policy_revision, job, fresh)?;
+            if !matches!(action, Attach::Changed) {
+                return Ok(action);
+            }
+        }
+        if !self.config.series_packs_enabled {
+            return Ok(Attach::Changed);
+        }
+        let pack = self.feed_season_pack(source, policy_revision, job, fresh, seasons, timing)?;
+        Ok(match pack {
+            FeedPack::Skipped | FeedPack::Queued(0) => Attach::Changed,
+            FeedPack::Queued(count) => Attach::Packed(count),
+            FeedPack::Later => Attach::Retry,
+            FeedPack::Revoked => Attach::Revoked,
+        })
     }
 
     fn attach_upgrade(

@@ -4091,14 +4091,45 @@ pub(crate) fn assess_feed_entry(
     {
         return None;
     }
-    let (profile_name, profile) = config.selection.profile(&request.kind).ok()?;
+    watch_candidate(config, request, entry, source, None)
+}
+
+/// [`assess_feed_entry`] for a season pack: `request` is the series with
+/// the season, whose catalog counts `episodes`, judged with the episode
+/// profile as a pack search judges it.
+pub(crate) fn assess_feed_pack(
+    config: &Config,
+    request: &Request,
+    entry: &FeedEntry,
+    source: &Source,
+    episodes: u32,
+) -> Option<WatchCandidate> {
+    if request.kind != "series" || request.source_path.is_some() || request.source_url.is_some() {
+        return None;
+    }
+    watch_candidate(config, request, entry, source, Some(Some(episodes)))
+}
+
+fn watch_candidate(
+    config: &Config,
+    request: &Request,
+    entry: &FeedEntry,
+    source: &Source,
+    pack_episodes: Option<Option<u32>>,
+) -> Option<WatchCandidate> {
+    let kind = if pack_episodes.is_some() {
+        "episode"
+    } else {
+        request.kind.as_str()
+    };
+    let (profile_name, profile) = config.selection.profile(kind).ok()?;
     let assessment = assess_release(
         config,
         profile_name,
         profile,
         request,
         &entry.release,
-        None,
+        pack_episodes,
         &source.options,
     );
     assessment.accepted.then(|| WatchCandidate {
