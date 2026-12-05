@@ -5,6 +5,8 @@ use crate::json::Value as Json;
 pub const MAX_CROSS_SEED_METADATA: usize = 256 * 1024;
 const MAX_FILES: usize = 1024;
 const MAX_RECORD: usize = MAX_CROSS_SEED_METADATA + 64 * 1024;
+/// A reused file that could not be read in full.
+const SOURCE_READ: &str = "Cross-seed source read failed; no download attempted";
 
 fn state_directory(config: &DownloadConfig) -> Result<PathBuf> {
     let configured = if config.state_dir.is_absolute() {
@@ -348,37 +350,47 @@ impl CrossSeed {
         Ok(path)
     }
 
+    /// Opens each file of a piece as held here for `stream_piece`: reused
+    /// files from the source, downloaded ones as they stand.
+    fn files(
+        &self,
+        config: &DownloadConfig,
+        meta: &Meta,
+    ) -> impl FnMut(usize) -> Result<Option<(File, &'static str)>> {
+        move |index| match self.slots[index] {
+            Slot::Padding => Ok(None),
+            Slot::Reused(_) => {
+                let file = self.open_file(config, index)?;
+                Ok(Some((file, SOURCE_READ)))
+            }
+            Slot::Downloaded => {
+                let file = File::open(self.own_file(config, meta, index)?)
+                    .map_err(|_| "Could not read a downloaded cross-seed file")?;
+                Ok(Some((file, "Truncated downloaded cross-seed file")))
+            }
+        }
+    }
+
     /// The piece as held here: reused bytes, downloaded files as they stand
     /// and zero padding, not yet verified.
     fn assemble(&self, config: &DownloadConfig, meta: &Meta, index: usize) -> Result<Vec<u8>> {
-        let start = index as u64 * meta.piece_length as u64;
-        let mut data = vec![0; meta.piece_size(index)];
-        let end = start + data.len() as u64;
-        for (file_index, entry) in meta.files.iter().enumerate() {
-            if entry.padding || entry.offset >= end || entry.offset + entry.length <= start {
-                continue;
-            }
-            let a = start.max(entry.offset);
-            let b = end.min(entry.offset + entry.length);
-            let target = &mut data[(a - start) as usize..(b - start) as usize];
-            match self.slots[file_index] {
-                Slot::Padding => {}
-                Slot::Reused(_) => {
-                    let mut file = self.open_file(config, file_index)?;
-                    file.seek(SeekFrom::Start(a - entry.offset))
-                        .and_then(|_| file.read_exact(target))
-                        .map_err(|_| "Cross-seed source read failed; no download attempted")?;
-                }
-                Slot::Downloaded => {
-                    let mut file = File::open(self.own_file(config, meta, file_index)?)
-                        .map_err(|_| "Could not read a downloaded cross-seed file")?;
-                    file.seek(SeekFrom::Start(a - entry.offset))
-                        .and_then(|_| file.read_exact(target))
-                        .map_err(|_| "Truncated downloaded cross-seed file")?;
-                }
-            }
-        }
+        let mut data = Vec::with_capacity(meta.piece_size(index));
+        let files = self.files(config, meta);
+        stream_piece(meta, index, 0..meta.piece_size(index), files, |part| {
+            data.extend_from_slice(part);
+        })?;
         Ok(data)
+    }
+
+    /// Whether piece `index` as held here matches its hashes. It is read and
+    /// hashed in parts, never held whole.
+    fn verifies(&self, config: &DownloadConfig, meta: &Meta, index: usize) -> Result<bool> {
+        let mut hash = meta.hasher(index);
+        let files = self.files(config, meta);
+        stream_piece(meta, index, 0..meta.piece_size(index), files, |part| {
+            hash.update(part);
+        })?;
+        Ok(hash.verify())
     }
 
     /// The byte ranges of a piece that belong to downloaded files.
@@ -434,19 +446,23 @@ impl CrossSeed {
         Ok(())
     }
 
-    pub fn read_piece(
+    /// The `length` bytes at `offset` of piece `index`, taken from a read of
+    /// the whole piece that verifies it.
+    pub fn read_block(
         &self,
         config: &DownloadConfig,
         meta: &Meta,
         index: usize,
+        offset: usize,
+        length: usize,
     ) -> Result<Vec<u8>> {
-        let data = self.assemble(config, meta, index)?;
-        if !meta.verify(index, &data) {
+        let files = self.files(config, meta);
+        let Some(block) = verified_span(meta, index, offset..offset + length, files)? else {
             return Err(format!(
                 "Cross-seed mismatch at piece {index}; no download attempted"
             ));
-        }
-        Ok(data)
+        };
+        Ok(block)
     }
 
     fn paths(&self, config: &DownloadConfig, meta: &Meta) -> Vec<PathBuf> {
@@ -829,8 +845,7 @@ pub(super) fn verify(
         if stop.load(Ordering::Acquire) {
             return Err("Cross-seed verification interrupted".into());
         }
-        let data = reuse.assemble(config, &meta, index)?;
-        if meta.verify(index, &data) {
+        if reuse.verifies(config, &meta, index)? {
             verified += verified_piece_bytes(&meta, index);
         } else if reuse.own_ranges(&meta, index).is_empty() {
             return Err(format!(

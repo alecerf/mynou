@@ -54,6 +54,15 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str, files: &[(&str, Vec<u8>)], announce: Option<&str>) -> Self {
+        Self::with_pieces(name, files, announce, BLOCK)
+    }
+
+    fn with_pieces(
+        name: &str,
+        files: &[(&str, Vec<u8>)],
+        announce: Option<&str>,
+        piece: usize,
+    ) -> Self {
         let all: Vec<u8> = files
             .iter()
             .flat_map(|(_, bytes)| bytes.iter().copied())
@@ -73,10 +82,10 @@ impl Fixture {
         let info = Bencode::Dict(BTreeMap::from([
             (b"files".to_vec(), Bencode::List(list)),
             (b"name".to_vec(), Bencode::Bytes(name.as_bytes().to_vec())),
-            (b"piece length".to_vec(), Bencode::Int(BLOCK as i64)),
+            (b"piece length".to_vec(), Bencode::Int(piece as i64)),
             (
                 b"pieces".to_vec(),
-                Bencode::Bytes(all.chunks(BLOCK).flat_map(sha1).collect()),
+                Bencode::Bytes(all.chunks(piece).flat_map(sha1).collect()),
             ),
             (b"private".to_vec(), Bencode::Int(1)),
         ]));
@@ -341,6 +350,58 @@ fn a_torrent_added_over_its_files_is_checked_in_place_and_seeds_while_downloads_
     assert!(seeder.remove(&fixture.id, true).is_err());
     seeder.remove(&fixture.id, false).unwrap();
     fixture.assert_in(&folder);
+}
+
+#[test]
+fn torrents_with_pieces_up_to_128_mib_are_checked_seeded_and_downloaded() {
+    for piece in [32 << 20, 128 << 20] {
+        let scratch = Scratch::new();
+        let tracker = Tracker::open();
+        // A piece longer than the whole payload: no large file is needed.
+        let fixture = Fixture::with_pieces(
+            "Large",
+            &[
+                ("one.bin", content(BLOCK * 3 + 100, 8)),
+                ("two.bin", content(BLOCK * 2, 9)),
+            ],
+            Some(&tracker.url),
+            piece,
+        );
+        let config = client_config(&scratch.0.join("seed"), true);
+        let folder = config.data_dir.join("library");
+        fixture.place(&folder);
+        let seeder = open(config.clone(), false);
+        seeder.add(&fixture.metadata, "library", false).unwrap();
+        let status = ready(&seeder, &fixture.id);
+        let files: Vec<_> = fixture
+            .files
+            .iter()
+            .map(|(path, _)| folder.join(path))
+            .collect();
+        assert_eq!(status.files, files, "{piece}");
+        assert!(!config.data_dir.join(&fixture.id).exists());
+
+        tracker.peers.lock().unwrap().push(seeder.listen_port());
+        let leecher = Client::open(client_config(&scratch.0.join("leech"), false)).unwrap();
+        let source = scratch.0.join("Large.torrent");
+        fixture.write(&source);
+        leecher.ensure(source.to_str().unwrap()).unwrap();
+        let received = ready(&leecher, &fixture.id);
+        for (file, (_, bytes)) in received.files.iter().zip(&fixture.files) {
+            assert_eq!(fs::read(file).unwrap(), *bytes, "{piece}");
+        }
+        fixture.assert_in(&folder);
+    }
+
+    // Above 128 MiB, or not a power of two: refused.
+    let scratch = Scratch::new();
+    let client = open(client_config(&scratch.0.join("client"), true), false);
+    for piece in [256 << 20, 48 << 20] {
+        let files = [("one.bin", content(BLOCK, 10))];
+        let fixture = Fixture::with_pieces("Refused", &files, None, piece);
+        let error = client.add(&fixture.metadata, "", false).unwrap_err();
+        assert_eq!(error, "Torrent piece length is not allowed", "{piece}");
+    }
 }
 
 #[test]
