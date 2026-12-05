@@ -8,6 +8,7 @@ use mynou::config;
 use mynou::crypto::sha1;
 use mynou::engine::{Engine, lock};
 use mynou::json::Value;
+use mynou::library::Adoption;
 use mynou::torrent::{Client, DownloadConfig};
 use std::collections::BTreeMap;
 use std::fs;
@@ -1027,4 +1028,128 @@ fn with_downloads_off_checks_of_a_long_queue_leave_room_for_every_job() {
     // With one worker, 120 open jobs get a second each in between.
     let (most, least) = parked(120);
     assert!((least..=most).contains(&120), "{least}..{most}");
+}
+
+/// A film another program put in the library with `bytes`, adopted with the
+/// release it came from.
+fn adopted_film(
+    engine: &Engine,
+    directory: &Path,
+    release_title: &str,
+    bytes: &[u8],
+) -> mynou::store::Job {
+    let folder = directory.join("library/movies/Fixture Movie (2024)");
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("Fixture Movie (2024).mp4");
+    fs::write(&path, bytes).unwrap();
+    let mut request = movie("Fixture Movie");
+    request.tmdb_id = Some(42);
+    let adoption = Adoption {
+        request,
+        path: path.to_str().unwrap().into(),
+        release_title: release_title.into(),
+        monitored: true,
+    };
+    let report = engine.adopt(&[adoption], true).unwrap();
+    let entry = &report.get("entries").unwrap().as_array().unwrap()[0];
+    assert_eq!(entry.get("action").and_then(Value::as_str), Some("adopted"));
+    let id = entry.get("job_id").and_then(Value::as_str).unwrap();
+    lock(&engine.store).unwrap().get(id).unwrap().unwrap()
+}
+
+#[test]
+fn an_adopted_file_is_replaced_in_place_by_a_better_release() {
+    let directory = Directory::new();
+    let seeder = Seeder::open(&directory.0);
+    let indexer = Indexer::open(Value::Array(vec![release(BETTER, 1, &seeder.magnet)]));
+    let engine = native_engine(&directory.0, &indexer);
+    let kept = demo_lasting(90);
+    let original = adopted_film(&engine, &directory.0, BASELINE, &kept);
+    assert_eq!(original.state, "ready");
+    assert_eq!(original.release.as_ref().unwrap().title, BASELINE);
+    assert_eq!(
+        library_ids(&engine).as_slice(),
+        std::slice::from_ref(&original.id)
+    );
+    assert_eq!(queued(&engine.check_upgrades(true).unwrap()), 1);
+    let child = children(&engine, &original.id).remove(0);
+    assert!(child.request.source_path.is_none());
+    // Until the better file is in place, the adopted one stays current.
+    assert_eq!(fs::read(&original.imports[0]).unwrap(), kept);
+    let ready = run_until(&engine, &child.id, "ready");
+    assert_eq!(ready.release.as_ref().unwrap().title, BETTER);
+    // The better file takes the adopted file's name; nothing is left beside it.
+    assert_eq!(ready.imports, original.imports);
+    let folder = Path::new(&ready.imports[0]).parent().unwrap();
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+    assert_eq!(
+        fs::read(&ready.imports[0]).unwrap(),
+        include_bytes!("fixtures/demo.mp4")
+    );
+    assert_eq!(
+        library_ids(&engine).as_slice(),
+        std::slice::from_ref(&child.id)
+    );
+    assert_eq!(queued(&engine.check_upgrades(true).unwrap()), 0);
+}
+
+#[test]
+fn an_adopted_file_gives_way_only_to_a_better_quality() {
+    let directory = Directory::new();
+    let indexer = Indexer::open(Value::Array(vec![release(
+        BETTER,
+        1,
+        &unavailable_magnet("lower"),
+    )]));
+    let engine = Engine::open(config(&directory.0, Some(&indexer), HD)).unwrap();
+    // The profile no longer accepts the adopted 2160p file, yet a 1080p
+    // release is no better.
+    let bytes = include_bytes!("fixtures/demo.mp4");
+    let title = "Fixture.Movie.2024.2160p.WEB-DL.EN";
+    let original = adopted_film(&engine, &directory.0, title, bytes);
+    let report = engine.check_upgrades(true).unwrap();
+    assert_eq!(queued(&report), 0);
+    let entry = &report.get("entries").unwrap().as_array().unwrap()[0];
+    assert_eq!(
+        entry.get("action").and_then(Value::as_str),
+        Some("no_improvement")
+    );
+    assert_eq!(indexer.calls.load(Ordering::Relaxed), 1);
+    assert!(children(&engine, &original.id).is_empty());
+    assert_eq!(fs::read(&original.imports[0]).unwrap(), bytes);
+}
+
+#[test]
+fn with_searching_off_background_monitoring_leaves_better_versions_to_feeds() {
+    let directory = Directory::new();
+    let indexer = Indexer::open(Value::Array(vec![release(
+        BETTER,
+        1,
+        &unavailable_magnet("unsearched"),
+    )]));
+    let mut value = configuration(Some(&indexer), HD);
+    let Value::Object(monitoring) = value.get_mut("monitoring").unwrap() else {
+        panic!("monitoring section")
+    };
+    monitoring.insert("enabled".into(), true.into());
+    monitoring.insert("interval_secs".into(), 60_u32.into());
+    monitoring.insert("search".into(), false.into());
+    let Value::Object(downloads) = value.get_mut("downloads").unwrap() else {
+        panic!("downloads section")
+    };
+    downloads.insert("enabled".into(), true.into());
+    let engine = Engine::open(config::from_json(&value, &directory.0).unwrap()).unwrap();
+    let original = local_import(&engine, &directory.0, "Fixture Movie");
+    engine.set_baseline(&original.id, BASELINE).unwrap();
+    let workers = engine.start();
+    thread::sleep(Duration::from_millis(500));
+    let job = lock(&engine.store)
+        .unwrap()
+        .get(&original.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.monitor_checked_at, 0);
+    assert_eq!(indexer.calls.load(Ordering::Relaxed), 0);
+    assert!(children(&engine, &original.id).is_empty());
+    drop(workers);
 }

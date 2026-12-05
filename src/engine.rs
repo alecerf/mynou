@@ -786,7 +786,7 @@ impl Engine {
                     .library_backlog(
                         store::now(),
                         self.config.monitoring.interval_secs,
-                        self.config.monitoring.enabled,
+                        self.config.monitoring.enabled && self.config.monitoring.search,
                     )
                     .unwrap_or_else(|_| {
                         let mut value = crate::inventory::report("unavailable", None);
@@ -836,6 +836,7 @@ impl Engine {
                 .map_or(Value::Null, Value::String),
         );
         v.insert("monitoring_enabled", self.config.monitoring.enabled);
+        v.insert("monitoring_search", self.config.monitoring.search);
         let (monitored, series_storage, series_backlog) = match try_lock(&self.series_store)? {
             Some(mut series) => (
                 series
@@ -1089,8 +1090,12 @@ impl Engine {
                 }
             }));
         }
-        // Looking for better versions searches indexers: not while downloads are off.
-        if self.config.monitoring.enabled && self.config.downloads_enabled {
+        // Looking for better versions searches indexers: not while downloads
+        // are off, and not at all when only feeds and IRC bring them.
+        if self.config.monitoring.enabled
+            && self.config.monitoring.search
+            && self.config.downloads_enabled
+        {
             let engine = self.clone();
             handles.push(thread::spawn(move || {
                 while !engine.stopped.load(Ordering::Acquire) {

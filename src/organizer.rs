@@ -851,6 +851,11 @@ fn lowercase_extension(path: &Path) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
+/// Whether `path` is named like a video file.
+pub(crate) fn is_video(path: &Path) -> bool {
+    lowercase_extension(path).is_some_and(|ext| VIDEO_EXTENSIONS.contains(&ext.as_str()))
+}
+
 /// The subtitles among `files` that belong to `video`: those named after it
 /// (`Movie.fr.srt` for `Movie.mkv`), and when `files` is a whole release
 /// with this one video (samples aside), every subtitle it ships. VobSub
@@ -876,10 +881,7 @@ pub(crate) fn release_subtitles(
     };
     let videos = files
         .iter()
-        .filter(|file| {
-            lowercase_extension(file).is_some_and(|ext| VIDEO_EXTENSIONS.contains(&ext.as_str()))
-                && !sample(file)
-        })
+        .filter(|file| is_video(file) && !sample(file))
         .count();
     let single = whole_release && videos == 1 && files.iter().any(|file| file == video);
     let mut found = Vec::new();

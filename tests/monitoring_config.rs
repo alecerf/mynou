@@ -152,7 +152,7 @@ fn monitoring_defaults_are_explicit_and_legacy_configuration_is_disabled() {
     assert_eq!(configuration.monitoring, Monitoring::default());
     assert_eq!(
         value.get("monitoring").unwrap(),
-        &document(r#"{"enabled":false,"interval_secs":3600,"max_checks":32}"#)
+        &document(r#"{"enabled":false,"interval_secs":3600,"max_checks":32,"search":true}"#)
     );
     assert!(configuration.plex.path_mappings.is_empty());
 
@@ -196,6 +196,23 @@ fn monitoring_bounds_include_both_endpoints() {
 }
 
 #[test]
+fn searching_for_better_versions_can_be_left_to_feeds_and_announces() {
+    let configuration = config::from_json(
+        &configured_monitoring(document(r#"{"enabled":true,"search":false}"#)),
+        Path::new("."),
+    )
+    .unwrap();
+    assert!(configuration.monitoring.enabled);
+    assert!(!configuration.monitoring.search);
+    let configuration = config::from_json(
+        &configured_monitoring(document(r#"{"enabled":true}"#)),
+        Path::new("."),
+    )
+    .unwrap();
+    assert!(configuration.monitoring.search);
+}
+
+#[test]
 fn malformed_monitoring_never_silently_enables_or_defaults() {
     for monitoring in [
         "null",
@@ -211,6 +228,8 @@ fn malformed_monitoring_never_silently_enables_or_defaults() {
         r#"{"max_checks":257}"#,
         r#"{"max_checks":-1}"#,
         r#"{"max_checks":null}"#,
+        r#"{"search":"false"}"#,
+        r#"{"search":null}"#,
     ] {
         assert!(
             config::from_json(&configured_monitoring(document(monitoring)), Path::new("."))

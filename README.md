@@ -325,6 +325,21 @@ whether the length was checked.
 </details>
 
 <details>
+<summary><strong>Can Mynou upgrade files another program put in the library?</strong></summary>
+
+Yes, once adopted: `POST /api/library/adopt` with up to 100 `entries`, each a
+`request` (the film or episode with its TMDB `tmdb_id`, a series' for an
+episode), the file's `path` and the `release_title` it came from. Mynou checks
+that the file is a video in a folder of your library, that an episode's file
+names that one episode, and that the title matches, without touching the
+file. Add `"apply": true` once the preview suits you. An adopted file is then
+upgraded like an import, under its name, but only by a better resolution or
+source, or by a higher score or a proper of the same quality: a 2160p file is
+never replaced by a 1080p release. To leave better versions to feeds and IRC
+announces, turn off `monitoring.search`.
+</details>
+
+<details>
 <summary><strong>The VPN server stopped answering</strong></summary>
 
 Open **Settings → VPN**. With several profiles, when a server stops answering
