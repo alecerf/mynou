@@ -100,7 +100,7 @@ impl Engine {
         let source = self.config.irc.source(source_id)?;
         if self.read_only
             || !source.enabled
-            || source.sender != sender
+            || !source.sent_by(sender)
             || !source.channel.eq_ignore_ascii_case(channel)
         {
             return Err("IRC: announcement source or storage is not writable".into());
@@ -138,7 +138,7 @@ impl Engine {
         }
         let source = self.config.irc.source(source_id)?;
         if !source.enabled
-            || source.sender != sender
+            || !source.sent_by(sender)
             || !source.channel.eq_ignore_ascii_case(channel)
         {
             return Err("IRC: announcement source is not allowed".into());

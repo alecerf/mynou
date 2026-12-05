@@ -271,20 +271,20 @@ never shown, logged or recorded.
 <summary><strong>An IRC channel announces releases with a download link</strong></summary>
 
 Some trackers announce each new release in a line that names it and links to
-it, such as `[NEW] [Films] [Name.2024.1080p.WEB-GRP] [WEB] [4 GiB] [0%] par
-someone -> https://tracker.example/torrents/123`. Give the IRC source an
+it, such as `New in Films: Name.2024.1080p.WEB-GRP (4 GiB, 0% off) shared by
+someone https://tracker.example/details/123`. Give the IRC source an
 `announcement_format` of type `release`, and Mynou hands each release to the
 feed watch of one of your indexers, as if that indexer's feed had listed it:
-the same wanted titles, upgrades, profiles and duplicate checks decide, and
-nothing is downloaded while downloads are off. For example:
+the same wanted titles, library upgrades, profiles and duplicate checks
+decide, and nothing is downloaded while downloads are off. For example:
 
 ```json
 "announcement_format": {
   "type": "release",
   "indexer": "tracker",
-  "pattern": "[{*}] [{category}] [{title}] [{*}] [{size}] [{freeleech}%]{*} par {*} -> https://tracker.example/torrents/{id}",
-  "download_url": "https://tracker.example/torrent/download/{id}.{secret}",
-  "secret_env": "MYNOU_TRACKER_RSS_KEY",
+  "pattern": "New in {category}: {title} ({size}, {freeleech}% off){*} https://tracker.example/details/{id}",
+  "download_url": "https://tracker.example/download/{id}?key={key}",
+  "secrets": { "key_env": "MYNOU_TRACKER_DOWNLOAD_KEY" },
   "categories": ["Films", "Series"]
 }
 ```
@@ -292,16 +292,21 @@ nothing is downloaded while downloads are off. For example:
 The pattern is plain text with `{title}`, other `{fields}` in lowercase, and
 `{*}` for text to skip. Text separates any two fields, and each field ends
 where the text after it first appears. `download_url` fixes the tracker's host
-and takes the pattern's fields, plus `{secret}` when `secret_env` names a key
-saved with `POST /api/secrets`. Mynou reads `size` (`1.5 GiB`, `700 MB`) and
-`freeleech` (a percentage) when the pattern has them; with `categories`, it
-ignores the other categories. The indexer, named by its `id`, must have its
-feed watched, and announcements count only after its first poll. Such a source
-takes no rules. `POST /api/irc/preview` with `source_id` and `text` shows what
-a line gives. `GET /api/irc` counts what each source received, ignored and
-rejected, and `unexpected_sender` shows the last prefix that used the sender's
-nickname from another user or host. Download links and their key are never
-shown or logged.
+and takes the pattern's fields, plus one placeholder for each entry of
+`secrets`: `key_env` fills `{key}` with the value saved under that name with
+`POST /api/secrets`. Mynou reads `size` (`1.5 GiB`, `700 MB`) and `freeleech`
+(a percentage) when the pattern has them; with `categories`, it ignores the
+other categories. The indexer, named by its `id`, must have its feed watched,
+and announcements count only after its first poll. Such a source takes no
+rules and reads one channel: give each other channel its own source and
+nickname.
+
+`sender` is the announcer, as `nick!user@host` or as a bare nickname that any
+user and host may use, or a list of up to 4 of them. `POST /api/irc/preview`
+with `source_id` and `text` shows what a line gives. `GET /api/irc` counts what
+each source received, ignored and rejected, and `unexpected_sender` shows the
+last prefix that used an announcer's nickname from another user or host.
+Download links and their secrets are never shown or logged.
 </details>
 
 <details>
