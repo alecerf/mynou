@@ -44,10 +44,11 @@ pub use selection::{FileSelection, SelectionUpdate};
 use crate::{Result, bencode::Value};
 use metainfo::{BLOCK, MAX_META, Meta, confined};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     net::SocketAddr,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -4372,7 +4373,7 @@ fn verify_existing(meta: &Meta, base: &Path, stop: &AtomicBool, fresh: &[bool]) 
     }
     let next = AtomicUsize::new(0);
     let have: Vec<AtomicBool> = (0..count).map(|_| AtomicBool::new(false)).collect();
-    // Each thread holds one piece; eight bound that memory and saturate a disk.
+    // Each thread reads one piece in parts; eight saturate a disk.
     let threads = thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(8);
@@ -4386,8 +4387,7 @@ fn verify_existing(meta: &Meta, base: &Path, stop: &AtomicBool, fresh: &[bool]) 
                     }
                     let held = !skip[index]
                         && (meta.pieces[index].is_some() || meta.v2_pieces[index].is_some())
-                        && read_piece(meta, base, index)
-                            .is_ok_and(|data| meta.verify(index, &data));
+                        && piece_on_disk(meta, base, index);
                     have[index].store(held, Ordering::Relaxed);
                 }
             });
@@ -4395,24 +4395,147 @@ fn verify_existing(meta: &Meta, base: &Path, stop: &AtomicBool, fresh: &[bool]) 
     });
     have.into_iter().map(AtomicBool::into_inner).collect()
 }
-fn read_piece(meta: &Meta, base: &Path, index: usize) -> Result<Vec<u8>> {
-    let start = index as u64 * meta.piece_length as u64;
-    let mut data = vec![0; meta.piece_size(index)];
-    let end = start + data.len() as u64;
-    for f in &meta.files {
-        if f.padding || f.offset >= end || f.offset + f.length <= start {
+/// Bytes read at once while a piece is hashed, compared or served: only a
+/// download holds whole pieces, until it has verified them.
+const CHUNK: usize = 1024 * 1024;
+
+/// Passes bytes `span` of piece `index` to `sink` in order, at most `CHUNK` at
+/// a time. `open` gives each file they overlap and what a short read of it
+/// means; padding reads as zeros, as does a byte no file holds.
+fn stream_piece(
+    meta: &Meta,
+    index: usize,
+    span: Range<usize>,
+    mut open: impl FnMut(usize) -> Result<Option<(File, &'static str)>>,
+    mut sink: impl FnMut(&[u8]),
+) -> Result<()> {
+    fn feed(
+        mut length: u64,
+        buffer: &mut [u8],
+        mut read: impl FnMut(&mut [u8]) -> Result<()>,
+        sink: &mut impl FnMut(&[u8]),
+    ) -> Result<()> {
+        while length > 0 {
+            let n = length.min(buffer.len() as u64) as usize;
+            read(&mut buffer[..n])?;
+            sink(&buffer[..n]);
+            length -= n as u64;
+        }
+        Ok(())
+    }
+    let zeros = |part: &mut [u8]| -> Result<()> {
+        part.fill(0);
+        Ok(())
+    };
+    let piece = index as u64 * meta.piece_length as u64;
+    let (start, end) = (piece + span.start as u64, piece + span.end as u64);
+    let mut buffer = vec![0; CHUNK.min(span.len())];
+    let mut position = start;
+    for (file, f) in meta.files.iter().enumerate() {
+        if f.offset >= end || f.offset + f.length <= start {
             continue;
         }
         let a = start.max(f.offset);
         let b = end.min(f.offset + f.length);
-        let path = confined(base, &f.path)?;
-        readable_media_file(&path)?;
-        let mut file = File::open(path).map_err(|_| "Could not read media file")?;
-        file.seek(SeekFrom::Start(a - f.offset))
-            .and_then(|_| file.read_exact(&mut data[(a - start) as usize..(b - start) as usize]))
-            .map_err(|_| "Truncated media read")?;
+        feed(a.saturating_sub(position), &mut buffer, zeros, &mut sink)?;
+        let source = if f.padding { None } else { open(file)? };
+        match source {
+            None => feed(b - a, &mut buffer, zeros, &mut sink)?,
+            Some((mut reader, short)) => {
+                let offset = SeekFrom::Start(a - f.offset);
+                reader.seek(offset).map_err(|_| short)?;
+                let read = |part: &mut [u8]| -> Result<()> {
+                    reader.read_exact(part).map_err(|_| short.into())
+                };
+                feed(b - a, &mut buffer, read, &mut sink)?;
+            }
+        }
+        position = b;
     }
-    Ok(data)
+    feed(end.saturating_sub(position), &mut buffer, zeros, &mut sink)
+}
+/// Opens the files of a transfer under `base` for `stream_piece`.
+fn media_files(
+    meta: &Meta,
+    base: &Path,
+) -> impl FnMut(usize) -> Result<Option<(File, &'static str)>> {
+    move |index| {
+        let path = confined(base, &meta.files[index].path)?;
+        readable_media_file(&path)?;
+        let file = File::open(path).map_err(|_| "Could not read media file")?;
+        Ok(Some((file, "Truncated media read")))
+    }
+}
+/// Whether piece `index` of the files under `base` matches its hashes.
+fn piece_on_disk(meta: &Meta, base: &Path, index: usize) -> bool {
+    let mut hash = meta.hasher(index);
+    let read = stream_piece(
+        meta,
+        index,
+        0..meta.piece_size(index),
+        media_files(meta, base),
+        |part| hash.update(part),
+    );
+    read.is_ok() && hash.verify()
+}
+/// Bytes `span` of piece `index`, taken from a read of the whole piece that
+/// verifies it; `None` when the piece does not match its hashes.
+fn verified_span(
+    meta: &Meta,
+    index: usize,
+    span: Range<usize>,
+    open: impl FnMut(usize) -> Result<Option<(File, &'static str)>>,
+) -> Result<Option<Vec<u8>>> {
+    let mut hash = meta.hasher(index);
+    let mut bytes = Vec::with_capacity(span.len());
+    let mut at = 0;
+    stream_piece(meta, index, 0..meta.piece_size(index), open, |part| {
+        hash.update(part);
+        let from = span.start.clamp(at, at + part.len());
+        let to = span.end.clamp(from, at + part.len());
+        bytes.extend_from_slice(&part[from - at..to - at]);
+        at += part.len();
+    })?;
+    Ok(hash.verify().then_some(bytes))
+}
+/// Pieces a serving connection remembers as verified.
+const SERVED: usize = 8;
+/// The pieces a connection that serves blocks verified on disk. The first
+/// block asked of a piece comes from the read that verifies the whole piece,
+/// later ones are read alone: no connection holds a whole piece, and a peer
+/// that fetches a piece block by block has it hashed once.
+#[derive(Default)]
+struct Served(VecDeque<usize>);
+impl Served {
+    fn block(
+        &mut self,
+        meta: &Meta,
+        base: &Path,
+        index: usize,
+        span: Range<usize>,
+    ) -> Result<Vec<u8>> {
+        let length = span.len();
+        let block = if self.0.contains(&index) {
+            let mut block = Vec::with_capacity(length);
+            stream_piece(meta, index, span, media_files(meta, base), |part| {
+                block.extend_from_slice(part);
+            })?;
+            block
+        } else {
+            let Some(block) = verified_span(meta, index, span, media_files(meta, base))? else {
+                return Err("Seeding data has been modified".into());
+            };
+            if self.0.len() == SERVED {
+                self.0.pop_front();
+            }
+            self.0.push_back(index);
+            block
+        };
+        if block.len() != length {
+            return Err("Block request is out of bounds".into());
+        }
+        Ok(block)
+    }
 }
 /// A failed payload write: on a full disk, the download waits for room
 /// instead of failing.
@@ -4444,13 +4567,16 @@ fn write_piece(meta: &Meta, base: &Path, index: usize, data: &[u8]) -> Result<()
         let path = confined(base, &f.path)?;
         if shared_file(&path)?.is_some() {
             // Never written: a verified piece only needs the bytes it holds.
-            let mut held = vec![0; block.len()];
             let mut file = File::open(&path).map_err(|_| "Could not read media file")?;
-            file.seek(SeekFrom::Start(a - f.offset))
-                .and_then(|_| file.read_exact(&mut held))
-                .map_err(|_| SHARED)?;
-            if held != block {
-                return Err(SHARED.into());
+            let offset = SeekFrom::Start(a - f.offset);
+            file.seek(offset).map_err(|_| SHARED)?;
+            let mut held = vec![0; block.len().min(CHUNK)];
+            for expected in block.chunks(CHUNK) {
+                let held = &mut held[..expected.len()];
+                file.read_exact(held).map_err(|_| SHARED)?;
+                if *held != *expected {
+                    return Err(SHARED.into());
+                }
             }
             continue;
         }
@@ -4521,7 +4647,6 @@ fn authenticate_selected_v2(
             if stop.load(Ordering::Acquire) {
                 return Err("Download interrupted".into());
             }
-            let data = read_piece(meta, base, start + i)?;
             let n = f
                 .length
                 .saturating_sub(i as u64 * meta.piece_length as u64)
@@ -4531,7 +4656,11 @@ fn authenticate_selected_v2(
             } else {
                 meta.piece_length / BLOCK
             };
-            hashes.push(metainfo::merkle_data(&data[..n], blocks));
+            let mut piece = metainfo::BlockHashes::new(n);
+            let size = meta.piece_size(start + i);
+            let files = media_files(meta, base);
+            stream_piece(meta, start + i, 0..size, files, |part| piece.update(part))?;
+            hashes.push(piece.root(blocks));
         }
         if metainfo::merkle_hashes(&hashes, metainfo::zero_hash(meta.piece_length / BLOCK)) != root
         {
@@ -4961,7 +5090,7 @@ fn serve_peer(
     };
     let mut metadata_id = None;
     let mut pex_id = None;
-    let mut cached_piece: Option<(usize, Vec<u8>)> = None;
+    let mut served = Served::default();
     while !stop.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) {
         let (id, payload) = wire::read_message(&mut stream, Some(&cancel))?;
         match id {
@@ -5017,42 +5146,36 @@ fn serve_peer(
                 {
                     return Err("Block request is out of bounds".into());
                 }
-                // Reused files can disappear or change between requests. Never
-                // let a cached piece bypass read-only path and content checks.
-                if reuse.is_some() || cached_piece.as_ref().is_none_or(|(i, _)| *i != index) {
-                    let data = if let Some(reuse) = &reuse {
-                        match reuse.read_piece(config, &meta, index) {
-                            Ok(data) => data,
-                            Err(error) => {
-                                let _admission = reuse
-                                    .activity
-                                    .lock()
-                                    .map_err(|_| "Cross-seed activity lock is poisoned")?;
-                                let mut map = jobs
-                                    .lock()
-                                    .map_err(|_| "BitTorrent state lock is poisoned")?;
-                                if let Some(job) = map.get_mut(&torrent_id)
-                                    && Arc::ptr_eq(&job.cancel, &cancel)
-                                {
-                                    job.failed = true;
-                                    job.status.ready = false;
-                                    job.status.selected_ready = false;
-                                    job.status.available_files.clear();
-                                    job.status.progress = 0.0;
-                                    job.status.message = error.clone();
-                                    job.cancel.store(true, Ordering::Release);
-                                }
-                                return Err(error);
+                // Reused files can disappear or change between requests: each
+                // block of one is read with its whole piece, which is verified.
+                let block = if let Some(reuse) = &reuse {
+                    match reuse.read_block(config, &meta, index, offset, length) {
+                        Ok(block) => block,
+                        Err(error) => {
+                            let _admission = reuse
+                                .activity
+                                .lock()
+                                .map_err(|_| "Cross-seed activity lock is poisoned")?;
+                            let mut map = jobs
+                                .lock()
+                                .map_err(|_| "BitTorrent state lock is poisoned")?;
+                            if let Some(job) = map.get_mut(&torrent_id)
+                                && Arc::ptr_eq(&job.cancel, &cancel)
+                            {
+                                job.failed = true;
+                                job.status.ready = false;
+                                job.status.selected_ready = false;
+                                job.status.available_files.clear();
+                                job.status.progress = 0.0;
+                                job.status.message = error.clone();
+                                job.cancel.store(true, Ordering::Release);
                             }
+                            return Err(error);
                         }
-                    } else {
-                        read_piece(&meta, &base, index)?
-                    };
-                    if !meta.verify(index, &data) {
-                        return Err("Seeding data has been modified".into());
                     }
-                    cached_piece = Some((index, data));
-                }
+                } else {
+                    served.block(&meta, &base, index, offset..offset + length)?
+                };
                 let reservation = reserve_upload(
                     jobs,
                     &torrent_id,
@@ -5082,14 +5205,13 @@ fn serve_peer(
                         return Err("Seeding policy changed while reserving a block".into());
                     }
                 }
-                let data = &cached_piece.as_ref().ok_or("Missing seeding piece")?.1;
                 // Hold only across the payload write, never while acquiring
                 // the job table or waiting for a rate reservation.
                 let seed_permit = policy.seed_queue.permit(&torrent_id)?;
                 wire::write_payload_message(
                     &mut stream,
                     &payload[..8],
-                    &data[offset..offset + length],
+                    &block,
                     &cancel,
                     &counters.uploaded,
                 )?;
@@ -5503,6 +5625,61 @@ mod control_runtime_tests {
                 .sum::<u64>(),
             25_433
         );
+    }
+
+    #[test]
+    fn pieces_are_hashed_compared_and_served_in_parts() {
+        let root = std::env::temp_dir().join(format!(
+            "mynou-piece-parts-{}",
+            hex(&crate::crypto::random_bytes::<8>().unwrap())
+        ));
+        fs::create_dir(&root).unwrap();
+        // One piece of several reads: a file, padding, an empty file and another.
+        let first: Vec<u8> = (0..CHUNK + 100).map(|n| (n % 251) as u8).collect();
+        let last: Vec<u8> = (0..2 * CHUNK).map(|n| (n % 241) as u8).collect();
+        let mut payload = first.clone();
+        payload.extend_from_slice(&[0; BLOCK]);
+        payload.extend_from_slice(&last);
+        let mut meta = geometry(&[
+            (first.len() as u64, false),
+            (BLOCK as u64, true),
+            (0, false),
+            (last.len() as u64, false),
+        ]);
+        meta.piece_length = 4 * CHUNK;
+        meta.pieces = vec![Some(crate::crypto::sha1(&payload))];
+        meta.v2_pieces = vec![None];
+        fs::write(root.join("file-0"), &first).unwrap();
+        fs::write(root.join("file-2"), b"").unwrap();
+        fs::write(root.join("file-3"), &last).unwrap();
+        assert!(piece_on_disk(&meta, &root, 0));
+
+        // The first block asked of a piece comes from the read that verifies
+        // it: this one ends a file and starts its padding. Later ones are
+        // read alone.
+        let mut served = Served::default();
+        let span = CHUNK + 50..CHUNK + 50 + BLOCK;
+        let block = served.block(&meta, &root, 0, span.clone()).unwrap();
+        assert_eq!(block, payload[span]);
+        let span = payload.len() - BLOCK - 7..payload.len() - 7;
+        let block = served.block(&meta, &root, 0, span.clone()).unwrap();
+        assert_eq!(block, payload[span]);
+
+        // A file with other links is compared in parts, never written.
+        fs::hard_link(root.join("file-3"), root.join("linked")).unwrap();
+        write_piece(&meta, &root, 0, &payload).unwrap();
+        let mut other = payload.clone();
+        *other.last_mut().unwrap() ^= 1;
+        assert_eq!(write_piece(&meta, &root, 0, &other).unwrap_err(), SHARED);
+
+        // A byte changed past the first read fails the piece.
+        let mut changed = last.clone();
+        changed[CHUNK + 1] ^= 1;
+        fs::write(root.join("file-3"), &changed).unwrap();
+        assert!(!piece_on_disk(&meta, &root, 0));
+        let refused = Served::default().block(&meta, &root, 0, 0..BLOCK);
+        assert_eq!(refused.unwrap_err(), "Seeding data has been modified");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -1496,6 +1496,21 @@ mod tests {
         let mut large = metadata(1_048_576);
         large.piece_length = 16 * 1024 * 1024;
         assert_eq!(peer_limit(&configuration(1), &large), 1);
+        // Past 16 MiB a peer fetches one piece at a time, and the budget takes
+        // as many peers as it holds pieces: one at the largest pieces.
+        let mut huge = metadata(4);
+        huge.v2 = None;
+        huge.pieces = vec![Some([0; 20]); 4];
+        for (piece, claims, peers) in [
+            (16 << 20, 2, 3),
+            (32 << 20, 1, 3),
+            (64 << 20, 1, 1),
+            (128 << 20, 1, 1),
+        ] {
+            huge.piece_length = piece;
+            assert_eq!(wire::piece_claims(&huge), claims, "{piece}");
+            assert_eq!(peer_limit(&configuration(1), &huge), peers, "{piece}");
+        }
         // Hashes known up front: metadata is shared, and the bound includes
         // all eight payloads even if a completed result is still queued.
         let mut known = metadata(24_000);

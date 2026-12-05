@@ -98,7 +98,7 @@ struct Upload {
     requests: VecDeque<[u32; 3]>,
     /// Metadata pieces asked for by a peer that has only a magnet link.
     metadata: VecDeque<usize>,
-    cached: Option<(usize, Vec<u8>)>,
+    served: super::Served,
     last_block: Arc<Mutex<Option<Instant>>>,
 }
 
@@ -212,8 +212,16 @@ pub struct Inbound {
 pub const PIPELINE: usize = 512;
 pub const PIECES_IN_FLIGHT: usize = 8;
 const DEFAULT_REQUEST_LIMIT: usize = 16;
+/// Pieces up to this size are fetched two or more at a time per peer, so that
+/// its requests flow on from one piece into the next. A larger piece keeps
+/// them flowing on its own, and a second one would only double what the peer
+/// holds before verification.
+const PIPELINED_PIECE: usize = 16 * 1024 * 1024;
 
 pub fn piece_claims(meta: &Meta) -> usize {
+    if meta.piece_length > PIPELINED_PIECE {
+        return 1;
+    }
     (PIPELINE * BLOCK)
         .div_ceil(meta.piece_length)
         .clamp(2, PIECES_IN_FLIGHT)
@@ -787,7 +795,7 @@ impl Peer {
                     unchoked: false,
                     requests: VecDeque::new(),
                     metadata: VecDeque::new(),
-                    cached: None,
+                    served: super::Served::default(),
                     last_block: Arc::default(),
                 })
             }
@@ -1150,21 +1158,15 @@ impl Peer {
                 break;
             }
             upload.requests.pop_front();
-            if upload.cached.as_ref().is_none_or(|(i, _)| *i != index) {
-                let data = super::read_piece(meta, &upload.serving.base, index)?;
-                if !meta.verify(index, &data) {
-                    return Err("Seeding data has been modified".into());
-                }
-                upload.cached = Some((index, data));
-            }
-            let data = &upload.cached.as_ref().ok_or("Missing seeding piece")?.1;
+            let (base, span) = (&upload.serving.base, offset..offset + length);
+            let block = upload.served.block(meta, base, index, span)?;
             let mut header = [0; 8];
             header[..4].copy_from_slice(&(index as u32).to_be_bytes());
             header[4..].copy_from_slice(&(offset as u32).to_be_bytes());
             write_payload_message(
                 &mut *self.stream,
                 &header,
-                &data[offset..offset + length],
+                &block,
                 stop,
                 &self.counters.uploaded,
             )?;
@@ -1901,13 +1903,23 @@ pub fn hash_response(
         super::inspect_media_file(&path)?;
         let mut input = std::fs::File::open(path).map_err(|_| "Could not read v2 blocks")?;
         let length = (file.length - offset).min((width * BLOCK) as u64) as usize;
-        let mut data = vec![0; length];
         use std::io::Seek;
         input
             .seek(std::io::SeekFrom::Start(offset))
-            .and_then(|_| input.read_exact(&mut data))
             .map_err(|_| "Truncated v2 block read")?;
-        Ok(super::metainfo::merkle_data(&data, width))
+        // Up to half a piece: hashed in parts rather than held.
+        let mut hashes = super::metainfo::BlockHashes::new(length);
+        let mut buffer = vec![0; length.min(super::CHUNK)];
+        let mut left = length;
+        while left > 0 {
+            let n = left.min(buffer.len());
+            input
+                .read_exact(&mut buffer[..n])
+                .map_err(|_| "Truncated v2 block read")?;
+            hashes.update(&buffer[..n]);
+            left -= n;
+        }
+        Ok(hashes.root(width))
     }
     let mut response = request.to_vec();
     for i in index..index + length {
@@ -2137,6 +2149,13 @@ mod tests {
     fn upload_activity_requires_a_served_payload_block() {
         let meta = three_piece_meta();
         let stop = AtomicBool::new(false);
+        let base = std::env::temp_dir().join(format!(
+            "mynou-wire-upload-{}-{}",
+            std::process::id(),
+            super::super::hex(&crate::crypto::random_bytes::<8>().unwrap())
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("availability.bin"), vec![42; 3 * BLOCK]).unwrap();
         let mut peer = memory_peer(
             Box::new(MemoryStream {
                 input: Vec::new(),
@@ -2147,7 +2166,7 @@ mod tests {
         peer.upload = Some(Upload {
             serving: Serving {
                 pieces: Arc::new(Pieces::new(&[true, false, false])),
-                base: PathBuf::new(),
+                base: base.clone(),
                 upload_gate: Arc::default(),
                 local_upload_gate: Arc::default(),
             },
@@ -2157,7 +2176,8 @@ mod tests {
             unchoked: false,
             requests: VecDeque::new(),
             metadata: VecDeque::new(),
-            cached: Some((0, vec![42; BLOCK])),
+            // Its fixture hashes are not those of the file: taken as verified.
+            served: super::super::Served(VecDeque::from([0])),
             last_block: Arc::default(),
         });
         let last_upload = Arc::new(Mutex::new(None));
@@ -2192,6 +2212,7 @@ mod tests {
             peer.counters.uploaded.load(Ordering::Relaxed),
             (2 * BLOCK) as u64
         );
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -2220,7 +2241,7 @@ mod tests {
                 unchoked: true,
                 requests: VecDeque::new(),
                 metadata: VecDeque::new(),
-                cached: None,
+                served: super::super::Served::default(),
                 last_block: Arc::default(),
             });
             assert!(peer.interested());

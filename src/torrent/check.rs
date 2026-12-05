@@ -448,7 +448,7 @@ pub(super) fn run(
                 && (meta.pieces[index].is_some() || meta.v2_pieces[index].is_some())
                 && {
                     read = read.saturating_add(meta.piece_size(index) as u64);
-                    read_piece(&meta, &base, index).is_ok_and(|data| meta.verify(index, &data))
+                    piece_on_disk(&meta, &base, index)
                 };
             point.next += 1;
             pace(policy.mode.check_limit_bps, read, started, stop);

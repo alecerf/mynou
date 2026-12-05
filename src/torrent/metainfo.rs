@@ -1,7 +1,7 @@
 use crate::{
     Result,
     bencode::Value,
-    crypto::{sha1, sha256},
+    crypto::{Sha1, Sha256, sha1, sha256},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,6 +9,11 @@ use std::{
 };
 
 pub const BLOCK: usize = 16 * 1024;
+/// The largest piece taken: the largest power of two that libtorrent 1.2
+/// accepts and the largest piece qBittorrent creates. A download holds a piece
+/// in memory until it is verified, and one this size fills the worker memory
+/// budget of a download alone; every other path reads a piece in parts.
+pub const MAX_PIECE: usize = 128 * 1024 * 1024;
 pub const MAX_META: usize = 8 * 1024 * 1024;
 const MAX_PATH: usize = 4096;
 const MAX_PATH_BYTES: usize = 16 * 1024 * 1024;
@@ -140,7 +145,7 @@ impl Meta {
         let name = component(bytes(required(d, b"name")?)?)?;
         let piece_length = usize::try_from(positive(required(d, b"piece length")?)?)
             .map_err(|_| "Piece length exceeds limits")?;
-        if !(BLOCK..=16 * 1024 * 1024).contains(&piece_length) || !piece_length.is_power_of_two() {
+        if !(BLOCK..=MAX_PIECE).contains(&piece_length) || !piece_length.is_power_of_two() {
             return Err("Torrent piece length is not allowed".into());
         }
         let private = match d
@@ -462,37 +467,126 @@ impl Meta {
             .find(|f| !f.padding && f.offset <= offset && offset < f.offset + f.length)
     }
     pub fn verify(&self, piece: usize, data: &[u8]) -> bool {
-        if data.len() != self.piece_size(piece) {
-            return false;
-        }
-        if let Some(expected) = self.pieces.get(piece).copied().flatten()
-            && sha1(data) != expected
-        {
-            return false;
-        }
-        if self.v2.is_some() {
-            let Some(f) = self.v2_file(piece) else {
-                return self.pieces[piece].is_some();
-            };
-            let actual_len = f
+        let mut hash = self.hasher(piece);
+        hash.update(data);
+        hash.verify()
+    }
+    /// Hashes piece `piece` as it is read, so that it is verified without
+    /// being held whole.
+    pub fn hasher(&self, piece: usize) -> PieceHash<'_> {
+        let file = self.v2.and_then(|_| self.v2_file(piece));
+        let v2 = file.map(|f| {
+            let length = f
                 .length
                 .saturating_sub(piece as u64 * self.piece_length as u64 - f.offset)
                 .min(self.piece_length as u64) as usize;
-            let pad_blocks = if f.length <= self.piece_length as u64 {
-                actual_len.div_ceil(BLOCK).next_power_of_two()
+            let blocks = if f.length <= self.piece_length as u64 {
+                length.div_ceil(BLOCK).next_power_of_two()
             } else {
                 self.piece_length / BLOCK
             };
-            let actual = merkle_data(&data[..actual_len], pad_blocks);
-            if let Some(expected) = self.v2_pieces[piece] {
+            (BlockHashes::new(length), blocks)
+        });
+        let v1 = self.pieces.get(piece).copied().flatten();
+        PieceHash {
+            meta: self,
+            piece,
+            length: self.piece_size(piece),
+            fed: 0,
+            v1: v1.map(|expected| (Sha1::new(), expected)),
+            v2,
+        }
+    }
+}
+
+/// One piece hashed as it is read, in order and in parts of any size: it
+/// verifies exactly as `Meta::verify` does with the whole piece.
+pub struct PieceHash<'a> {
+    meta: &'a Meta,
+    piece: usize,
+    length: usize,
+    fed: usize,
+    v1: Option<(Sha1, [u8; 20])>,
+    /// The hashes of the piece's v2 file blocks, and how many blocks its
+    /// Merkle tree pads them to.
+    v2: Option<(BlockHashes, usize)>,
+}
+
+impl PieceHash<'_> {
+    pub fn update(&mut self, data: &[u8]) {
+        self.fed = self.fed.saturating_add(data.len());
+        if let Some((hash, _)) = &mut self.v1 {
+            hash.update(data);
+        }
+        if let Some((hashes, _)) = &mut self.v2 {
+            hashes.update(data);
+        }
+    }
+    /// Whether the bytes fed are the whole piece and match its hashes.
+    pub fn verify(self) -> bool {
+        if self.fed != self.length {
+            return false;
+        }
+        if let Some((hash, expected)) = self.v1
+            && hash.finalize() != expected
+        {
+            return false;
+        }
+        if self.meta.v2.is_some() {
+            let Some((hashes, blocks)) = self.v2 else {
+                return self.meta.pieces[self.piece].is_some();
+            };
+            let actual = hashes.root(blocks);
+            if let Some(expected) = self.meta.v2_pieces[self.piece] {
                 if actual != expected {
                     return false;
                 }
-            } else if self.v1.is_none() {
+            } else if self.meta.v1.is_none() {
                 return false;
             }
         }
         true
+    }
+}
+
+/// The SHA-256 hashes of the 16 KiB blocks of the first `length` bytes fed,
+/// the last block possibly short; later bytes are ignored.
+pub struct BlockHashes {
+    length: usize,
+    fed: usize,
+    block: Sha256,
+    hashes: Vec<[u8; 32]>,
+}
+
+impl BlockHashes {
+    pub fn new(length: usize) -> Self {
+        Self {
+            length,
+            fed: 0,
+            block: Sha256::new(),
+            hashes: Vec::with_capacity(length.div_ceil(BLOCK)),
+        }
+    }
+    pub fn update(&mut self, data: &[u8]) {
+        let mut data = &data[..data.len().min(self.length - self.fed)];
+        while !data.is_empty() {
+            let (now, rest) = data.split_at(data.len().min(BLOCK - self.fed % BLOCK));
+            self.block.update(now);
+            self.fed += now.len();
+            if self.fed.is_multiple_of(BLOCK) {
+                let block = std::mem::replace(&mut self.block, Sha256::new());
+                self.hashes.push(block.finalize());
+            }
+            data = rest;
+        }
+    }
+    /// The Merkle root of the blocks, padded with zero hashes to `blocks`.
+    pub fn root(mut self, blocks: usize) -> [u8; 32] {
+        if !self.fed.is_multiple_of(BLOCK) {
+            self.hashes.push(self.block.finalize());
+        }
+        self.hashes.resize(blocks.max(1), [0; 32]);
+        merkle_hashes(&self.hashes, [0; 32])
     }
 }
 
@@ -526,11 +620,6 @@ pub fn merkle_hashes(hashes: &[[u8; 32]], padding: [u8; 32]) -> [u8; 32] {
             .collect();
     }
     h[0]
-}
-pub fn merkle_data(data: &[u8], blocks: usize) -> [u8; 32] {
-    let mut h: Vec<_> = data.chunks(BLOCK).map(sha256).collect();
-    h.resize(blocks.max(1), [0; 32]);
-    merkle_hashes(&h, [0; 32])
 }
 
 #[cfg(test)]
@@ -665,5 +754,81 @@ mod tests {
             meta.files.iter().map(|file| file.root).collect::<Vec<_>>(),
             [Some(roots[0]), None, Some(roots[1])]
         );
+    }
+
+    fn single(piece_length: usize, payload: &[u8]) -> Result<Meta> {
+        let info = Value::Dict(BTreeMap::from([
+            (b"name".to_vec(), Value::Bytes(b"large.bin".to_vec())),
+            (b"length".to_vec(), Value::Int(payload.len() as i64)),
+            (b"piece length".to_vec(), Value::Int(piece_length as i64)),
+            (b"pieces".to_vec(), Value::Bytes(sha1(payload).to_vec())),
+        ]));
+        Meta::parse(&crate::bencode::encode(&Value::Dict(BTreeMap::from([(
+            b"info".to_vec(),
+            info,
+        )]))))
+    }
+
+    #[test]
+    fn piece_lengths_are_powers_of_two_from_a_block_to_128_mib() {
+        let payload = vec![7; 1000];
+        for accepted in [BLOCK, 16 << 20, 32 << 20, 64 << 20, MAX_PIECE] {
+            let meta = single(accepted, &payload).unwrap();
+            assert_eq!(meta.piece_length, accepted);
+            assert_eq!(meta.count(), 1);
+            assert!(meta.verify(0, &payload));
+        }
+        assert_eq!(MAX_PIECE, 128 << 20);
+        // Below a block, above the maximum, or not a power of two.
+        for refused in [BLOCK / 2, MAX_PIECE * 2, 3 * BLOCK, 48 << 20] {
+            assert_eq!(
+                single(refused, &payload).err().as_deref(),
+                Some("Torrent piece length is not allowed"),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_piece_hashed_in_parts_verifies_as_the_whole_piece() {
+        let payload: Vec<u8> = (0..5 * BLOCK + 123).map(|n| (n % 251) as u8).collect();
+        let meta = single(8 * BLOCK, &payload).unwrap();
+        for size in [1, 7, BLOCK - 1, BLOCK, BLOCK + 3, payload.len()] {
+            let mut hash = meta.hasher(0);
+            for part in payload.chunks(size) {
+                hash.update(part);
+            }
+            assert!(hash.verify(), "{size}");
+        }
+        let mut short = meta.hasher(0);
+        short.update(&payload[1..]);
+        assert!(!short.verify());
+        let mut long = meta.hasher(0);
+        long.update(&payload);
+        long.update(&[0]);
+        assert!(!long.verify());
+        let mut altered = payload.clone();
+        altered[3 * BLOCK] ^= 1;
+        assert!(!meta.verify(0, &altered));
+    }
+
+    #[test]
+    fn block_hashes_fed_in_parts_build_the_tree_of_the_whole() {
+        let data: Vec<u8> = (0..3 * BLOCK + 5).map(|n| (n % 241) as u8).collect();
+        let mut leaves: Vec<_> = data.chunks(BLOCK).map(sha256).collect();
+        leaves.resize(8, [0; 32]);
+        let expected = merkle_hashes(&leaves, [0; 32]);
+        for size in [1, 100, BLOCK, BLOCK + 1, data.len()] {
+            let mut hashes = BlockHashes::new(data.len());
+            for part in data.chunks(size) {
+                hashes.update(part);
+            }
+            // Bytes past its length are not hashed.
+            hashes.update(&[9; 10]);
+            assert_eq!(hashes.root(8), expected, "{size}");
+        }
+        let mut empty = BlockHashes::new(0);
+        empty.update(&data);
+        assert_eq!(empty.root(1), [0; 32]);
     }
 }
