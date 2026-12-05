@@ -1,4 +1,6 @@
 //! Original BitTorrent implementation using only Rust's standard library.
+#[path = "torrent/check.rs"]
+mod check;
 #[path = "torrent/control.rs"]
 mod control;
 #[path = "torrent/cross_seed.rs"]
@@ -51,6 +53,9 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// The largest .torrent file a client takes.
+pub const MAX_TORRENT_BYTES: usize = MAX_META;
 
 #[derive(Clone, Debug)]
 pub struct DownloadConfig {
@@ -240,6 +245,25 @@ struct Job {
     seed_partial: Duration,
     upload_reserved: u64,
     saved_control: Vec<u8>,
+    check: check::State,
+}
+/// How a client runs, besides its download settings.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientMode {
+    /// False opens a seed-only client: complete transfers seed and files are
+    /// checked, but no piece is requested and no metadata is fetched.
+    pub fetch: bool,
+    /// Bytes per second a check of existing files reads at most; zero does
+    /// not limit it.
+    pub check_limit_bps: u64,
+}
+impl Default for ClientMode {
+    fn default() -> Self {
+        Self {
+            fetch: true,
+            check_limit_bps: 0,
+        }
+    }
 }
 struct PolicyRuntime {
     policy: TransferPolicy,
@@ -248,6 +272,7 @@ struct PolicyRuntime {
     upload: Arc<RateGate>,
     /// Every outbound peer, tracker and DHT exchange of the client.
     network: Arc<dyn transport::Network>,
+    mode: ClientMode,
 }
 pub(crate) fn add_payload(counter: &AtomicU64, bytes: u64) {
     let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -583,6 +608,47 @@ fn mkdir_private(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// Where a transfer's files are: its own folder in the download folder, or
+/// the folder a torrent was added to.
+fn payload_base(config: &DownloadConfig, id: &str, folder: Option<&Path>) -> PathBuf {
+    match folder {
+        Some(folder) => config.data_dir.join(folder),
+        None => config.data_dir.join(id),
+    }
+}
+fn job_base(config: &DownloadConfig, job: &Job) -> PathBuf {
+    payload_base(config, &job.status.id, job.check.folder.as_deref())
+}
+/// Creates the folder of a transfer's files. A transfer's own folder is
+/// private; a folder a torrent was added to is the user's: created when it is
+/// missing, never changed.
+fn prepare_base(base: &Path, own: bool) -> Result<()> {
+    if own {
+        return mkdir_private(base);
+    }
+    fs::create_dir_all(base).map_err(|_| "Could not create download directory")?;
+    let meta = fs::symlink_metadata(base).map_err(|_| "Directory not found")?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err("Invalid download directory".into());
+    }
+    Ok(())
+}
+/// Why a payload file is never written: another path shares its data.
+const SHARED: &str = "Mynou never writes into a file that has other hard links";
+/// The metadata of a payload file that has other hard links. Such a file is
+/// read and seeded, never written, resized or synchronized.
+fn shared_file(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if linked(&metadata) => Ok(Some(metadata)),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("Could not inspect media file".into()),
+    }
+}
+fn linked(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.is_file() && metadata.nlink() > 1
+}
 /// Suspend a persisted native job while no Client owns its state directory.
 /// The caller must hold the application's offline store lock.
 pub fn pause_persisted(config: &DownloadConfig, id: &str) -> Result<()> {
@@ -645,9 +711,23 @@ fn private_state_file(metadata: &fs::Metadata) -> Result<()> {
     }
     Ok(())
 }
+/// A payload file Mynou may write: a regular file of its own, or none yet.
 fn inspect_media_file(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
+        Ok(metadata) if linked(&metadata) => Err(SHARED.into()),
         Ok(metadata) => private_state_file(&metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("Could not inspect media file".into()),
+    }
+}
+/// A payload file Mynou may read: any regular file. Every piece is verified
+/// against its hash before it is used or sent.
+fn readable_media_file(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
+            Err("Special state files are not allowed".into())
+        }
+        Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err("Could not inspect media file".into()),
     }
@@ -792,7 +872,9 @@ fn forget(
             _ => Err(error),
         })
     };
-    for suffix in ["control", "torrent", "source", "paused", "seed"] {
+    for suffix in [
+        "control", "torrent", "source", "paused", "seed", "folder", "check", "hold",
+    ] {
         absent(fs::remove_file(
             config.state_dir.join(format!("{id}.{suffix}")),
         ))
@@ -1014,12 +1096,15 @@ fn transfer_state(job: &Job) -> &'static str {
     } else if job.status.selected_ready {
         "selected_ready"
     } else if job.running
-        && job
-            .cross_seed
-            .as_ref()
-            .is_some_and(|reuse| !reuse.fetching())
+        && (job.check.checking
+            || job
+                .cross_seed
+                .as_ref()
+                .is_some_and(|reuse| !reuse.fetching()))
     {
         "verifying"
+    } else if job.check.held {
+        "paused"
     } else if job.running {
         "downloading"
     } else {
@@ -1228,7 +1313,16 @@ fn transfer_value(
     );
     value.insert("selected_ready", job.status.selected_ready);
     value.insert("running", job.running);
-    value.insert("paused", job.paused || job.control.user_paused);
+    value.insert(
+        "paused",
+        job.paused || job.control.user_paused || job.check.held,
+    );
+    value.insert(
+        "folder",
+        job.check.folder.as_ref().map_or(Json::Null, |folder| {
+            Json::String(folder.to_string_lossy().into_owned())
+        }),
+    );
     let seed_queued = seed_queue.waiting(config.seed, job);
     value.insert("seed_queued", seed_queued);
     value.insert(
@@ -1281,6 +1375,7 @@ fn transfer_value(
     effective.upload_limit_bps = capped(defaults.upload_limit_bps, effective.upload_limit_bps);
     value.insert("effective_policy", effective.to_json());
     let available: BTreeSet<_> = job.status.available_files.iter().collect();
+    let base = job_base(config, job);
     value.insert(
         "files",
         Json::Array(job.meta.as_ref().map_or_else(Vec::new, |meta| {
@@ -1296,9 +1391,7 @@ fn transfer_value(
                     value.insert("selected", file_selected(job, &file.path));
                     value.insert(
                         "verified",
-                        job.status.ready
-                            || available
-                                .contains(&config.data_dir.join(&job.status.id).join(&file.path)),
+                        job.status.ready || available.contains(&base.join(&file.path)),
                     );
                     value.insert(
                         "priority",
@@ -1418,6 +1511,8 @@ fn load_job(config: &DownloadConfig, id: &str) -> Result<Job> {
         }
         source.v1 = meta.v1;
         source.v2 = meta.v2;
+        let folder = check::load_folder(config, id)?;
+        let base = payload_base(config, id, folder.as_deref());
         let status = DownloadStatus {
             id: id.to_owned(),
             progress: 0.0,
@@ -1428,9 +1523,14 @@ fn load_job(config: &DownloadConfig, id: &str) -> Result<Job> {
                 .files
                 .iter()
                 .filter(|f| !f.padding)
-                .map(|f| config.data_dir.join(id).join(&f.path))
+                .map(|f| base.join(&f.path))
                 .collect(),
             message: "Verifying persisted data".into(),
+        };
+        let check = check::State {
+            folder,
+            held: check::held(config, id)?,
+            ..check::State::default()
         };
         map.insert(
             id.to_owned(),
@@ -1470,6 +1570,7 @@ fn load_job(config: &DownloadConfig, id: &str) -> Result<Job> {
                 seed_partial: Duration::ZERO,
                 upload_reserved: 0,
                 saved_control: Vec::new(),
+                check,
             },
         );
     } else {
@@ -1538,6 +1639,7 @@ fn load_job(config: &DownloadConfig, id: &str) -> Result<Job> {
                 seed_partial: Duration::ZERO,
                 upload_reserved: 0,
                 saved_control: Vec::new(),
+                check: check::State::default(),
             },
         );
     }
@@ -1628,6 +1730,7 @@ fn indexed_job(
     job.needs_rehash = needs_rehash;
     job.paused |= record.paused;
     job.failed = record.failed;
+    check::restore(config, &mut job, &record.status);
     job.counters
         .downloaded
         .store(job.control.downloaded_bytes, Ordering::Relaxed);
@@ -1654,19 +1757,47 @@ fn indexed_job(
     )?;
     Ok(job)
 }
+/// A transfer kept loaded whatever the working set holds: with no seed queue
+/// limit, every complete transfer seeds at once, as in a client that does not
+/// queue torrents.
+fn pinned(config: &DownloadConfig, job: &Job) -> bool {
+    config.seed
+        && config.max_seeding == 0
+        && job.status.ready
+        && !job.needs_rehash
+        && !job.paused
+        && !job.control.user_paused
+        && !job.control.seed_limited
+        && !job.failed
+        && !job.retiring
+        && !job.check.held
+        && job.removing.is_none()
+}
+/// The loaded transfers that count against the working set: all but the
+/// pinned seeds.
+fn working(config: &DownloadConfig, jobs: &BTreeMap<String, Job>) -> usize {
+    jobs.values().filter(|job| !pinned(config, job)).count()
+}
+/// Whether bytes moved since the transfer's counters were last saved.
+fn moved(job: &Job) -> bool {
+    job.counters.uploaded.load(Ordering::Relaxed) != job.control.uploaded_bytes
+        || job.counters.downloaded.load(Ordering::Relaxed) != job.control.downloaded_bytes
+}
 fn trim_jobs(
     config: &DownloadConfig,
     jobs: &mut BTreeMap<String, Job>,
     ceiling: usize,
 ) -> Result<()> {
-    if jobs.len() <= ceiling {
+    let loaded = working(config, jobs);
+    if loaded <= ceiling {
         return Ok(());
     }
     let mut candidates: Vec<_> = jobs
         .iter()
         .filter(|(_, j)| {
             // A transfer being removed stays resident until the manager forgets it.
-            j.removing.is_none()
+            !pinned(config, j)
+                && j.removing.is_none()
                 && !j.running
                 && j.cross_seed
                     .as_ref()
@@ -1695,7 +1826,7 @@ fn trim_jobs(
     });
     let ids: Vec<_> = candidates
         .into_iter()
-        .take(jobs.len() - ceiling)
+        .take(loaded - ceiling)
         .map(|(id, _)| id.clone())
         .collect();
     for id in ids {
@@ -1723,7 +1854,13 @@ impl Client {
     }
     /// An explicitly unprotected client on the ordinary network.
     pub fn open_with_policy(config: DownloadConfig, policy: TransferPolicy) -> Result<Self> {
-        Self::open_internal(config, policy, None, transport::direct())
+        Self::open_internal(
+            config,
+            policy,
+            None,
+            transport::direct(),
+            ClientMode::default(),
+        )
     }
     pub fn open_with_policy_and_admission(
         config: DownloadConfig,
@@ -1731,13 +1868,24 @@ impl Client {
         admission: AdmissionGate,
         network: Arc<dyn transport::Network>,
     ) -> Result<Self> {
-        Self::open_internal(config, policy, Some(admission), network)
+        Self::open_with_mode(config, policy, admission, network, ClientMode::default())
+    }
+    /// A client that downloads, or only seeds and checks files, as `mode` says.
+    pub fn open_with_mode(
+        config: DownloadConfig,
+        policy: TransferPolicy,
+        admission: AdmissionGate,
+        network: Arc<dyn transport::Network>,
+        mode: ClientMode,
+    ) -> Result<Self> {
+        Self::open_internal(config, policy, Some(admission), network, mode)
     }
     fn open_internal(
         mut config: DownloadConfig,
         policy: TransferPolicy,
         admission: Option<AdmissionGate>,
         network: Arc<dyn transport::Network>,
+        mode: ClientMode,
     ) -> Result<Self> {
         policy.validate()?;
         let download = Arc::new(RateGate::new(policy.download_limit_bps)?);
@@ -1781,6 +1929,7 @@ impl Client {
             upload,
             policy,
             network,
+            mode,
         });
         let manager = {
             let admission = admission.clone();
@@ -1884,6 +2033,9 @@ impl Client {
         if let Some(policy) = &initial_policy {
             policy.validate()?;
         }
+        if !self.policy.mode.fetch {
+            return Err("Native downloads are disabled".into());
+        }
         self.policy.network.publication()?;
         let mut source = Source::parse(&*self.policy.network, source)?;
         let _publication = self.policy.network.publication()?;
@@ -1944,6 +2096,9 @@ impl Client {
             if job.cross_seed.is_some() {
                 return Err("Seed-only cross-seed identity cannot be used for acquisition".into());
             }
+            if job.check.folder.is_some() {
+                return Err("A torrent added to a folder cannot serve a request".into());
+            }
             if (source.v1.is_some() && job.source.v1.is_none())
                 || (source.v2.is_some() && job.source.v2.is_none())
             {
@@ -1966,7 +2121,7 @@ impl Client {
             return Ok(job.status.clone());
         }
         trim_jobs(&self.config, &mut jobs, self.config.resident(31))?;
-        if jobs.len() >= self.config.resident(64) {
+        if working(&self.config, &jobs) >= self.config.resident(64) {
             return Err("Native transfer working set is busy; retry later".into());
         }
         let status = DownloadStatus {
@@ -2035,6 +2190,7 @@ impl Client {
                 running: false,
                 paused: false,
                 failed: false,
+                check: check::State::default(),
                 cancel: Arc::new(AtomicBool::new(false)),
                 peers: Vec::new(),
                 tracker_peers: BTreeSet::new(),
@@ -2207,6 +2363,9 @@ impl Client {
             return Err("A cross-seed transfer seeds from these files; remove it first".into());
         }
         let job = jobs.get_mut(id).ok_or("Unknown download")?;
+        if delete_files && job.check.folder.is_some() {
+            return Err("Mynou never deletes the files of a torrent added to a folder".into());
+        }
         // Paused as `cancel` does, so an interrupted removal leaves a paused transfer.
         atomic_write(
             &self.config.state_dir.join(format!("{id}.paused")),
@@ -2250,6 +2409,7 @@ impl Client {
         )?;
         job.control = control;
         resume_job(&self.config, job)?;
+        check::release(&self.config, job)?;
         if user_paused && !job.control.seed_limited {
             job.cancel.store(true, Ordering::Release);
             job.cancel = Arc::new(AtomicBool::new(false));
@@ -2312,6 +2472,8 @@ impl Client {
         job.saved_control = encoded;
         job.seed_partial = partial;
         job.seed_clock = None;
+        // Paused by hand: it stays paused after its check too.
+        check::release(&self.config, job)?;
         job.cancel.store(true, Ordering::Release);
         job.status.message = "Download paused".into();
         persist_index(job)
@@ -2677,7 +2839,7 @@ impl Client {
     fn load(&self, jobs: &mut BTreeMap<String, Job>, id: &str) -> Result<()> {
         if !jobs.contains_key(id) {
             trim_jobs(&self.config, jobs, self.config.resident(31))?;
-            if jobs.len() >= self.config.resident(64) {
+            if working(&self.config, jobs) >= self.config.resident(64) {
                 return Err("Native transfer working set is busy; retry later".into());
             }
             let mut job = indexed_job(&self.config, &self.index, id, &self.policy.policy)?;
@@ -2728,8 +2890,14 @@ fn aggregate(
 impl Drop for Client {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Seeds that moved no byte keep the counters they last saved: with
+        // every seed loaded, saving each one would hold up the shutdown.
+        let mut quiet = BTreeSet::new();
         if let Ok(mut jobs) = self.jobs.lock() {
-            for job in jobs.values_mut() {
+            for (id, job) in jobs.iter_mut() {
+                if pinned(&self.config, job) && !moved(job) {
+                    quiet.insert(id.clone());
+                }
                 settle_seed_clock(job);
                 job.cancel.store(true, Ordering::Release);
             }
@@ -2750,7 +2918,10 @@ impl Drop for Client {
             hub.join();
         }
         if let Ok(mut jobs) = self.jobs.lock() {
-            for job in jobs.values_mut() {
+            for (id, job) in jobs.iter_mut() {
+                if quiet.contains(id) {
+                    continue;
+                }
                 if let Err(error) = persist_control(&self.config, job) {
                     crate::error!("Could not flush native transfer controls: {error}");
                 }
@@ -2798,10 +2969,21 @@ struct AnnounceTask {
     event: discovery::TrackerEvent,
     cancel: Arc<AtomicBool>,
 }
+#[cfg(test)]
 fn select_announce(
     config: &DownloadConfig,
     jobs: &Jobs,
     cursor: &mut Option<String>,
+) -> Option<AnnounceTask> {
+    select_announce_with(config, jobs, cursor, true)
+}
+/// The next tracker announce due. A client that does not `fetch` announces
+/// complete transfers only.
+fn select_announce_with(
+    config: &DownloadConfig,
+    jobs: &Jobs,
+    cursor: &mut Option<String>,
+    fetch: bool,
 ) -> Option<AnnounceTask> {
     let mut jobs = jobs.lock().ok()?;
     let now = Instant::now();
@@ -2809,12 +2991,16 @@ fn select_announce(
     let split = ids.partition_point(|id| cursor.as_ref().is_some_and(|cursor| id <= cursor));
     for id in ids[split..].iter().chain(&ids[..split]) {
         let job = jobs.get_mut(id)?;
-        let mut urls: BTreeSet<String> = job.source.trackers.iter().cloned().collect();
-        if let Some(meta) = &job.meta {
-            urls.extend(meta.trackers.iter().cloned());
-        }
-        for url in urls.into_iter().take(256) {
-            job.announcements.entry(url).or_default();
+        // A complete transfer's trackers no longer change: with every seed
+        // loaded, listing them again at each turn would only cost time.
+        if job.announcements.is_empty() || !job.status.ready {
+            let mut urls: BTreeSet<String> = job.source.trackers.iter().cloned().collect();
+            if let Some(meta) = &job.meta {
+                urls.extend(meta.trackers.iter().cloned());
+            }
+            for url in urls.into_iter().take(256) {
+                job.announcements.entry(url).or_default();
+            }
         }
         let hash = *job
             .announce_hash
@@ -2856,7 +3042,11 @@ fn select_announce(
                 || job.control.user_paused
                 || job.control.seed_limited
                 || job.failed
-                || (job.status.selected_ready && !job.status.ready);
+                || (job.status.selected_ready && !job.status.ready)
+                || job.check.held
+                || job.check.checking
+                || (job.check.folder.is_some() && !job.check.checked)
+                || (!fetch && !job.status.ready);
             let event = if inactive {
                 if state.started && !state.stopped {
                     Some(discovery::TrackerEvent::Stopped)
@@ -3051,6 +3241,7 @@ fn select_seed_dht(
             || job.control.user_paused
             || job.control.seed_limited
             || job.failed
+            || job.check.held
             || job.dht_in_flight
             || now < job.dht_next
             || job.meta.as_ref().is_none_or(|m| m.private)
@@ -3129,6 +3320,10 @@ fn announce_seed_dht(network: &dyn transport::Network, task: DhtTask, port: u16,
 
 /// How often the download folder's free space is read.
 const ROOM_CHECK: Duration = Duration::from_secs(5);
+/// How often every retained seed is looked for, when all of them stay loaded.
+const SEED_PASS: Duration = Duration::from_secs(30);
+/// How often a loaded seed that moved no byte saves its seeding time.
+const IDLE_FLUSH: Duration = Duration::from_secs(15 * 60);
 
 /// Why downloads wait for disk space, if they do: a payload write found the
 /// download folder's disk full a few minutes ago at most, or the disk has
@@ -3152,7 +3347,7 @@ fn download_room(config: &DownloadConfig, full_at: u64) -> Option<String> {
 }
 
 /// A transfer that writes payload when it runs, and so waits for disk space:
-/// not complete, paused, failed, retiring or seed-only.
+/// not complete, paused, failed, retiring, seed-only or being checked.
 fn waits_for_room(job: &Job) -> bool {
     !job.status.ready
         && !job.status.selected_ready
@@ -3161,6 +3356,8 @@ fn waits_for_room(job: &Job) -> bool {
         && !job.failed
         && !job.retiring
         && job.cross_seed.is_none()
+        && !job.check.checking
+        && (job.check.folder.is_none() || job.check.checked)
 }
 
 fn manager_loop(
@@ -3173,6 +3370,7 @@ fn manager_loop(
     admission: Option<AdmissionGate>,
 ) {
     let mut flushed = Instant::now();
+    let mut flushed_all = Instant::now();
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     let mut announcements: Vec<JoinHandle<()>> = Vec::new();
     let mut tracker_cursor = None;
@@ -3181,6 +3379,7 @@ fn manager_loop(
     let mut queue_cursor = None;
     let mut seed_cursor = None;
     let mut seed_rotation = Instant::now();
+    let mut seed_pass: Option<Instant> = None;
     let mut seed_scan = queue::SeedScan::default();
     // When a payload write last found the disk full, and why downloads wait
     // for room, read again every few seconds.
@@ -3244,8 +3443,10 @@ fn manager_loop(
                 crate::warn!("Could not retire indexed transfer: {error}");
             }
             // Rotation only makes room: when every retained seed fits in the
-            // working set, retiring them would only reverify their data.
-            let seeds_waiting = seed_cursor.is_some() || map.len() >= config.resident(32);
+            // working set, retiring them would only reverify their data. With
+            // no seed queue limit, every seed stays loaded and none rotates.
+            let seeds_waiting = config.max_seeding != 0
+                && (seed_cursor.is_some() || map.len() >= config.resident(32));
             if config.seed && seeds_waiting && seed_rotation.elapsed() >= Duration::from_secs(30) {
                 // Retire a bounded seed window. Existing peer/announcement guards
                 // pin jobs until cancellation has drained their activity.
@@ -3323,8 +3524,9 @@ fn manager_loop(
             match candidates {
                 Ok((ids, next)) => {
                     queue_cursor = next;
+                    let mut loaded = working(&config, &map);
                     for id in ids {
-                        if map.len() >= config.resident(64) {
+                        if loaded >= config.resident(64) {
                             break;
                         }
                         if let std::collections::btree_map::Entry::Vacant(slot) =
@@ -3337,6 +3539,7 @@ fn manager_loop(
                                         job.cancel.store(true, Ordering::Release);
                                     }
                                     slot.insert(job);
+                                    loaded += 1;
                                 }
                                 Err(error) => {
                                     crate::error!("Could not load indexed transfer: {error}");
@@ -3350,25 +3553,43 @@ fn manager_loop(
                 }
                 Err(error) => crate::error!("Could not read indexed queue: {error}"),
             }
-            if config.seed && map.len() < config.resident(32) {
+            // With no seed queue limit, every seed is loaded: a page per turn,
+            // and a pass every 30 seconds for those it could not load yet.
+            let unqueued = config.max_seeding == 0;
+            let pass_due =
+                seed_cursor.is_some() || seed_pass.is_none_or(|at| at.elapsed() >= SEED_PASS);
+            let room = if !unqueued {
+                config.resident(32).saturating_sub(map.len()).min(32)
+            } else if pass_due {
+                32
+            } else {
+                0
+            };
+            if config.seed && room > 0 {
                 let candidates = index
                     .lock()
                     .map_err(|_| "Native transfer index lock is poisoned".to_owned())
-                    .and_then(|mut catalog| {
-                        catalog.seeds_page(
-                            seed_cursor.as_deref(),
-                            (config.resident(32) - map.len()).min(32),
-                        )
-                    });
+                    .and_then(|mut catalog| catalog.seeds_page(seed_cursor.as_deref(), room));
                 match candidates {
                     Ok((ids, next)) => {
+                        if next.is_none() {
+                            seed_pass = Some(Instant::now());
+                        }
                         seed_cursor = next;
+                        let mut loaded = working(&config, &map);
                         for id in ids {
                             if let std::collections::btree_map::Entry::Vacant(slot) =
                                 map.entry(id.clone())
                             {
                                 match indexed_job(&config, &index, &id, &policy.policy) {
                                     Ok(mut job) => {
+                                        // A seed to verify again waits for room.
+                                        if unqueued && !pinned(&config, &job) {
+                                            if loaded >= config.resident(32) {
+                                                continue;
+                                            }
+                                            loaded += 1;
+                                        }
                                         job.seed_queued =
                                             policy.seed_queue.waiting(config.seed, &job);
                                         if job.seed_queued {
@@ -3421,18 +3642,30 @@ fn manager_loop(
             }
         }
         if workers.len() < config.download_slots() {
+            let fetch = policy.mode.fetch;
             let selected = jobs.lock().ok().and_then(|mut jobs| {
+                // One check reads the disk at a time, as in a torrent client.
+                let checking = jobs.values().any(|j| j.running && j.check.checking);
                 let id = jobs
                     .iter()
                     .filter(|(_, j)| {
-                        j.admitted
+                        let runnable = j.admitted
                             && !j.persistence_failed.load(Ordering::Acquire)
                             && !j.retiring
                             && !j.seed_queued
                             && !j.running
                             && !j.paused
                             && !j.control.user_paused
-                            && !j.failed
+                            && !j.failed;
+                        if !runnable {
+                            return false;
+                        }
+                        if check::due(j, fetch) {
+                            return !checking;
+                        }
+                        // A seed-only client verifies cross-seeds that download nothing.
+                        !j.check.held
+                            && (fetch || j.cross_seed.as_ref().is_some_and(|r| !r.downloads()))
                             && (short_of_room.is_none() || !waits_for_room(j))
                             && ((!j.status.ready && !j.status.selected_ready)
                                 || (j.needs_rehash && config.seed && !j.control.seed_limited))
@@ -3446,6 +3679,7 @@ fn manager_loop(
                     })
                     .map(|(id, _)| id.clone())?;
                 let job = jobs.get_mut(&id)?;
+                job.check.checking = check::due(job, fetch);
                 if job.needs_rehash {
                     job.needs_rehash = false;
                     job.status.ready = false;
@@ -3453,6 +3687,9 @@ fn manager_loop(
                     job.status.available_files.clear();
                     job.status.progress = 0.0;
                     job.status.message = "Verifying persisted data".into();
+                }
+                if job.check.checking {
+                    job.status.message = "Checking files".into();
                 }
                 job.running = true;
                 if job.cancel.load(Ordering::Acquire) {
@@ -3494,6 +3731,7 @@ fn manager_loop(
                         && let Some(job) = jobs.get_mut(&id)
                     {
                         job.running = false;
+                        job.check.checking = false;
                     }
                 });
                 match spawned {
@@ -3503,6 +3741,7 @@ fn manager_loop(
                             && let Some(job) = jobs.get_mut(&started)
                         {
                             job.running = false;
+                            job.check.checking = false;
                         }
                     }
                 }
@@ -3522,15 +3761,16 @@ fn manager_loop(
             Dht(DhtTask),
         }
         while announcements.len() < config.download_slots().min(4) {
+            let fetch = policy.mode.fetch;
             let task = if dht_turn {
                 select_seed_dht(&config, &jobs, &mut dht_cursor)
                     .map(DiscoveryTask::Dht)
                     .or_else(|| {
-                        select_announce(&config, &jobs, &mut tracker_cursor)
+                        select_announce_with(&config, &jobs, &mut tracker_cursor, fetch)
                             .map(DiscoveryTask::Tracker)
                     })
             } else {
-                select_announce(&config, &jobs, &mut tracker_cursor)
+                select_announce_with(&config, &jobs, &mut tracker_cursor, fetch)
                     .map(DiscoveryTask::Tracker)
                     .or_else(|| {
                         select_seed_dht(&config, &jobs, &mut dht_cursor).map(DiscoveryTask::Dht)
@@ -3556,8 +3796,18 @@ fn manager_loop(
             // in flushes for about half of each second. Commands are saved when
             // given, `Client::drop` saves everything on shutdown, and verified
             // pieces are found again on restart.
-            (flushed.elapsed() >= Duration::from_secs(30))
-                .then(|| map.keys().cloned().collect::<Vec<_>>())
+            // A loaded seed that moved no byte only adds seeding time: it is
+            // saved less often, since every seed may be loaded.
+            let all = flushed_all.elapsed() >= IDLE_FLUSH;
+            (flushed.elapsed() >= Duration::from_secs(30)).then(|| {
+                if all {
+                    flushed_all = Instant::now();
+                }
+                map.iter()
+                    .filter(|(_, job)| all || !pinned(&config, job) || moved(job))
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>()
+            })
         } else {
             None
         };
@@ -3611,6 +3861,7 @@ fn update(
     {
         return Err("Download interrupted".into());
     }
+    let base = job_base(config, job);
     let completed = ready && !job.status.ready;
     job.status.progress = progress;
     job.status.ready = ready;
@@ -3626,7 +3877,7 @@ fn update(
                 .files
                 .iter()
                 .filter(|f| !f.padding)
-                .map(|f| config.data_dir.join(id).join(&f.path))
+                .map(|f| base.join(&f.path))
                 .collect();
         }
         job.source.v1 = meta.v1;
@@ -3678,14 +3929,18 @@ fn download(
     peer_id: &[u8; 20],
     policy: &PolicyRuntime,
 ) -> Result<()> {
+    let (seed_only, checking) = {
+        let jobs = jobs
+            .lock()
+            .map_err(|_| "BitTorrent state lock is poisoned")?;
+        let job = jobs.get(id).ok_or("Download no longer exists")?;
+        (job.cross_seed.is_some(), job.check.checking)
+    };
+    // A check reads local files only.
+    if checking {
+        return check::run((config, jobs, stop, id), policy);
+    }
     policy.network.publication()?;
-    let seed_only = jobs
-        .lock()
-        .map_err(|_| "BitTorrent state lock is poisoned")?
-        .get(id)
-        .ok_or("Download no longer exists")?
-        .cross_seed
-        .is_some();
     if seed_only {
         return cross_seed::verify((config, jobs, stop, id), peer_id, policy);
     }
@@ -3712,7 +3967,7 @@ fn download_sequential(
     peer_id: &[u8; 20],
     policy: &PolicyRuntime,
 ) -> Result<()> {
-    let (mut source, mut meta, counters) = {
+    let (mut source, mut meta, counters, base, own) = {
         let jobs = jobs
             .lock()
             .map_err(|_| "BitTorrent state lock is poisoned")?;
@@ -3721,10 +3976,11 @@ fn download_sequential(
             job.source.clone(),
             job.meta.as_ref().map(|m| (**m).clone()),
             job.counters.clone(),
+            job_base(config, job),
+            job.check.folder.is_none(),
         )
     };
-    let base = config.data_dir.join(id);
-    mkdir_private(&base)?;
+    prepare_base(&base, own)?;
     let mut have = Vec::new();
     let mut scanned = false;
     let mut addresses: BTreeSet<SocketAddr> = source
@@ -3773,6 +4029,7 @@ fn download_sequential(
                 sync_files(&complete, &base, stop)?;
                 let _publication = policy.network.publication()?;
                 persist_meta(config, id, &complete)?;
+                check::record_complete(config, id, &complete, &base);
                 update(
                     (jobs, stop),
                     id,
@@ -4009,6 +4266,18 @@ fn prepare_selected_files(
             continue;
         }
         let path = confined(base, &f.path)?;
+        // A file shared with another path keeps its data and its size: its
+        // pieces are verified, and it is never opened for writing.
+        if let Some(metadata) = shared_file(&path)? {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.len() != f.length {
+                return Err(SHARED.into());
+            }
+            if !identities.insert((metadata.dev(), metadata.ino())) {
+                return Err("Torrent payload paths alias the same file".into());
+            }
+            continue;
+        }
         inspect_media_file(&path)?;
         if let Some(parent) = path.parent() {
             let relative = parent
@@ -4127,7 +4396,7 @@ fn read_piece(meta: &Meta, base: &Path, index: usize) -> Result<Vec<u8>> {
         let a = start.max(f.offset);
         let b = end.min(f.offset + f.length);
         let path = confined(base, &f.path)?;
-        inspect_media_file(&path)?;
+        readable_media_file(&path)?;
         let mut file = File::open(path).map_err(|_| "Could not read media file")?;
         file.seek(SeekFrom::Start(a - f.offset))
             .and_then(|_| file.read_exact(&mut data[(a - start) as usize..(b - start) as usize]))
@@ -4163,6 +4432,18 @@ fn write_piece(meta: &Meta, base: &Path, index: usize, data: &[u8]) -> Result<()
             continue;
         }
         let path = confined(base, &f.path)?;
+        if shared_file(&path)?.is_some() {
+            // Never written: a verified piece only needs the bytes it holds.
+            let mut held = vec![0; block.len()];
+            let mut file = File::open(&path).map_err(|_| "Could not read media file")?;
+            file.seek(SeekFrom::Start(a - f.offset))
+                .and_then(|_| file.read_exact(&mut held))
+                .map_err(|_| SHARED)?;
+            if held != block {
+                return Err(SHARED.into());
+            }
+            continue;
+        }
         inspect_media_file(&path)?;
         let mut file = OpenOptions::new()
             .write(true)
@@ -4189,6 +4470,10 @@ fn sync_selected_files(
         }
         if !f.padding && selected.is_none_or(|files| files[index]) {
             let path = confined(base, &f.path)?;
+            // Never written, so nothing to synchronize.
+            if shared_file(&path)?.is_some() {
+                continue;
+            }
             inspect_media_file(&path)?;
             OpenOptions::new()
                 .write(true)
@@ -4421,6 +4706,7 @@ fn peer_available(
         || job.control.user_paused
         || job.control.seed_limited
         || job.failed
+        || job.check.held
         || cancel.load(Ordering::Acquire)
         || !Arc::ptr_eq(&job.cancel, cancel)
     {
@@ -4515,7 +4801,7 @@ fn serve_peer(
                 .map_err(|_| "BitTorrent state lock is poisoned")?;
             if !map.contains_key(&id) {
                 trim_jobs(config, &mut map, config.resident(31))?;
-                if map.len() >= config.resident(64) {
+                if working(config, &map) >= config.resident(64) {
                     return Err("Native transfer working set is busy".into());
                 }
                 let mut job = indexed_job(config, index, &id, &policy.policy)?;
@@ -4535,7 +4821,18 @@ fn serve_peer(
             }
         }
     }
-    let (torrent_id, meta, ready, known_peers, cancel, counters, upload_gate, reuse, inbound) = {
+    let (
+        torrent_id,
+        meta,
+        ready,
+        known_peers,
+        cancel,
+        counters,
+        upload_gate,
+        reuse,
+        inbound,
+        base,
+    ) = {
         let mut jobs = jobs
             .lock()
             .map_err(|_| "BitTorrent state lock is poisoned")?;
@@ -4552,6 +4849,10 @@ fn serve_peer(
                     || job.control.user_paused
                     || job.control.seed_limited
                     || job.failed
+                    || job.check.held
+                    || job.check.checking
+                    || (job.check.folder.is_some() && !job.check.checked)
+                    || (!policy.mode.fetch && !job.status.ready)
                     || job.cancel.load(Ordering::Acquire)
                 {
                     return None;
@@ -4569,6 +4870,7 @@ fn serve_peer(
                         job.upload_gate.clone(),
                         job.cross_seed.clone(),
                         job.inbound.clone(),
+                        job_base(config, job),
                     ))
                 } else {
                     None
@@ -4660,7 +4962,6 @@ fn serve_peer(
     };
     let mut metadata_id = None;
     let mut pex_id = None;
-    let base = config.data_dir.join(&torrent_id);
     let mut cached_piece: Option<(usize, Vec<u8>)> = None;
     while !stop.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) {
         let (id, payload) = wire::read_message(&mut stream, Some(&cancel))?;
@@ -5286,6 +5587,7 @@ mod control_runtime_tests {
             seed_partial: Duration::ZERO,
             upload_reserved: 0,
             saved_control: Vec::new(),
+            check: check::State::default(),
         }
     }
 

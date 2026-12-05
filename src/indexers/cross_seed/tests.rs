@@ -10,6 +10,7 @@ fn source(files: &[(&str, u64)]) -> ReuseSource {
     ReuseSource {
         id: "a".repeat(40),
         name: "Show".into(),
+        root: PathBuf::new(),
         files: files
             .iter()
             .enumerate()
