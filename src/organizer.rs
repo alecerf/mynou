@@ -1440,8 +1440,7 @@ fn import_destination(
                 let before = fingerprint(&input)?;
                 owns_temporary = true;
                 // `fs::copy` clones with `fclonefileat` on macOS.
-                fs::copy(source, &temporary)
-                    .map_err(|error| copy_error(&error))?;
+                fs::copy(source, &temporary).map_err(|error| copy_error(&error))?;
                 fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
                     .map_err(|error| error.to_string())?;
                 // The path still names the file that was opened and checked,
