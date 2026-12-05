@@ -553,6 +553,7 @@ fn queued(
         seed_partial: Duration::ZERO,
         upload_reserved: 0,
         saved_control: Vec::new(),
+        check: check::State::default(),
     })
 }
 
@@ -627,6 +628,10 @@ impl Client {
         {
             return Err("Cross-seed source must be a fully verified ordinary transfer".into());
         }
+        // Its files are read from the source's own folder.
+        if source.check.folder.is_some() {
+            return Err("Add a cross-seed of a torrent added to a folder to a folder too".into());
+        }
         let reuse = CrossSeed::bind(
             (source_id, &id),
             source.meta.clone().ok_or("Missing source metadata")?,
@@ -635,7 +640,7 @@ impl Client {
             Some(request.missing_limit),
         )?;
         trim_jobs(&self.config, &mut jobs, self.config.resident(31))?;
-        if jobs.len() >= self.config.resident(64) {
+        if working(&self.config, &jobs) >= self.config.resident(64) {
             return Err("Native transfer working set is busy; retry later".into());
         }
         let order = self
@@ -1119,6 +1124,10 @@ pub struct ReuseSource {
     pub id: String,
     /// The metadata name: the single file or the root directory.
     pub name: String,
+    /// The directory that holds its files: each one is `root/<path>`. A
+    /// torrent added to a folder has that folder; any other transfer has its
+    /// own folder in the download folder.
+    pub root: PathBuf,
     /// Original non-padding metadata index, relative path and length.
     pub files: Vec<(usize, PathBuf, u64)>,
     pub total: u64,
@@ -1182,7 +1191,8 @@ impl Client {
                     (
                         job.meta.clone(),
                         job.status.ready && !job.needs_rehash && !job.failed,
-                        job.paused || job.control.user_paused,
+                        job.paused || job.control.user_paused || job.check.held,
+                        super::job_base(&self.config, job),
                     )
                 })
             };
@@ -1190,11 +1200,14 @@ impl Client {
             if !record.status.ready && !resident.as_ref().is_some_and(|state| state.1) {
                 continue;
             }
-            let (meta, ready, paused) = match resident {
+            let (meta, ready, paused, root) = match resident {
                 Some(state) => state,
                 // Damaged inactive metadata is reported by the transfer itself.
                 None => match super::load_job(&self.config, &id) {
-                    Ok(job) => (job.meta, false, false),
+                    Ok(job) => {
+                        let root = super::job_base(&self.config, &job);
+                        (job.meta, false, false, root)
+                    }
                     Err(_) => continue,
                 },
             };
@@ -1217,6 +1230,7 @@ impl Client {
             sources.push(ReuseSource {
                 id,
                 name: name.to_owned(),
+                root,
                 total: files.iter().map(|file| file.2).sum(),
                 files,
                 ready,
@@ -1332,6 +1346,7 @@ mod tests {
             download: Arc::new(RateGate::default()),
             upload: Arc::new(RateGate::default()),
             network: super::super::transport::direct(),
+            mode: ClientMode::default(),
         };
         let old = job.cancel.clone();
         let jobs: Jobs = Arc::new(Mutex::new(BTreeMap::from([(id.clone(), job)])));
