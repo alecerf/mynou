@@ -1,8 +1,9 @@
-//! Free space on the disks Mynou writes media to.
+//! Free space on the disks Mynou writes media to, and their kind.
 //!
-//! The standard library cannot tell how much room a disk has left, so this
-//! module asks the system with `fstatfs`. It is the only call outside the
-//! standard library, and the only `unsafe` code besides the SHA instructions.
+//! The standard library cannot tell how much room a disk has left, or which
+//! file system it uses, so this module asks the system with `fstatfs`. It is
+//! the only call outside the standard library, and the only `unsafe` code
+//! besides the SHA instructions.
 
 use std::fs::File;
 use std::io;
@@ -17,9 +18,9 @@ pub const WAITING: &str = "Waiting for disk space";
 pub const RETRY_SECS: u64 = 300;
 
 /// The start of macOS's `struct statfs` with 64-bit inodes (`sys/mount.h`),
-/// with room to spare for the rest: only the block size and the blocks an
-/// unprivileged process may use are read. The system's structure takes 2168
-/// bytes.
+/// with room to spare for the rest: only the block size, the blocks an
+/// unprivileged process may use and the file system's type name are read.
+/// The system's structure takes 2168 bytes.
 #[repr(C)]
 struct StatFs {
     bsize: u32,
@@ -27,7 +28,15 @@ struct StatFs {
     _blocks: u64,
     _bfree: u64,
     bavail: u64,
-    _rest: [u8; 4064],
+    _files: u64,
+    _ffree: u64,
+    _fsid: [i32; 2],
+    _owner: u32,
+    _type: u32,
+    _flags: u32,
+    _fssubtype: u32,
+    fstypename: [u8; 16],
+    _rest: [u8; 4008],
 }
 
 unsafe extern "C" {
@@ -41,21 +50,39 @@ pub fn free_bytes(path: &Path) -> io::Result<u64> {
         .ancestors()
         .find(|folder| folder.exists())
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-    let file = File::open(existing)?;
+    let stats = stats(&File::open(existing)?)?;
+    Ok(stats.bavail.saturating_mul(u64::from(stats.bsize)))
+}
+
+/// Whether `file` is on an APFS volume. Asking the volume of the open file
+/// itself also finds the data volume behind firmlinks such as /Users.
+pub fn apfs(file: &File) -> io::Result<bool> {
+    Ok(stats(file)?.fstypename.starts_with(b"apfs\0"))
+}
+
+fn stats(file: &File) -> io::Result<StatFs> {
     let mut stats = StatFs {
         bsize: 0,
         _iosize: 0,
         _blocks: 0,
         _bfree: 0,
         bavail: 0,
-        _rest: [0; 4064],
+        _files: 0,
+        _ffree: 0,
+        _fsid: [0; 2],
+        _owner: 0,
+        _type: 0,
+        _flags: 0,
+        _fssubtype: 0,
+        fstypename: [0; 16],
+        _rest: [0; 4008],
     };
     // SAFETY: `stats` is writable and larger than the system's structure, and
     // `file` keeps the descriptor open for the whole call.
     if unsafe { fstatfs(file.as_raw_fd(), &mut stats) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(stats.bavail.saturating_mul(u64::from(stats.bsize)))
+    Ok(stats)
 }
 
 /// Whether a write failed because its disk is full.
@@ -112,6 +139,13 @@ mod tests {
         assert!(free > 0);
         let later = folder.join("mynou-not-created").join("films");
         assert!(free_bytes(&later).unwrap() > 0);
+    }
+
+    #[test]
+    fn the_file_system_of_an_open_file_is_named_by_the_system() {
+        // macOS starts from an APFS volume; its devices are on devfs.
+        assert!(apfs(&File::open("/").unwrap()).unwrap());
+        assert!(!apfs(&File::open("/dev").unwrap()).unwrap());
     }
 
     #[test]
