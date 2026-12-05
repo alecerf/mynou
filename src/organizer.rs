@@ -1102,43 +1102,11 @@ fn same_device(file: &File, directory: &Path) -> Result<bool> {
 /// Whether `file` lives on an APFS volume, the only one whose copies are
 /// clones. Other volumes that take hard links (HFS+, NFS) have no clones:
 /// `fs::copy` would copy every byte there, without cancellation or a check.
-/// Each APFS mount point listed by `mount` is compared by device, which
-/// also finds the data volume behind firmlinks such as /Users.
+/// The system names the file's volume: no process is spawned, so none can
+/// hold another import's lock while it starts. A volume it cannot name gets
+/// the verified copy.
 fn on_apfs(file: &File) -> Result<bool> {
-    let device = file.metadata().map_err(|error| error.to_string())?.dev();
-    let child = {
-        // Until it execs, the child holds every descriptor of this process,
-        // import locks included: a test build waits for no lock meanwhile
-        // (see `try_lock_file`).
-        #[cfg(test)]
-        let _spawning = crate::store::SPAWNING
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::process::Command::new("/sbin/mount")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-    };
-    let Ok(output) = child.and_then(std::process::Child::wait_with_output) else {
-        return Ok(false);
-    };
-    if !output.status.success() {
-        return Ok(false);
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(apfs_mount_point)
-        .any(|point| fs::metadata(point).is_ok_and(|metadata| metadata.dev() == device)))
-}
-
-/// The mount point of a `mount` line such as
-/// `/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled)`, when the
-/// volume is APFS.
-fn apfs_mount_point(line: &str) -> Option<&str> {
-    let (_, rest) = line.split_once(" on ")?;
-    let (point, options) = rest.rsplit_once(" (")?;
-    (options.split([',', ')']).next()? == "apfs").then_some(point)
+    Ok(crate::disk::apfs(file).unwrap_or(false))
 }
 
 /// The length and SHA-256 of a regular file, read without following links.
