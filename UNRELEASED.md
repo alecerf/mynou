@@ -5,3 +5,7 @@ Cross-seed discovery now searches for every complete transfer Mynou seeds, inclu
 ## Added: IRC announcements with a release name and a download link
 
 An IRC source can now read announcements that name a release and link to it, through a declarative pattern and a download link template filled from saved secrets, and accept up to 4 announcers given as `nick!user@host` or a bare nickname; each release joins the feed watch of the indexer you name, so the same wanted titles, library upgrades and profiles decide, and nothing is downloaded while downloads are off.
+
+## Added: Seed torrents from files already on disk
+
+`POST /api/transfers` adds a torrent over files already in the download folder: Mynou checks them in place, without writing, and seeds a complete torrent even while downloads are off; missing pieces download only while they are on. `POST /api/transfers/control` pauses, resumes or checks again up to 500 transfers at once.

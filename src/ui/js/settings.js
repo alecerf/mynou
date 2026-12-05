@@ -52,13 +52,14 @@ const SETTING_GROUPS = [
     ['library.series_root', 'Series folder', 'text', { folder: true, hint: 'A full path on the Mac running Mynou.' }],
   ]],
   ['downloads', 'Downloads', 'How the built-in client fetches releases.', [
-    ['downloads.enabled', 'Download torrents', 'check', { hint: 'Off: nothing downloads or seeds, and requests wait. Titles already in Plex are still found, for example while you move an existing library.' }],
+    ['downloads.enabled', 'Download torrents', 'check', { hint: 'Off: nothing downloads and requests wait, but complete torrents keep seeding. Titles already in Plex are still found, for example while you move an existing library.' }],
     ['downloads.data_dir', 'Download folder', 'text', { folder: true, hint: 'A full path on the Mac running Mynou.' }],
     ['downloads.min_free_bytes', 'Keep free on each disk', 'number', { scale: GB, unit: 'GB', zero: 'No minimum', hint: 'Below this much free space, downloads pause and films and episodes wait to be filed, on the download folder’s disk and on the library’s. Nothing fails: they go on by themselves once there is room again. With no minimum, they still wait when a disk is full.' }],
     ['downloads.max_active', 'Downloads at once', 'number', { zero: 'No limit', hint: 'Empty for no limit: every download runs at once.' }],
     ['downloads.max_peers', 'Peers per download', 'number', { zero: 'No limit', hint: 'More peers, faster downloads. Empty for no limit: as many as the swarm offers and memory allows.' }],
     ['downloads.download_limit_bps', 'Download speed limit', 'number', { scale: MB, unit: 'MB/s', zero: 'No limit' }],
     ['downloads.upload_limit_bps', 'Upload speed limit', 'number', { scale: MB, unit: 'MB/s', zero: 'No limit' }],
+    ['downloads.check_limit_bps', 'Check speed limit', 'number', { scale: MB, unit: 'MB/s', zero: 'No limit', hint: 'How fast Mynou reads a torrent’s files to check them: when it is added over files already on disk, or checked again. One torrent is checked at a time.' }],
     ['downloads.cross_seed_missing_bytes', 'Cross-seed extras', 'number', { scale: MB, unit: 'MB', zero: 'None', hint: 'A cross-seed may download the small files it lacks, such as an .nfo or a sample, up to this much. Video is never downloaded.' }],
   ]],
   ['downloads', 'Wanted titles', 'Films and episodes without an acceptable release yet. Feeds and IRC take one as soon as it appears; Mynou also searches for them again, slowly.', [
