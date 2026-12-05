@@ -818,27 +818,23 @@ impl Event {
 
 // `open(2)` flags std does not name, from each target's `<fcntl.h>`. Tests pin
 // the values per target; another target must add its own before it builds.
-#[cfg(target_os = "macos")]
-pub(crate) const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(target_os = "macos")]
-pub(crate) const O_NONBLOCK: i32 = 0x0004;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) const O_NOFOLLOW: i32 = 0o400_000;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(crate) const O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-pub(crate) const O_NONBLOCK: i32 = 0o4_000;
-#[cfg(not(any(
-    target_os = "macos",
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-)))]
-compile_error!("private store opens need this target's O_NOFOLLOW and O_NONBLOCK values");
+cfg_select! {
+    target_os = "macos" => {
+        pub(crate) const O_NOFOLLOW: i32 = 0x0100;
+        pub(crate) const O_NONBLOCK: i32 = 0x0004;
+    }
+    all(target_os = "linux", target_arch = "x86_64") => {
+        pub(crate) const O_NOFOLLOW: i32 = 0o400_000;
+        pub(crate) const O_NONBLOCK: i32 = 0o4_000;
+    }
+    all(target_os = "linux", target_arch = "aarch64") => {
+        pub(crate) const O_NOFOLLOW: i32 = 0o100_000;
+        pub(crate) const O_NONBLOCK: i32 = 0o4_000;
+    }
+    _ => {
+        compile_error!("private store opens need this target's O_NOFOLLOW and O_NONBLOCK values");
+    }
+}
 
 /// Private store opens refuse a final symbolic link and never wait on a FIFO
 /// or device swapped in after inspection. `O_NONBLOCK` has no effect on regular
