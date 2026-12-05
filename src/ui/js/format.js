@@ -20,6 +20,7 @@ const LABELS = {
     same_acquisition: 'Already the chosen release', upgrade_available: 'Upgrade available', entry_changed: 'Changed during the check',
     upgrade_pending: 'Upgrade on its way', imports_missing: 'File missing', cutoff_reached: 'Quality goal reached',
     search_unavailable: 'Search unavailable', no_improvement: 'No better release', shared_group_upgrade_required: 'Upgrade as a group',
+    excluded: 'Excluded: kept as it is',
   },
 };
 // Words that keep their capitals when a field name becomes a label.

@@ -32,6 +32,7 @@
   <link rel="modulepreload" href="/js/settings.js">
   <link rel="modulepreload" href="/js/requests.js">
   <link rel="modulepreload" href="/js/storage.js">
+  <link rel="modulepreload" href="/js/exclusions.js">
   <link rel="modulepreload" href="/js/logs.js">
   <link rel="modulepreload" href="/js/releases.js">
   <link rel="modulepreload" href="/js/quality.js">
@@ -59,6 +60,7 @@
     <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
     <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 12 7-12 7Z"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-block" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/></symbol>
     <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 3h4M6 7l1 13h10l1-13M10 11v6M14 11v6"/></symbol>
     <symbol id="i-retry" viewBox="0 0 24 24"><path d="M20 8a8 8 0 1 0 0 8M20 3v5h-5"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3 2 20h20Z"/><path d="M12 10v4M12 17h.01"/></symbol>
@@ -151,6 +153,7 @@
           </div>
           <div class="heading-actions">
             <a class="secondary button-link" href="#storage"><svg class="icon" aria-hidden="true"><use href="#i-storage"></use></svg><span>Free up space</span></a>
+            <a class="secondary button-link" href="#exclusions"><svg class="icon" aria-hidden="true"><use href="#i-block"></use></svg><span>Exclusions</span></a>
             <button type="button" id="check-upgrades" class="secondary"><svg class="icon" aria-hidden="true"><use href="#i-sync"></use></svg><span>Check for upgrades</span></button>
           </div>
         </header>
@@ -242,6 +245,19 @@
         <ol id="storage-earlier" class="activity-list" aria-labelledby="t-earlier"></ol>
         <div class="section-heading"><div><h2 id="t-finished">Finished downloads</h2><p>Downloads already in your library, still shared with other people. On the library's own APFS disk, a download and its library copy share their space: removing the download alone frees little.</p></div></div>
         <ol id="storage-downloads" class="activity-list" aria-labelledby="t-finished"></ol>
+      </section>
+
+      <section id="view-exclusions" class="view compact" aria-labelledby="t-exclusions" hidden>
+        <header class="page-heading">
+          <div>
+            <h1 id="t-exclusions">Exclusions</h1>
+            <p class="intro">Films, series, seasons and episodes Mynou never fetches, whoever asks for them. Excluding deletes no file and stops no sharing; lifting an exclusion brings back what was asked.</p>
+          </div>
+          <button type="button" id="exclusions-refresh" class="secondary"><svg class="icon" aria-hidden="true"><use href="#i-sync"></use></svg><span>Look again</span></button>
+        </header>
+        <p id="exclusions-meta" class="collection-meta" role="status" hidden></p>
+        <ol id="exclusions-items" class="activity-list" aria-labelledby="t-exclusions"></ol>
+        <div class="actions"><button type="button" id="exclusions-more" hidden>Load more</button></div>
       </section>
 
       <section id="view-logs" class="view compact" aria-labelledby="t-logs" hidden>

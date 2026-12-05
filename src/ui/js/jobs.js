@@ -6,6 +6,7 @@ import { link } from './link.js';
 import { data, views, itemsOf, titleOf, emptyOrError, byUpdated, transferOf, transferSizes, rateOf, jobsTail, jobsLoaded } from './store.js';
 import { openReleases, requestSearch } from './releases.js';
 import { titleQuality } from './quality.js';
+import { exclusionButton, titleExclusions } from './exclusions.js';
 
 // Jobs: one row per request, server-side search and the job detail.
 
@@ -151,6 +152,20 @@ export async function openJob(job, back) {
     h('p', {}, [`${Math.round(fractionOf(job.progress) * 100)}%`, total && `${formatBytes(Math.min(done, total))} of ${formatBytes(total)}`,
       rate && `${formatBytes(rate)}/s`, rate && total > done && `${duration((total - done) / rate)} left`].filter(Boolean).join(' · '))) : null;
   if (progress) setProgress($('.progress', progress), `sheet:${job.id}`, fractionOf(job.progress));
+  // A film or an episode can be excluded from its sheet: Mynou then never fetches it again.
+  if (request.tmdb_id != null && ['movie', 'episode'].includes(request.kind)) {
+    const film = request.kind === 'movie';
+    const scope = film ? { kind: 'movie', tmdb_id: request.tmdb_id, title, year: request.year }
+      : { kind: 'episode', tmdb_id: request.tmdb_id, season: request.season, episode: request.episode, title, year: request.year };
+    const read = () => titleExclusions(film ? 'movie' : 'series', request.tmdb_id).catch(() => null);
+    const place = (rows) => {
+      actions.querySelector('[data-exclusion]')?.remove();
+      const button = exclusionButton(scope, rows, () => read().then(place));
+      button.dataset.exclusion = '';
+      actions.append(button);
+    };
+    read().then(place);
+  }
 
   const side = h('div', {},
     sheetPoster(title, tone, artFor(request), episode ? episodeCode(request) : Number(request.year) ? String(request.year) : ''),
