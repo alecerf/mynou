@@ -160,6 +160,76 @@ fn episodes_and_season_packs_parse_with_the_episode_markers() {
 }
 
 #[test]
+fn titles_survive_a_rename_but_not_another_numbering_or_year() {
+    let titled = |name| super::titled(name).unwrap();
+    let episode = titled("Show.Name.S01E02.1080p.WEB.H264-GRP.mkv");
+    assert_eq!(
+        episode,
+        super::Titled {
+            title: "show name".into(),
+            year: None,
+            season: Some(1),
+            episode: Some(2),
+        }
+    );
+    // Another source adds the year and spells the codec otherwise.
+    let renamed = titled("Show Name 2019 S01E02 MULTi 1080p WEB x265-GRP");
+    assert_eq!(renamed.year, Some(2019));
+    assert!(super::resembles(&episode, &renamed));
+    for other in [
+        "Show.Name.S01E03.1080p.WEB-GRP",
+        "Show.Name.S01.1080p.WEB-GRP",
+    ] {
+        assert!(!super::resembles(&episode, &titled(other)), "{other}");
+    }
+    let movie = titled("Some.Movie.2020.1080p.BluRay.x264-GRP");
+    assert_eq!(movie.title, "some movie");
+    assert_eq!((movie.year, movie.season), (Some(2020), None));
+    let dubbed = titled("Some Movie (2020) MULTi VFF 1080p BluRay AC3 x264-GRP");
+    assert!(super::resembles(&movie, &dubbed));
+    let remake = titled("Some.Movie.1998.1080p.BluRay-GRP");
+    assert!(!super::resembles(&movie, &remake));
+    // A number first belongs to the title.
+    assert_eq!(titled("1917.2019.2160p.WEB").title, "1917");
+    for unparsed in ["Movie", "S01E01.1080p", "Show.S01E01E02.1080p"] {
+        assert_eq!(super::titled(unparsed), None, "{unparsed}");
+    }
+}
+
+#[test]
+fn a_movie_or_episode_is_also_searched_by_its_title() {
+    let query = super::title_query;
+    assert_eq!(
+        query("Show.Name.S01E02.1080p.WEB-GRP").as_deref(),
+        Some("Show Name S01E02")
+    );
+    assert_eq!(
+        query("Show.Name.2019.S01E02.1080p.WEB-GRP").as_deref(),
+        Some("Show Name S01E02")
+    );
+    assert_eq!(
+        query("Some.Movie.2020.1080p.BluRay-GRP.mkv").as_deref(),
+        Some("Some Movie 2020")
+    );
+    // A season pack has its season query; a bare title needs no other.
+    for none in [
+        "Show.Name.S01.1080p.WEB-GRP",
+        "Some Movie 2020",
+        "Some Movie 1080p",
+    ] {
+        assert_eq!(query(none), None, "{none}");
+    }
+}
+
+#[test]
+fn a_renamed_release_must_be_within_five_percent_of_the_size() {
+    assert!(super::near(1_000, 1_000));
+    assert!(super::near(1_050, 1_000) && super::near(950, 1_000));
+    assert!(!super::near(1_051, 1_000) && !super::near(949, 1_000));
+    assert!(!super::near(u64::MAX, 1 << 40));
+}
+
+#[test]
 fn run_requests_are_strict() {
     let parse = |text: &str| Run::from_json(&json::parse(text).unwrap());
     let run = parse(&format!(

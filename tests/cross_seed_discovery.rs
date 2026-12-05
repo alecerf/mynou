@@ -437,7 +437,12 @@ fn feeds_and_completion_searches_register_only_verified_layouts_once() {
     // No payload, copy or link was created for any candidate.
     assert_eq!(data_dirs(&f.cfg.downloads.data_dir), 1);
 
-    // Remembered entries and searches need no further request or download.
+    // The next pass searches the episode's title, whose results are already
+    // here; then remembered entries and searches need no further request.
+    let titled = engine.cross_seed_discover(&Run::default()).unwrap();
+    assert_eq!(number(&titled, "searches"), 1);
+    assert_eq!(number(&titled, "added"), 0);
+    assert_eq!(indexer.downloads(), 9);
     let before = indexer.requests();
     engine.cross_seed_discover(&Run::default()).unwrap();
     assert_eq!(indexer.requests(), before);
@@ -452,9 +457,9 @@ fn feeds_and_completion_searches_register_only_verified_layouts_once() {
         .unwrap();
     assert_eq!(number(&repeat, "added"), 0, "{}", json::stringify(&repeat));
     // Forced: the feed and the search are read again, the search's own
-    // candidates already exist, and nothing is downloaded twice except the
+    // candidates already exist, and nothing is downloaded again except the
     // subset result without an advertised hash.
-    assert_eq!(indexer.downloads(), 9);
+    assert_eq!(indexer.downloads(), 10);
     let status = engine.cross_seed_status().unwrap();
     assert_eq!(status.get("added_total").and_then(Value::as_str), Some("3"));
     let counts = status.get("counts").unwrap();
@@ -739,4 +744,106 @@ fn an_episode_is_reused_from_the_local_season_pack_its_season_search_finds() {
     assert!(transfer(&engine, &other_id).is_none());
     drop(engine);
     drop(scratch);
+}
+
+#[test]
+fn a_renamed_release_is_found_by_its_title_and_size_then_verified() {
+    let indexer = Indexer::open();
+    let f = fixture(&indexer);
+    let total = (f.video.len() + f.nfo.len()) as u64;
+    let files: [(&str, &[u8]); 2] = [("ep.mkv", &f.video), ("info.nfo", &f.nfo)];
+    // Another source added the year and spells the codec otherwise.
+    let (renamed, renamed_id) = metainfo("Show.2021.S01E01.1080p.WEB.H264-GRP", &files, "B");
+    let (found, found_id) = metainfo("Show.S01E01.MULTi.1080p.WEB.x264-GRP", &files, "C");
+    indexer.publish("renamed", &renamed);
+    indexer.publish("found", &found);
+    let renamed_title = "Show 2021 S01E01 1080p WEB H264-GRP";
+    let smaller = "Show 2021 S01E01 720p WEB H264-GRP";
+    let sizeless = "Show 2021 S01E01 1080p WEB H265-GRP";
+    let next = "Show 2021 S01E02 1080p WEB H264-GRP";
+    *indexer.feed.lock().unwrap() = rss(&[
+        ("r1", renamed_title, "renamed", Some(total), None),
+        // Far from the transfer's size, without a size, or another episode:
+        // never downloaded.
+        ("r2", smaller, "missing", Some(2 * total), None),
+        ("r3", sizeless, "missing", None, None),
+        ("r4", next, "missing", Some(total), None),
+    ]);
+    // Only the search for the episode's title finds the second one.
+    let found_title = "Show S01E01 MULTi 1080p WEB x264-GRP";
+    indexer.queries.lock().unwrap().insert(
+        "Show%20S01E01".into(),
+        rss(&[("t1", found_title, "found", Some(total), None)]),
+    );
+    let engine = open(&f);
+    let first = engine.cross_seed_discover(&Run::default()).unwrap();
+    let text = json::stringify(&first);
+    assert_eq!(number(&first, "added"), 1, "{text}");
+    assert_eq!(number(&first, "unmatched"), 3, "{text}");
+    assert_eq!(indexer.downloads(), 1);
+    let second = engine.cross_seed_discover(&Run::default()).unwrap();
+    let text = json::stringify(&second);
+    assert_eq!(number(&second, "searches"), 1, "{text}");
+    assert_eq!(number(&second, "added"), 1, "{text}");
+    assert_eq!(indexer.downloads(), 2);
+    let lines = indexer.lines.lock().unwrap().clone();
+    assert!(
+        lines.iter().any(|l| l.contains("q=Show%20S01E01 ")),
+        "{lines:?}"
+    );
+    for id in [&renamed_id, &found_id] {
+        wait(|| transfer(&engine, id).is_some_and(|t| flag(&t, "ready")));
+        let t = transfer(&engine, id).unwrap();
+        assert!(flag(&t, "seed_only"));
+        assert_eq!(
+            t.get("cross_seed_source_id").and_then(Value::as_str),
+            Some(f.source.as_str())
+        );
+    }
+    drop(engine);
+    drop(f.scratch);
+}
+
+#[test]
+fn feed_entries_past_the_fetch_budget_wait_for_the_next_pass() {
+    let indexer = Indexer::open();
+    let f = fixture(&indexer);
+    // One more genuine candidate than the eight downloads a pass allows.
+    let mut ids = Vec::new();
+    let mut keys = Vec::new();
+    for n in 0..9 {
+        let files: [(&str, &[u8]); 2] = [("ep.mkv", &f.video), ("info.nfo", &f.nfo)];
+        let (bytes, id) = metainfo(NAME, &files, &format!("T{n}"));
+        indexer.publish(&format!("c{n}"), &bytes);
+        ids.push(id);
+        keys.push((format!("g{n}"), format!("c{n}")));
+    }
+    let items: Vec<Item> = keys
+        .iter()
+        .map(|(guid, key)| (guid.as_str(), TITLE, key.as_str(), None, None))
+        .collect();
+    *indexer.feed.lock().unwrap() = rss(&items);
+    let engine = open(&f);
+    let first = engine.cross_seed_discover(&Run::default()).unwrap();
+    let text = json::stringify(&first);
+    assert_eq!(number(&first, "added"), 8, "{text}");
+    assert_eq!(number(&first, "deferred"), 1, "{text}");
+    // The feed is not due again, yet the entry it kept is compared.
+    let second = engine.cross_seed_discover(&Run::default()).unwrap();
+    let text = json::stringify(&second);
+    assert_eq!(number(&second, "added"), 1, "{text}");
+    assert_eq!(number(&second, "deferred"), 0, "{text}");
+    assert_eq!(indexer.downloads(), 9);
+    wait(|| transfer(&engine, &ids[8]).is_some_and(|t| flag(&t, "ready")));
+    let status = engine.cross_seed_status().unwrap();
+    let triggers: Vec<_> = status
+        .get("added")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|p| p.get("trigger").and_then(Value::as_str))
+        .collect();
+    assert_eq!(triggers, ["feed"; 9]);
+    drop(engine);
+    drop(f.scratch);
 }

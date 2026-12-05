@@ -1,7 +1,8 @@
-//! Opt-in automatic cross-seed discovery. Feeds and completion searches only
-//! nominate candidates: a candidate is registered through the manual
-//! cross-seed path, which verifies every piece from existing bytes before any
-//! announce. Discovery never downloads payload, creates imports or writes media.
+//! Opt-in automatic cross-seed discovery. Feeds and the searches for every
+//! complete transfer of the seeding set only nominate candidates: a candidate
+//! is registered through the manual cross-seed path, which verifies every
+//! piece from existing bytes before any announce. Discovery never downloads
+//! payload, creates imports or writes media.
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
@@ -15,7 +16,7 @@ use crate::{
     torrent::{CandidateLayout, CrossSeedRequest, ReuseSource},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     path::Path,
     sync::{Arc, atomic::Ordering},
     thread::{self, JoinHandle},
@@ -27,8 +28,13 @@ use store::{Batch, Outcome, Provenance};
 const MAX_CATALOG: usize = 50_000;
 /// Candidate metainfo downloads per source and pass.
 const MAX_FETCHES: usize = 8;
-/// Completion searches per source and pass.
+/// Searches per source and pass.
 const MAX_SEARCHES: usize = 1;
+/// Feed entries kept for one transfer until it can be compared with them.
+const MAX_KEPT: usize = 50;
+/// An offer this close to a transfer's payload size, with its title, year and
+/// numbering, may be the same release renamed: its layout and pieces decide.
+const RENAMED_SIZE_PERCENT: u64 = 5;
 const PASS_INTERVAL: Duration = Duration::from_secs(60);
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
 const FAILURE_RETRY: Duration = Duration::from_secs(300);
@@ -191,6 +197,101 @@ pub(crate) fn season_query(name: &str) -> Option<String> {
     Some(format!("{} S{:02}", words[..at].join(" "), numbered.season))
 }
 
+/// What another source keeps when it renames a release: the title words
+/// before the year, numbering or resolution, the year and the numbering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Titled {
+    pub(crate) title: String,
+    pub(crate) year: Option<u32>,
+    pub(crate) season: Option<u32>,
+    pub(crate) episode: Option<u32>,
+}
+
+fn year_word(word: &str) -> Option<u32> {
+    if word.len() != 4 {
+        return None;
+    }
+    crate::numbering::decimal_token(word).filter(|year| (1888..=2200).contains(year))
+}
+
+/// `720p`, `1080i` or `2160p`.
+fn resolution_word(word: &str) -> bool {
+    let Some(digits) = word.strip_suffix(['p', 'i']) else {
+        return false;
+    };
+    (3..=4).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A word that numbers an episode or a season, or announces a season.
+fn numbering_or_season(word: &str) -> bool {
+    numbering_word(word) || matches!(word, "season" | "saison")
+}
+
+/// A word that ends a title: a year, a numbering or a resolution.
+fn ends_title(word: &str) -> bool {
+    year_word(word).is_some() || numbering_or_season(word) || resolution_word(word)
+}
+
+/// Words of a name, in their original case, where its title ends, and its
+/// title; `None` when it names several episodes or seasons.
+fn titled_words(name: &str) -> Option<(Vec<&str>, usize, Titled)> {
+    let stem = strip_video_extension(name.trim());
+    let original: Vec<&str> = stem
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let words = crate::selection::tokens(stem);
+    if words.len() != original.len() {
+        return None;
+    }
+    // The first word always belongs to the title, even a number.
+    let end = (1..words.len()).find(|&at| ends_title(&words[at]))?;
+    let number = if words.iter().any(|word| numbering_or_season(word)) {
+        Some(numbered(name)?)
+    } else {
+        None
+    };
+    let titled = Titled {
+        title: words[..end].join(" "),
+        year: year_word(&words[end]),
+        season: number.as_ref().map(|n| n.season),
+        episode: number.and_then(|n| n.episode),
+    };
+    Some((original, end, titled))
+}
+
+pub(crate) fn titled(name: &str) -> Option<Titled> {
+    titled_words(name).map(|(_, _, titled)| titled)
+}
+
+/// A text search for the other names of a movie or a single episode: its
+/// title with its year, or with its season and episode. A season pack has its
+/// season query instead.
+pub(crate) fn title_query(name: &str) -> Option<String> {
+    let (words, end, titled) = titled_words(name)?;
+    let title = words[..end].join(" ");
+    let query = match (titled.season, titled.episode, titled.year) {
+        (Some(season), Some(episode), _) => format!("{title} S{season:02}E{episode:02}"),
+        (None, None, Some(_)) => format!("{title} {}", words[end]),
+        _ => return None,
+    };
+    (normalize(&query) != normalize(name)).then_some(query)
+}
+
+/// Whether two names may be one release: the same title and numbering, and
+/// the same year when both state one.
+pub(crate) fn resembles(a: &Titled, b: &Titled) -> bool {
+    a.title == b.title
+        && a.season == b.season
+        && a.episode == b.episode
+        && (a.year.is_none() || b.year.is_none() || a.year == b.year)
+}
+
+/// Whether an advertised size is close enough to a payload size.
+pub(crate) fn near(size: u64, total: u64) -> bool {
+    size.abs_diff(total).saturating_mul(100) <= total.saturating_mul(RENAMED_SIZE_PERCENT)
+}
+
 fn strip_video_extension(name: &str) -> &str {
     match name.rsplit_once('.') {
         Some((stem, extension))
@@ -264,14 +365,32 @@ pub(crate) fn map_files(
     Ok(mapping)
 }
 
+/// A transfer known by its title.
+struct TitledSource {
+    /// Its normalized name, a key of [`Catalog::by_name`].
+    name: String,
+    id: String,
+    titled: Titled,
+}
+
 /// Completed transfers grouped by normalized name.
 struct Catalog {
     by_name: BTreeMap<String, Vec<ReuseSource>>,
     /// Season packs by series words and season: their normalized names and IDs.
     packs: BTreeMap<(String, u32), Vec<(String, String)>>,
+    /// Transfers by title words, for releases another source renamed.
+    by_title: BTreeMap<String, Vec<TitledSource>>,
     /// Newest first, so recent completions are searched before older ones.
     order: Vec<(String, String)>,
     truncated: bool,
+}
+impl Catalog {
+    fn get(&self, name: &str, id: &str) -> Option<&ReuseSource> {
+        self
+            .by_name
+            .get(name)
+            .and_then(|group| group.iter().find(|s| s.id == id))
+    }
 }
 
 #[derive(Default)]
@@ -310,8 +429,8 @@ impl Tally {
 enum Verdict {
     /// Not a candidate of any completed transfer; remembered silently.
     Unmatched,
-    /// Retry in a later pass: nothing is remembered.
-    Deferred,
+    /// Retry in a later pass, once this transfer can be compared with it.
+    Deferred(Option<String>),
     /// Stop this source for the pass; the offer is retried later.
     SourceFailed,
     Done {
@@ -331,6 +450,8 @@ struct Context<'a> {
     last_request: Option<Instant>,
     /// Candidates added or proposed in this pass, so repeats cost nothing.
     nominated: BTreeSet<String>,
+    /// Keys of feed entries kept in this pass, compared from the next one.
+    kept: BTreeSet<String>,
 }
 
 /// Keep deferred offers and the unexamined tail after a source failure.
@@ -373,6 +494,7 @@ impl Engine {
         let mut catalog = Catalog {
             by_name: BTreeMap::new(),
             packs: BTreeMap::new(),
+            by_title: BTreeMap::new(),
             order: Vec::new(),
             truncated: false,
         };
@@ -400,6 +522,17 @@ impl Engine {
                         .entry((pack.series, pack.season))
                         .or_default()
                         .push((name.clone(), source.id.clone()));
+                }
+                if let Some(titled) = titled(&source.name) {
+                    catalog
+                        .by_title
+                        .entry(titled.title.clone())
+                        .or_default()
+                        .push(TitledSource {
+                            name: name.clone(),
+                            id: source.id.clone(),
+                            titled,
+                        });
                 }
                 catalog.by_name.entry(name).or_default().push(source);
             }
@@ -473,6 +606,7 @@ impl Engine {
             fetches: 0,
             last_request: None,
             nominated: BTreeSet::new(),
+            kept: BTreeSet::new(),
         };
         let now = Instant::now();
         let feed_due = settings.feed
@@ -523,7 +657,9 @@ impl Engine {
         report
     }
 
-    /// Reads the feed once and evaluates entries not yet remembered.
+    /// Reads the feed once and evaluates entries not yet remembered. An entry
+    /// that must wait, for its transfer's verification or for the next fetch
+    /// budget, is kept for that transfer rather than left to the feed.
     fn cross_seed_feed(
         &self,
         cx: &mut Context,
@@ -550,28 +686,62 @@ impl Engine {
             fresh.push(offer);
         }
         let mut remembered = Vec::new();
-        for offer in &fresh {
+        let mut kept: BTreeMap<String, Vec<Offer>> = BTreeMap::new();
+        let mut status = "ok";
+        for offer in fresh {
             tally.offers += 1;
-            let verdict = self.cross_seed_offer(cx, catalog, offer, None);
+            let verdict = self.cross_seed_offer(cx, catalog, &offer, None);
+            let waits_for = match &verdict {
+                Verdict::Deferred(Some(transfer)) => Some(format!("{transfer}#feed")),
+                _ => None,
+            };
             match self.cross_seed_record(cx, verdict, batch, tally) {
                 Some(true) => remembered.push(offer.id.clone()),
-                Some(false) => {}
-                None => {
-                    if !cx.run.dry_run && !remembered.is_empty() {
-                        batch.seen.insert(cx.indexer.clone(), remembered);
+                Some(false) => {
+                    let Some(key) = waits_for.filter(|_| !cx.run.dry_run) else {
+                        continue;
+                    };
+                    let list = match kept.entry(key) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            let Ok(known) = lock(&self.cross_seed_store)
+                                .and_then(|mut store| store.pending(&cx.indexer, entry.key()))
+                            else {
+                                status = "storage_failed";
+                                break;
+                            };
+                            entry.insert(known.unwrap_or_default())
+                        }
+                    };
+                    // Past the bound, the feed offers the entry again later.
+                    if list.len() < MAX_KEPT {
+                        remembered.push(offer.id.clone());
+                        list.push(offer);
                     }
-                    return "stopped";
+                }
+                None => {
+                    status = "stopped";
+                    break;
                 }
             }
         }
-        if !cx.run.dry_run && !remembered.is_empty() {
-            batch.seen.insert(cx.indexer.clone(), remembered);
+        if !cx.run.dry_run {
+            if !remembered.is_empty() {
+                batch.seen.insert(cx.indexer.clone(), remembered);
+            }
+            for (key, offers) in kept {
+                cx.kept.insert(key.clone());
+                batch.pending.push((cx.indexer.clone(), key, offers));
+            }
         }
-        "ok"
+        status
     }
 
-    /// Searches by name for completed transfers this source has not searched,
-    /// and a season pack's season for its single episodes.
+    /// Searches for every complete transfer of the seeding set this source has
+    /// not searched: by its name, a movie or episode by its title, and a
+    /// season pack by its season for its single episodes. Offers that match a
+    /// transfer not verified yet, and feed entries kept for it, wait for its
+    /// verification without holding back the other transfers' searches.
     fn cross_seed_searches(
         &self,
         cx: &mut Context,
@@ -579,87 +749,102 @@ impl Engine {
         batch: &mut Batch,
         tally: &mut Tally,
     ) -> &'static str {
-        let interval = cx.source.options.cross_seed.search_interval_secs;
         let now = crate::store::now();
         let mut searches = 0;
         for (transfer, name) in &catalog.order {
-            let Some(target) = catalog
-                .by_name
-                .get(name)
-                .and_then(|group| group.iter().find(|s| &s.id == transfer))
-            else {
+            let Some(target) = catalog.get(name, transfer) else {
                 continue;
             };
-            if !target.ready || target.paused {
+            if target.paused {
                 continue;
             }
-            let mut queries = vec![(
-                transfer.clone(),
-                strip_video_extension(&target.name).replace(['.', '_'], " "),
-            )];
+            // A query of `None` only compares the feed entries kept for it.
+            let stem = strip_video_extension(&target.name);
+            let mut queries = vec![(transfer.clone(), Some(stem.replace(['.', '_'], " ")))];
             if let Some(query) = season_query(&target.name) {
-                queries.push((format!("{transfer}#season"), query));
+                queries.push((format!("{transfer}#season"), Some(query)));
             }
+            if let Some(query) = title_query(&target.name) {
+                queries.push((format!("{transfer}#title"), Some(query)));
+            }
+            queries.push((format!("{transfer}#feed"), None));
             for (key, query) in queries {
+                if cx.kept.contains(&key) {
+                    continue;
+                }
                 let pending = match lock(&self.cross_seed_store)
                     .and_then(|mut store| store.pending(&cx.indexer, &key))
                 {
                     Ok(pending) => pending,
                     Err(_) => return "storage_failed",
                 };
-                if pending.is_none() && !cx.run.force {
-                    let last = match lock(&self.cross_seed_store)
-                        .and_then(|mut store| store.searched(&cx.indexer, &key))
-                    {
-                        Ok(last) => last,
-                        Err(_) => return "storage_failed",
-                    };
-                    if last
-                        .is_some_and(|at| interval.is_none_or(|secs| now < at.saturating_add(secs)))
-                    {
-                        continue;
-                    }
-                }
-                if searches == MAX_SEARCHES {
-                    return "pending";
-                }
-                searches += 1;
-                let offers = if let Some(offers) = pending {
-                    offers
-                } else {
-                    if !self.space(cx) {
-                        return "pending";
-                    }
-                    cx.last_request = Some(Instant::now());
-                    tally.searches += 1;
-                    match integrations::offers_before(
-                        cx.source,
-                        Some(&query),
-                        Instant::now() + REQUEST_BUDGET,
-                    ) {
-                        Ok(offers) => offers,
-                        Err(code) => return code,
+                let kept = query.is_none();
+                let offers = match (pending, query) {
+                    // Compared once the transfer is verified.
+                    (Some(_), _) if !target.ready => continue,
+                    (Some(offers), _) => offers,
+                    (None, None) => continue,
+                    (None, Some(query)) => {
+                        match self.search_due(cx, &key, now) {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(_) => return "storage_failed",
+                        }
+                        if searches == MAX_SEARCHES || !self.space(cx) {
+                            return "pending";
+                        }
+                        searches += 1;
+                        cx.last_request = Some(Instant::now());
+                        tally.searches += 1;
+                        match integrations::offers_before(
+                            cx.source,
+                            Some(&query),
+                            Instant::now() + REQUEST_BUDGET,
+                        ) {
+                            Ok(offers) => offers,
+                            Err(code) => return code,
+                        }
                     }
                 };
+                cx.trigger = if kept { "feed" } else { "completion" };
                 let only = BTreeSet::from([transfer.as_str()]);
                 let (pending, stopped) = unfinished_offers(offers, |offer| {
                     let verdict = self.cross_seed_offer(cx, catalog, offer, Some(&only));
                     tally.offers += 1;
                     self.cross_seed_record(cx, verdict, batch, tally)
                 });
+                cx.trigger = "completion";
                 let unfinished = !pending.is_empty();
                 if !cx.run.dry_run {
-                    batch.finish_search(&cx.indexer, &key, pending, now);
+                    if kept {
+                        batch.pending.push((cx.indexer.clone(), key, pending));
+                    } else {
+                        batch.finish_search(&cx.indexer, &key, pending, now);
+                    }
                 }
                 if stopped {
                     return "stopped";
                 }
-                if unfinished {
+                // A verified transfer's offers wait only for the next fetch
+                // budget; the others wait for its verification.
+                if unfinished && target.ready {
                     return "pending";
                 }
             }
         }
         "ok"
+    }
+
+    /// Whether this source searches the key now: never searched, last
+    /// searched longer ago than its search interval, or a forced pass.
+    fn search_due(&self, cx: &Context, key: &str, now: u64) -> Result<bool> {
+        if cx.run.force {
+            return Ok(true);
+        }
+        let last = lock(&self.cross_seed_store)?.searched(&cx.indexer, key)?;
+        let interval = cx.source.options.cross_seed.search_interval_secs;
+        let due = |at: u64| interval.is_some_and(|secs| now >= at.saturating_add(secs));
+        Ok(last.is_none_or(due))
     }
 
     /// Waits for the source's minimum spacing; false if the budget is too short.
@@ -692,7 +877,7 @@ impl Engine {
                 tally.unmatched += 1;
                 Some(true)
             }
-            Verdict::Deferred => {
+            Verdict::Deferred(_) => {
                 tally.deferred += 1;
                 Some(false)
             }
@@ -760,13 +945,23 @@ impl Engine {
         let mut matches: Vec<(&ReuseSource, bool)> =
             named.into_iter().flatten().map(|s| (s, false)).collect();
         for (name, id) in packs.into_iter().flatten() {
-            if let Some(pack) = catalog
-                .by_name
-                .get(name)
-                .and_then(|group| group.iter().find(|s| &s.id == id))
+            if let Some(pack) = catalog.get(name, id)
                 && !matches.iter().any(|(s, _)| s.id == pack.id)
             {
                 matches.push((pack, true));
+            }
+        }
+        // The same release renamed: its title, year and numbering, and nearly
+        // its size. Only a stated size admits it.
+        if let (Some(size), Some(offered)) = (offer.size, titled(&offer.title)) {
+            for known in catalog.by_title.get(&offered.title).into_iter().flatten() {
+                if resembles(&offered, &known.titled)
+                    && let Some(source) = catalog.get(&known.name, &known.id)
+                    && near(size, source.total)
+                    && !matches.iter().any(|(s, _)| s.id == source.id)
+                {
+                    matches.push((source, false));
+                }
             }
         }
         matches.retain(|(s, _)| only.is_none_or(|only| only.contains(s.id.as_str())));
@@ -809,11 +1004,16 @@ impl Engine {
             if matches.iter().all(|(s, _)| s.paused) {
                 return done("skipped", "source_paused", Some(&first.id), None);
             }
-            // Retained seeds verify again when they rotate into the active window.
-            return Verdict::Deferred;
+            // Waits for the transfer's verification, as when it is loaded again.
+            return Verdict::Deferred(
+                matches
+                    .iter()
+                    .find(|(s, _)| !s.paused)
+                    .map(|(s, _)| s.id.clone()),
+            );
         }
         if cx.fetches == MAX_FETCHES || !self.space(cx) {
-            return Verdict::Deferred;
+            return Verdict::Deferred(Some(usable[0].id.clone()));
         }
         cx.fetches += 1;
         cx.last_request = Some(Instant::now());
@@ -883,7 +1083,7 @@ impl Engine {
                     Some(&layout.id),
                 ),
                 Err(error) if error.contains("fully verified") || error.contains("busy") => {
-                    Verdict::Deferred
+                    Verdict::Deferred(Some(source.id.clone()))
                 }
                 Err(_) => done(
                     "rejected",
