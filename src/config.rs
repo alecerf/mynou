@@ -224,6 +224,9 @@ pub struct Config {
     pub downloads_enabled: bool,
     /// Bytes of missing small files (never video) a cross-seed may download.
     pub cross_seed_missing_bytes: u64,
+    /// Bytes per second a check of a torrent's existing files reads at most;
+    /// zero does not limit it.
+    pub check_limit_bps: u64,
     pub poll_interval_ms: u64,
     pub lease_duration_secs: u64,
     pub workers: usize,
@@ -312,6 +315,7 @@ pub fn default_json() -> Value {
                 ("seed_time_secs", Value::Null),
                 ("cross_seed_missing_bytes", n(CROSS_SEED_MISSING_BYTES)),
                 ("min_free_bytes", n(MIN_FREE_BYTES)),
+                ("check_limit_bps", n(0)),
             ]),
         ),
         (
@@ -806,6 +810,7 @@ pub fn from_json(v: &Value, base: &Path) -> Result<Config> {
             CROSS_SEED_MISSING_BYTES,
             10_000_000_000,
         )?,
+        check_limit_bps: number(d, "check_limit_bps", 0, 1_000_000_000_000)?,
         poll_interval_ms,
         lease_duration_secs,
         workers,

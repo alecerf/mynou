@@ -1,0 +1,605 @@
+//! Torrents added over files already on disk: checked where they are, seeded
+//! while downloads are off, silent while paused, and never written into a
+//! file that has other hard links.
+use crate::transfer_support::{BLOCK, Scratch, client_config, configuration, payload, ready, wait};
+use mynou::bencode::{self, Value as Bencode};
+use mynou::crypto::sha1;
+use mynou::engine::Engine;
+use mynou::json::{self, Value};
+use mynou::net::HttpClient;
+use mynou::server::Api;
+use mynou::torrent::{Client, ClientMode, DownloadConfig, TransferPolicy, transport};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+/// What a seed-only client says of a torrent with pieces it lacks.
+const WAITING: &str = "Some pieces are missing; they download once downloads are on";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn flag(value: &Value, key: &str) -> Option<bool> {
+    value.get(key).and_then(Value::as_bool)
+}
+
+type Announces = Arc<Mutex<Vec<BTreeMap<String, String>>>>;
+
+/// A torrent of several files in a folder named after it.
+struct Fixture {
+    id: String,
+    metadata: Vec<u8>,
+    /// Each file's path, from the torrent's name, and its bytes.
+    files: Vec<(PathBuf, Vec<u8>)>,
+}
+
+impl Fixture {
+    fn new(name: &str, files: &[(&str, Vec<u8>)], announce: Option<&str>) -> Self {
+        let all: Vec<u8> = files
+            .iter()
+            .flat_map(|(_, bytes)| bytes.iter().copied())
+            .collect();
+        let list = files
+            .iter()
+            .map(|(path, bytes)| {
+                Bencode::Dict(BTreeMap::from([
+                    (b"length".to_vec(), Bencode::Int(bytes.len() as i64)),
+                    (
+                        b"path".to_vec(),
+                        Bencode::List(vec![Bencode::Bytes(path.as_bytes().to_vec())]),
+                    ),
+                ]))
+            })
+            .collect();
+        let info = Bencode::Dict(BTreeMap::from([
+            (b"files".to_vec(), Bencode::List(list)),
+            (b"name".to_vec(), Bencode::Bytes(name.as_bytes().to_vec())),
+            (b"piece length".to_vec(), Bencode::Int(BLOCK as i64)),
+            (
+                b"pieces".to_vec(),
+                Bencode::Bytes(all.chunks(BLOCK).flat_map(sha1).collect()),
+            ),
+            (b"private".to_vec(), Bencode::Int(1)),
+        ]));
+        let id = hex(&sha1(&bencode::encode(&info)));
+        let mut torrent = BTreeMap::from([(b"info".to_vec(), info)]);
+        if let Some(url) = announce {
+            torrent.insert(
+                b"announce".to_vec(),
+                Bencode::Bytes(url.as_bytes().to_vec()),
+            );
+        }
+        Self {
+            id,
+            metadata: bencode::encode(&Bencode::Dict(torrent)),
+            files: files
+                .iter()
+                .map(|(path, bytes)| (Path::new(name).join(path), bytes.clone()))
+                .collect(),
+        }
+    }
+
+    /// Writes the files under `folder`, as another client left them.
+    fn place(&self, folder: &Path) {
+        for (path, bytes) in &self.files {
+            let path = folder.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+    }
+
+    /// Writes the .torrent file to `path`.
+    fn write(&self, path: &Path) {
+        fs::write(path, &self.metadata).unwrap();
+    }
+
+    fn assert_in(&self, folder: &Path) {
+        for (path, bytes) in &self.files {
+            assert_eq!(fs::read(folder.join(path)).unwrap(), *bytes, "{path:?}");
+        }
+    }
+}
+
+/// A client that downloads, or only checks and seeds.
+fn open(config: DownloadConfig, fetch: bool) -> Client {
+    Client::open_with_mode(
+        config,
+        TransferPolicy::default(),
+        Arc::new(|_: &str| -> mynou::Result<bool> { Ok(true) }),
+        transport::direct(),
+        ClientMode {
+            fetch,
+            check_limit_bps: 0,
+        },
+    )
+    .unwrap()
+}
+
+/// An HTTP tracker on the loopback: it records each announce and answers
+/// with the peers it was given.
+struct Tracker {
+    url: String,
+    announces: Announces,
+    peers: Arc<Mutex<Vec<u16>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Tracker {
+    fn open() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/announce", listener.local_addr().unwrap());
+        let announces = Announces::default();
+        let peers = Arc::new(Mutex::new(Vec::<u16>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (announces, peers, stop) = (announces.clone(), peers.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(error) => panic!("accept: {error}"),
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() {
+                        continue;
+                    }
+                    let query = line
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|path| path.split_once('?'))
+                        .map_or("", |(_, query)| query)
+                        .to_owned();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let fields: BTreeMap<String, String> = query
+                        .split('&')
+                        .filter_map(|pair| pair.split_once('='))
+                        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                        .collect();
+                    announces.lock().unwrap().push(fields);
+                    let compact: Vec<u8> = peers
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .flat_map(|port| {
+                            let [high, low] = port.to_be_bytes();
+                            [127, 0, 0, 1, high, low]
+                        })
+                        .collect();
+                    let body = bencode::encode(&Bencode::Dict(BTreeMap::from([
+                        (b"interval".to_vec(), Bencode::Int(30)),
+                        (b"peers".to_vec(), Bencode::Bytes(compact)),
+                    ])));
+                    let mut response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    response.extend_from_slice(&body);
+                    let _ = stream.write_all(&response);
+                }
+            })
+        };
+        Self {
+            url,
+            announces,
+            peers,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Whether the client listening on `port` announced, and with what left.
+    fn announced(&self, port: u16) -> Option<String> {
+        let port = port.to_string();
+        self.announces
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|announce| announce.get("port") == Some(&port))
+            .map(|announce| announce.get("left").cloned().unwrap_or_default())
+    }
+}
+
+impl Drop for Tracker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Whether the client listening on `port` takes a peer for torrent `id`.
+fn answers(port: u16, id: &str) -> bool {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut handshake = [0; 68];
+    handshake[0] = 19;
+    handshake[1..20].copy_from_slice(b"BitTorrent protocol");
+    for (index, byte) in handshake[28..48].iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&id[index * 2..index * 2 + 2], 16).unwrap();
+    }
+    handshake[48..].copy_from_slice(&[7; 20]);
+    stream.write_all(&handshake).is_ok() && stream.read_exact(&mut handshake).is_ok()
+}
+
+/// Size, modification time and inode: a file Mynou did not write keeps them.
+fn stamp(path: &Path) -> (u64, i64, i64, u64) {
+    let metadata = fs::metadata(path).unwrap();
+    (
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ino(),
+    )
+}
+
+#[test]
+fn a_torrent_added_over_its_files_is_checked_in_place_and_seeds_while_downloads_are_off() {
+    let scratch = Scratch::new();
+    let tracker = Tracker::open();
+    let fixture = Fixture::new(
+        "Pack",
+        &[
+            ("one.bin", payload(BLOCK * 3 + 100, 1)),
+            ("two.bin", payload(BLOCK * 2, 2)),
+        ],
+        Some(&tracker.url),
+    );
+    let config = client_config(&scratch.0.join("seed"), true);
+    let folder = config.data_dir.join("library").join("done");
+    fixture.place(&folder);
+    // Another path shares the first file's data.
+    let shared = folder.join("Pack").join("one.bin");
+    fs::create_dir_all(scratch.0.join("elsewhere")).unwrap();
+    fs::hard_link(&shared, scratch.0.join("elsewhere").join("one.bin")).unwrap();
+    let before: Vec<_> = fixture
+        .files
+        .iter()
+        .map(|(path, _)| stamp(&folder.join(path)))
+        .collect();
+
+    let seeder = open(config.clone(), false);
+    let metadata = &fixture.metadata;
+    let status = seeder.add(metadata, "library/done/", false).unwrap();
+    assert_eq!(status.id, fixture.id);
+    let again = seeder.add(metadata, "elsewhere", false);
+    assert!(again.unwrap_err().contains("already"));
+    let status = ready(&seeder, &fixture.id);
+    assert_eq!(
+        status.files,
+        fixture
+            .files
+            .iter()
+            .map(|(path, _)| folder.join(path))
+            .collect::<Vec<_>>()
+    );
+    assert!(!config.data_dir.join(&fixture.id).exists());
+    let transfer = seeder.transfer(&fixture.id).unwrap();
+    assert_eq!(text(&transfer, "folder"), Some("library/done"));
+    assert_eq!(flag(&transfer, "paused"), Some(false));
+    // A complete torrent announces itself as a seed.
+    wait(|| tracker.announced(seeder.listen_port()).as_deref() == Some("0"));
+
+    tracker.peers.lock().unwrap().push(seeder.listen_port());
+    let leecher = Client::open(client_config(&scratch.0.join("leech"), false)).unwrap();
+    let source = scratch.0.join("Pack.torrent");
+    fixture.write(&source);
+    leecher.ensure(source.to_str().unwrap()).unwrap();
+    let received = ready(&leecher, &fixture.id);
+    for (file, (_, bytes)) in received.files.iter().zip(&fixture.files) {
+        assert_eq!(fs::read(file).unwrap(), *bytes);
+    }
+
+    fixture.assert_in(&folder);
+    let after: Vec<_> = fixture
+        .files
+        .iter()
+        .map(|(path, _)| stamp(&folder.join(path)))
+        .collect();
+    assert_eq!(after, before);
+    assert_eq!(fs::metadata(shared).unwrap().nlink(), 2);
+    // Its files are the user's: never deleted with the transfer.
+    assert!(seeder.remove(&fixture.id, true).is_err());
+    seeder.remove(&fixture.id, false).unwrap();
+    fixture.assert_in(&folder);
+}
+
+#[test]
+fn a_torrent_added_paused_is_checked_then_stays_silent_until_it_is_resumed() {
+    let scratch = Scratch::new();
+    let tracker = Tracker::open();
+    let fixture = Fixture::new(
+        "Held",
+        &[("held.bin", payload(BLOCK * 2 + 5, 3))],
+        Some(&tracker.url),
+    );
+    let config = client_config(&scratch.0.join("client"), true);
+    fixture.place(&config.data_dir.join("held"));
+    let client = open(config.clone(), false);
+    let status = client.add(&fixture.metadata, "held", true).unwrap();
+    assert_eq!(status.message, "Waiting to be checked, then paused");
+    wait(|| client.check(&fixture.id).unwrap().message == "Files checked and complete; paused");
+    let transfer = client.transfer(&fixture.id).unwrap();
+    assert_eq!(flag(&transfer, "paused"), Some(true));
+    assert_eq!(flag(&transfer, "ready"), Some(true));
+    assert!(!answers(client.listen_port(), &fixture.id));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(tracker.announced(client.listen_port()), None);
+
+    client.resume(&fixture.id).unwrap();
+    wait(|| tracker.announced(client.listen_port()).as_deref() == Some("0"));
+    assert!(answers(client.listen_port(), &fixture.id));
+    drop(client);
+
+    // Resumed for good, and trusted after a restart without a new check.
+    let client = open(config, false);
+    let status = ready(&client, &fixture.id);
+    assert_eq!(status.message, "Files checked and complete");
+    let transfer = client.transfer(&fixture.id).unwrap();
+    assert_eq!(flag(&transfer, "paused"), Some(false));
+}
+
+#[test]
+fn a_restart_trusts_the_check_until_the_files_change() {
+    let scratch = Scratch::new();
+    let fixture = Fixture::new("Kept", &[("kept.bin", payload(BLOCK * 3, 4))], None);
+    let config = client_config(&scratch.0.join("client"), true);
+    let folder = config.data_dir.join("kept");
+    fixture.place(&folder);
+    let file = folder.join("Kept").join("kept.bin");
+    let client = open(config.clone(), false);
+    client.add(&fixture.metadata, "kept", false).unwrap();
+    ready(&client, &fixture.id);
+    drop(client);
+
+    // Unreadable files would fail a new check: the saved one is trusted.
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    let client = open(config.clone(), false);
+    let status = ready(&client, &fixture.id);
+    assert_eq!(status.message, "Files checked and complete");
+    thread::sleep(Duration::from_millis(200));
+    assert!(client.check(&fixture.id).unwrap().ready);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    drop(client);
+
+    // A changed file is checked again; nothing is downloaded or rewritten.
+    let original = fs::read(&file).unwrap();
+    let mut changed = original.clone();
+    changed[BLOCK + 1] ^= 0xff;
+    thread::sleep(Duration::from_millis(20));
+    fs::write(&file, &changed).unwrap();
+    let client = open(config, false);
+    wait(|| client.check(&fixture.id).unwrap().message == WAITING);
+    let status = client.check(&fixture.id).unwrap();
+    assert!(!status.ready);
+    assert!((status.progress - 2.0 / 3.0).abs() < 1e-9);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(fs::read(&file).unwrap(), changed);
+
+    // Repaired by hand, the files are checked again on request.
+    fs::write(file, original).unwrap();
+    let status = client.recheck(&fixture.id).unwrap();
+    assert!(!status.ready);
+    ready(&client, &fixture.id);
+}
+
+#[test]
+fn missing_pieces_download_when_downloads_are_on_and_linked_files_are_never_written() {
+    let scratch = Scratch::new();
+    let tracker = Tracker::open();
+    let fixture = Fixture::new(
+        "Mixed",
+        &[
+            ("linked.bin", payload(BLOCK * 3 + 100, 5)),
+            ("missing.bin", payload(BLOCK * 2 + 7, 6)),
+        ],
+        Some(&tracker.url),
+    );
+    let seed_config = client_config(&scratch.0.join("seed"), true);
+    fixture.place(&seed_config.data_dir.join(&fixture.id));
+    let seeder = Client::open(seed_config).unwrap();
+    let source = scratch.0.join("Mixed.torrent");
+    fixture.write(&source);
+    seeder.ensure(source.to_str().unwrap()).unwrap();
+    ready(&seeder, &fixture.id);
+    tracker.peers.lock().unwrap().push(seeder.listen_port());
+
+    let config = client_config(&scratch.0.join("client"), false);
+    let folder = config.data_dir.join("partial");
+    let linked = folder.join("Mixed").join("linked.bin");
+    fs::create_dir_all(linked.parent().unwrap()).unwrap();
+    fs::write(&linked, &fixture.files[0].1).unwrap();
+    fs::create_dir_all(scratch.0.join("library")).unwrap();
+    fs::hard_link(&linked, scratch.0.join("library").join("linked.bin")).unwrap();
+    let before = stamp(&linked);
+
+    let client = open(config, true);
+    client.add(&fixture.metadata, "partial", false).unwrap();
+    ready(&client, &fixture.id);
+    fixture.assert_in(&folder);
+    assert_eq!(stamp(&linked), before);
+    assert_eq!(fs::metadata(linked).unwrap().nlink(), 2);
+}
+
+#[test]
+fn folders_outside_the_download_folder_are_refused() {
+    let scratch = Scratch::new();
+    let fixture = Fixture::new("Out", &[("out.bin", payload(BLOCK, 7))], None);
+    let config = client_config(&scratch.0.join("client"), true);
+    fs::create_dir_all(&config.data_dir).unwrap();
+    std::os::unix::fs::symlink(&scratch.0, config.data_dir.join("link")).unwrap();
+    let client = open(config, false);
+    for folder in [
+        "/absolute",
+        "../outside",
+        "a/../../outside",
+        "link",
+        "link/below",
+    ] {
+        assert!(
+            client.add(&fixture.metadata, folder, false).is_err(),
+            "{folder}"
+        );
+    }
+    // A torrent named like an info hash goes to a folder of its own.
+    let named = Fixture::new(&"ab".repeat(20), &[("x.bin", payload(BLOCK, 8))], None);
+    assert!(client.add(&named.metadata, "", false).is_err());
+    assert!(client.add(&named.metadata, "named", false).is_ok());
+    assert!(client.check(&fixture.id).is_err());
+    assert!(!scratch.0.join("outside").exists());
+}
+
+/// The API of an engine whose downloads are off.
+struct Server {
+    engine: Arc<Engine>,
+    origin: String,
+    thread: Option<JoinHandle<mynou::Result<()>>>,
+}
+
+impl Server {
+    fn open(root: &Path) -> Self {
+        let mut value = configuration();
+        let Value::Object(downloads) = value.get_mut("downloads").unwrap() else {
+            panic!("downloads section")
+        };
+        downloads.insert("enabled".into(), false.into());
+        downloads.insert("seed".into(), true.into());
+        let engine = Engine::open(mynou::config::from_json(&value, root).unwrap()).unwrap();
+        let api = Api::bind(engine.clone()).unwrap();
+        let origin = format!("http://{}", api.address().unwrap());
+        Self {
+            engine,
+            origin,
+            thread: Some(thread::spawn(move || api.run())),
+        }
+    }
+
+    fn call(&self, method: &str, route: &str, value: &Value) -> (u16, Value) {
+        let headers = [("Content-Type".to_owned(), "application/json".to_owned())];
+        let url = format!("{}{route}", self.origin);
+        let body = json::stringify(value);
+        let response = HttpClient::new()
+            .without_proxy()
+            .with_timeout(Duration::from_secs(5))
+            .request(method, &url, &headers, body.as_bytes())
+            .unwrap();
+        (
+            response.status,
+            json::parse(std::str::from_utf8(&response.body).unwrap()).unwrap(),
+        )
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.engine.stopped.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let value = chunk.iter().enumerate().fold(0u32, |acc, (index, byte)| {
+            acc | u32::from(*byte) << (16 - 8 * index)
+        });
+        for index in 0..4 {
+            if index <= chunk.len() {
+                out.push(char::from(
+                    ALPHABET[(value >> (18 - 6 * index)) as usize & 63],
+                ));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_api_adds_torrents_paused_and_resumes_them_in_bulk_while_downloads_are_off() {
+    let scratch = Scratch::new();
+    let server = Server::open(&scratch.0.join("engine"));
+    let fixture = Fixture::new("Api", &[("api.bin", payload(BLOCK * 2, 9))], None);
+    fixture.place(&server.engine.config.downloads.data_dir.join("api"));
+
+    let mut body = Value::object();
+    body.insert("torrent", base64(&fixture.metadata));
+    body.insert("folder", "api");
+    body.insert("paused", true);
+    let (status, added) = server.call("POST", "/api/transfers", &body);
+    assert_eq!(status, 200, "{}", json::stringify(&added));
+    assert_eq!(text(&added, "id"), Some(fixture.id.as_str()));
+    assert_eq!(flag(&added, "paused"), Some(true));
+    let (status, _) = server.call("POST", "/api/transfers", &body);
+    assert_ne!(status, 200);
+    body.insert("folder", "../outside");
+    let (status, _) = server.call("POST", "/api/transfers", &body);
+    assert_ne!(status, 200);
+    wait(|| {
+        let transfer = server.engine.transfer(&fixture.id).unwrap();
+        text(&transfer, "message") == Some("Files checked and complete; paused")
+    });
+
+    let unknown = "0".repeat(40);
+    let mut control = Value::object();
+    control.insert("action", "resume");
+    let ids = vec![
+        Value::String(fixture.id.to_uppercase()),
+        Value::String(unknown.clone()),
+    ];
+    control.insert("ids", Value::Array(ids));
+    let (status, result) = server.call("POST", "/api/transfers/control", &control);
+    assert_eq!(status, 200, "{}", json::stringify(&result));
+    assert_eq!(result.get("changed").and_then(Value::as_u64), Some(1));
+    let failed = result.get("failed").and_then(Value::as_array).unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(text(&failed[0], "id"), Some(unknown.as_str()));
+    let transfer = server.engine.transfer(&fixture.id).unwrap();
+    assert_eq!(flag(&transfer, "paused"), Some(false));
+    assert_eq!(flag(&transfer, "ready"), Some(true));
+    assert_eq!(text(&transfer, "folder"), Some("api"));
+
+    let route = format!("/api/transfers/{}/recheck", fixture.id);
+    let (status, rechecked) = server.call("POST", &route, &Value::object());
+    assert_eq!(status, 200, "{}", json::stringify(&rechecked));
+    wait(|| {
+        let transfer = server.engine.transfer(&fixture.id).unwrap();
+        flag(&transfer, "ready") == Some(true)
+    });
+}

@@ -23,7 +23,12 @@ use std::{
 };
 
 const MAX_BODY: usize = 1_048_576;
+/// A torrent added over existing files: its .torrent, in Base64, may be as
+/// large as a client takes one.
+const MAX_ADD_BODY: usize = 12 * 1_048_576;
 const MAX_HEADER: usize = 16_384;
+/// Transfers one bulk control changes at most.
+const MAX_CONTROLLED: usize = 500;
 /// Total time one response may take to leave the socket, however slowly the
 /// client reads. Each write is also bounded by `WRITE_STEP`.
 const RESPONSE_DEADLINE: Duration = Duration::from_secs(10);
@@ -438,7 +443,12 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest> {
         Some(_) => return Err("Invalid content length".into()),
         None => 0,
     };
-    if length > MAX_BODY {
+    let limit = if parts[0] == "POST" && parts[1] == "/api/transfers" {
+        MAX_ADD_BODY
+    } else {
+        MAX_BODY
+    };
+    if length > limit {
         return Err("Request body is too large".into());
     }
     if parts[0] == "GET" && length != 0 {
@@ -1347,6 +1357,51 @@ pub(crate) fn route(
                 };
                 return Ok((200, result));
             }
+            if method == "POST" && path == "/api/transfers" {
+                let value = control_body(body, &["torrent", "folder", "paused"], false)?;
+                let torrent = value
+                    .get("torrent")
+                    .and_then(Value::as_str)
+                    .ok_or("torrent must be a Base64 .torrent file")?;
+                let metadata = crate::manual::decode_torrent(
+                    torrent,
+                    crate::torrent::MAX_TORRENT_BYTES,
+                    "The .torrent file is empty or larger than 8 MiB",
+                )?;
+                let folder = match value.get("folder") {
+                    None => "",
+                    Some(folder) => folder.as_str().ok_or("folder must be a string")?,
+                };
+                let paused = optional_boolean(&value, "paused")?.unwrap_or(false);
+                return Ok((200, engine.add_transfer(&metadata, folder, paused)?));
+            }
+            if method == "POST" && path == "/api/transfers/control" {
+                let value = control_body(body, &["action", "ids"], false)?;
+                let action = value
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .ok_or("action must be pause, resume or recheck")?;
+                let ids = value
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .ok_or("ids must be a list of transfer identities")?;
+                if ids.len() > MAX_CONTROLLED {
+                    return Err(format!("ids holds at most {MAX_CONTROLLED} transfers"));
+                }
+                let ids = ids
+                    .iter()
+                    .map(|id| {
+                        id.as_str()
+                            .filter(|id| {
+                                [40, 64].contains(&id.len())
+                                    && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                            })
+                            .map(str::to_ascii_lowercase)
+                            .ok_or("ids must be a list of transfer identities")
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                return Ok((200, engine.control_transfers(action, &ids)?));
+            }
             if let Some(tail) = path.strip_prefix("/api/transfers/") {
                 let (tail, query) = tail.split_once('?').unwrap_or((tail, ""));
                 let parts: Vec<_> = tail.split('/').collect();
@@ -1387,6 +1442,10 @@ pub(crate) fn route(
                         } else {
                             engine.resume_transfer(&id)?
                         }
+                    }
+                    "recheck" => {
+                        control_body(body, &[], true)?;
+                        engine.recheck_transfer(&id)?
                     }
                     "priority" => {
                         let value = control_body(body, &["priority"], false)?;
