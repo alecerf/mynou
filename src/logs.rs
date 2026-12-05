@@ -478,12 +478,7 @@ fn install_panic_hook() {
     std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("unnamed");
-        let message = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_owned())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "no message".into());
+        let message = info.payload_as_str().unwrap_or("no message");
         let location = info
             .location()
             .map(|l| format!(" at {}:{}", l.file(), l.line()))
@@ -1061,7 +1056,7 @@ fn read(path: &Path) -> Result<Option<String>> {
     file.take(FILE_LIMIT + LINE_LIMIT as u64)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Logs: cannot read {}: {e}", path.display()))?;
-    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    Ok(Some(String::from_utf8_lossy_owned(bytes)))
 }
 
 /// One record as `GET /api/logs` and the `logs:LEVEL` topic show it.

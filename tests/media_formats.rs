@@ -626,6 +626,24 @@ fn mp4_long_timing_table_and_macintosh_language() {
 }
 
 #[test]
+fn mp4_utf16_title_drops_its_terminator_and_a_trailing_odd_byte() {
+    // Data type 2 is UTF-16BE.
+    let mut value = vec![0, 0, 0, 2, 0, 0, 0, 0];
+    value.extend("Été 𝄞\0".encode_utf16().flat_map(u16::to_be_bytes));
+    value.push(b'x');
+    let title = mp4_box(b"\xa9nam", &mp4_box(b"data", &value));
+    let meta = [[0; 4].as_slice(), &mp4_box(b"ilst", &title)].concat();
+    let udta = mp4_box(b"udta", &mp4_box(b"meta", &meta));
+    // An audio track without a sample table is enough to analyze the file.
+    let hdlr = mp4_box(b"hdlr", &[[0; 8].as_slice(), b"soun"].concat());
+    let trak = mp4_box(b"trak", &mp4_box(b"mdia", &hdlr));
+    let moov = mp4_box(b"moov", &[trak, udta].concat());
+    let data = [mp4_box(b"ftyp", b"isom\0\0\0\0"), moov].concat();
+    let fixture = Fixture::new("utf16.mp4", &data);
+    assert_eq!(analyze(fixture.path()).unwrap().title, "Été 𝄞");
+}
+
+#[test]
 fn avi_opendml_total_frames_and_extensible_audio() {
     let mut avih = vec![0; 56];
     avih[..4].copy_from_slice(&40_000_u32.to_le_bytes());

@@ -259,17 +259,36 @@ fn id3_text(data: &[u8]) -> Result<String> {
             if !payload.len().is_multiple_of(2) {
                 return Err("Truncated ID3 UTF-16 text".into());
             }
-            let words = payload.as_chunks::<2>().0.iter().map(|pair| {
-                if little {
-                    u16::from_le_bytes([pair[0], pair[1]])
-                } else {
-                    u16::from_be_bytes([pair[0], pair[1]])
-                }
-            });
-            Ok(String::from_utf16_lossy(&words.collect::<Vec<_>>())
-                .trim_matches('\0')
-                .into())
+            let text = if little {
+                String::from_utf16le_lossy(payload)
+            } else {
+                String::from_utf16be_lossy(payload)
+            };
+            Ok(text.trim_matches('\0').into())
         }
         _ => Err("Unknown ID3 encoding".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id3_utf16_text_follows_its_byte_order() {
+        let text = "Été 𝄞\0";
+        let mut little = vec![1, 0xff, 0xfe];
+        little.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut big = vec![1, 0xfe, 0xff];
+        big.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        let mut unmarked = vec![2];
+        unmarked.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        for data in [little, big, unmarked] {
+            assert_eq!(id3_text(&data).unwrap(), "Été 𝄞");
+        }
+        // A lone surrogate is replaced, and the text after it kept.
+        assert_eq!(id3_text(&[2, 0xd8, 0, 0, b'A']).unwrap(), "\u{fffd}A");
+        assert!(id3_text(&[2, 0, b'A', 0]).is_err());
+        assert!(id3_text(&[1, 0, b'A']).is_err());
     }
 }

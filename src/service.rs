@@ -338,7 +338,7 @@ fn launch(args: &[&str]) -> Result<std::process::Output> {
 fn inspect(target: &str) -> Result<Option<String>> {
     let output = launch(&["print", target])?;
     if output.status.success() {
-        Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
+        Ok(Some(String::from_utf8_lossy_owned(output.stdout)))
     } else {
         // A missing job and an unavailable login session are different states.
         let domain = target.rsplit_once('/').ok_or("Service: invalid domain")?.0;
