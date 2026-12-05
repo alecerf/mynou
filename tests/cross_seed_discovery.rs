@@ -906,7 +906,8 @@ fn a_cross_seed_is_hard_linked_and_seeds_after_its_source_is_removed() {
     assert!(!data.join("linked").join(NAME).join("extra.txt").exists());
     // The cross-seed keeps its files and seeds once its source is gone.
     engine.remove_transfer(&f.source, true).unwrap();
-    assert!(!data.join(&f.source).exists());
+    // The client retires the transfer, then deletes its folder.
+    wait(|| !data.join(&f.source).exists());
     let path = data.join("linked").join(NAME).join("ep.mkv");
     assert_eq!(fs::read(&path).unwrap(), f.video);
     assert!(flag(&transfer(&engine, &good_id).unwrap(), "ready"));
