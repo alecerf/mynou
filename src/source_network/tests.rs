@@ -7,6 +7,7 @@ use crate::{
     json::{self, Value},
     net::NetworkStream,
     pack::tunnel_tests::{Directory, accept, deadline},
+    store::GatedOutput,
     torrent::transport::NetworkListener,
     tunnel_http::tests::Pair,
 };
@@ -38,7 +39,7 @@ fn child(name: &str) -> bool {
         .env("https_proxy", "http://127.0.0.1:9")
         .env("NO_PROXY", "")
         .env("no_proxy", "")
-        .output()
+        .gated_output()
         .unwrap();
     assert!(
         output.status.success(),
