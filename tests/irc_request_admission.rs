@@ -366,7 +366,7 @@ fn a_new_irc_coowner_shares_one_existing_captured_requester_job() {
 }
 
 #[test]
-fn unready_operator_work_cannot_replace_captured_requester_admission() {
+fn unready_operator_work_carries_a_request_without_being_changed() {
     let dir = Directory::new();
     let c = catalog();
     let a = Accounts::open();
@@ -374,16 +374,13 @@ fn unready_operator_work_cannot_replace_captured_requester_admission() {
     enable(&e, "alice");
     let operator = e.submit(irc_routing_support::request(7)).unwrap().remove(0);
     let accepted = request(&e, &irc_support::receive(&e, 7));
+    let row = accepted.get("demand").unwrap();
+    assert_eq!(row.get("state").unwrap().as_str(), Some("active"));
     assert_eq!(
-        accepted
-            .get("demand")
-            .unwrap()
-            .get("state")
-            .unwrap()
-            .as_str(),
-        Some("conflict")
+        row.get("job_id").unwrap().as_str(),
+        Some(operator.id.as_str())
     );
-    assert_eq!(demand(&e, "alice").get("admitted_at"), Some(&Value::Null));
+    assert_ne!(demand(&e, "alice").get("admitted_at"), Some(&Value::Null));
     assert_eq!(job(&e, &operator.id), operator);
     assert_eq!(lock(&e.store).unwrap().list().unwrap().len(), 1);
 }
