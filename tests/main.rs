@@ -51,6 +51,7 @@ mod numbering_management;
 mod original_language;
 mod pack_acquisition;
 mod pack_management;
+mod pack_upgrades;
 mod parallel_config;
 mod parallel_transfers;
 mod plex_friends;

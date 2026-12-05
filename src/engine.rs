@@ -111,6 +111,8 @@ pub struct Engine {
     pub(crate) cross_seed_runtime: Mutex<crate::indexers::cross_seed::Runtime>,
     pub(crate) cross_seed_lock: Mutex<()>,
     pub(crate) upgrade_lock: Mutex<()>,
+    /// Leaf lock: the season packs feeds and monitoring read lately.
+    pub(crate) packs_read: Mutex<crate::pack::Inspected>,
     /// Leaf lock: per-title profile bindings, read while other locks are held.
     pub(crate) title_profiles: Mutex<crate::profiles::TitleProfiles>,
     pub(crate) read_only: bool,
@@ -377,6 +379,7 @@ impl Engine {
             cross_seed_runtime: Mutex::new(crate::indexers::cross_seed::Runtime::default()),
             cross_seed_lock: Mutex::new(()),
             upgrade_lock: Mutex::new(()),
+            packs_read: Mutex::new(crate::pack::Inspected::default()),
             title_profiles: Mutex::new(title_profiles),
             read_only,
             stopped: AtomicBool::new(false),
