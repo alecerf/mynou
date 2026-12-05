@@ -2,7 +2,7 @@
 name = "mynou"
 version = "0.35.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 description = "Media library automation in Rust, using the standard library only"
 license-file = "LICENSE.md"
 publish = false
