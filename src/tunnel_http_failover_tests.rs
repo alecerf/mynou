@@ -3,44 +3,58 @@
 //! go silent like a dead server, and a client owner with one profile per
 //! server, tried in order. Every service is virtual behind the relays.
 use super::*;
+use std::sync::OnceLock;
+
+/// Outer datagrams from anyone but the server, each with its source.
+type Arrivals = Arc<Mutex<Vec<(SocketAddr, Vec<u8>)>>>;
 
 /// A relay in front of one server, which is the endpoint of one profile.
 pub(crate) struct Relay {
     pub address: SocketAddr,
-    /// Outer datagrams from the client, silent or not.
-    pub wire: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// Silent or not; [`Relay::wire`] keeps the client's.
+    arrivals: Arrivals,
+    /// The client's outer socket once it exists; until then the client is
+    /// whoever sent last. A closed socket's port may become a relay's while
+    /// its peers still send to it: those senders are not the client.
+    client: Arc<OnceLock<SocketAddr>>,
     /// Drops everything in both directions, like a server that died.
     pub silent: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 impl Relay {
-    fn start(server: SocketAddr) -> Self {
+    fn start(server: SocketAddr, client: Arc<OnceLock<SocketAddr>>) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket
             .set_read_timeout(Some(Duration::from_millis(2)))
             .unwrap();
         let address = socket.local_addr().unwrap();
         allow_outer(address);
-        let wire = Arc::new(Mutex::new(Vec::new()));
+        let arrivals = Arrivals::default();
         let silent = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = {
-            let (wire, silent, stop) = (wire.clone(), silent.clone(), stop.clone());
+            let (arrivals, client) = (arrivals.clone(), client.clone());
+            let (silent, stop) = (silent.clone(), stop.clone());
             thread::spawn(move || {
-                let mut client = None;
+                let mut learned = None;
                 let mut buffer = [0; 2048];
                 while !stop.load(Ordering::Acquire) {
                     let Ok((length, source)) = socket.recv_from(&mut buffer) else {
                         continue;
                     };
                     let datagram = &buffer[..length];
+                    let pinned = client.get().copied();
                     let destination = if source == server {
-                        client
+                        pinned.or(learned)
                     } else {
-                        client = Some(source);
-                        wire.lock().unwrap().push(datagram.to_vec());
-                        Some(server)
+                        arrivals.lock().unwrap().push((source, datagram.to_vec()));
+                        if pinned.is_none_or(|address| address == source) {
+                            learned = Some(source);
+                            Some(server)
+                        } else {
+                            None
+                        }
                     };
                     if let Some(destination) = destination
                         && !silent.load(Ordering::Acquire)
@@ -52,11 +66,22 @@ impl Relay {
         };
         Self {
             address,
-            wire,
+            arrivals,
+            client,
             silent,
             stop,
             worker: Some(worker),
         }
+    }
+    /// Outer datagrams from the client, silent or not.
+    pub(crate) fn wire(&self) -> Vec<Vec<u8>> {
+        let client = self.client.get();
+        let arrivals = self.arrivals.lock().unwrap();
+        arrivals
+            .iter()
+            .filter(|(source, _)| Some(source) == client)
+            .map(|(_, datagram)| datagram.clone())
+            .collect()
     }
 }
 impl Drop for Relay {
@@ -80,6 +105,7 @@ impl Failover {
         let startup = UdpSocket::bind("127.0.0.1:0").unwrap();
         let startup_endpoint = startup.local_addr().unwrap();
         allow_outer(startup_endpoint);
+        let outer = Arc::new(OnceLock::new());
         let servers: Vec<HttpTunnel> = (0..2)
             .map(|_| HttpTunnel::start(config(startup_endpoint, true)).unwrap())
             .collect();
@@ -93,7 +119,7 @@ impl Failover {
                     .call(None, end(), |r| r.tunnel.local_addr().map_err(failed))
                     .unwrap();
                 allow_outer(address);
-                let relay = Relay::start(address);
+                let relay = Relay::start(address, outer.clone());
                 let endpoint = relay.address;
                 server
                     .owner
@@ -118,6 +144,11 @@ impl Failover {
             .collect();
         let client = HttpTunnel::start_profiles(profiles).unwrap();
         allow_driver_outer(&client);
+        let address = client
+            .owner
+            .call(None, end(), |r| r.tunnel.local_addr().map_err(failed))
+            .unwrap();
+        outer.set(address).unwrap();
         let deadline = end();
         while client.network(deadline).is_err() {
             pause(deadline).unwrap();
@@ -143,10 +174,7 @@ impl Failover {
     }
     /// Datagrams the relays took from the client, and every one of them.
     pub(crate) fn wire(&self) -> Vec<Vec<u8>> {
-        self.relays
-            .iter()
-            .flat_map(|relay| relay.wire.lock().unwrap().clone())
-            .collect()
+        self.relays.iter().flat_map(Relay::wire).collect()
     }
 }
 impl Drop for Failover {
@@ -212,6 +240,32 @@ fn the_owner_moves_to_the_next_server_and_only_wireguard_reaches_either() {
             .iter()
             .any(|d| d.windows(15).any(|w| w == b"failover-marker"))
     );
-    assert!(!f.relays[0].wire.lock().unwrap().is_empty());
-    assert!(!f.relays[1].wire.lock().unwrap().is_empty());
+    assert!(!f.relays[0].wire().is_empty());
+    assert!(!f.relays[1].wire().is_empty());
+}
+
+#[test]
+fn a_datagram_from_another_sender_at_a_relay_is_not_the_clients() {
+    let f = Failover::new();
+    // Like a peer of a socket that closed, before this relay took its port.
+    let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let source = stranger.local_addr().unwrap();
+    allow_outer(source);
+    stranger.send_to(b"\x01stray", f.relays[0].address).unwrap();
+    let arrived = |(from, _): &(SocketAddr, Vec<u8>)| *from == source;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !f.relays[0].arrivals.lock().unwrap().iter().any(arrived) {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let tracker: SocketAddr = "10.7.0.1:6969".parse().unwrap();
+    let socket = f.client.network(end()).unwrap().datagram(false).unwrap();
+    socket.send_to(b"echo-me", tracker).unwrap();
+
+    // The client's datagrams alone are counted, and the stray never was.
+    while f.wire().len() as u64 != f.report().stats.sent {
+        assert!(Instant::now() < deadline, "a datagram went elsewhere");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!f.wire().iter().any(|d| d == b"\x01stray"));
 }
