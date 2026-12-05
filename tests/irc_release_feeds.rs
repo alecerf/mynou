@@ -184,8 +184,9 @@ fn flag(v: &Value, key: &str) -> bool {
 }
 fn private(v: &Value) {
     let text = json::stringify(v);
-    for secret in [KEY, "127.0.0.1:9", "/download/"] {
-        assert!(!text.contains(secret), "A report exposed {secret}");
+    assert!(!text.contains(KEY), "A report exposed the download secret");
+    for part in ["127.0.0.1:9", "/download/"] {
+        assert!(!text.contains(part), "A report exposed the link part {part}");
     }
 }
 
