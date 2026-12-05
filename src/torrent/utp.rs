@@ -405,17 +405,14 @@ impl Conn {
             return;
         }
         let (mut acked, mut bytes, mut sample, mut resent) = (0, 0, None, false);
-        while st
+        while let Some(sent) = st
             .in_flight
-            .front()
-            .is_some_and(|first| !before(header.ack, first.seq))
+            .pop_front_if(|first| !before(header.ack, first.seq))
         {
-            if let Some(sent) = st.in_flight.pop_front() {
-                acked += 1;
-                bytes += sent.payload.len();
-                resent |= sent.transmissions > 1;
-                sample = Some(now.saturating_duration_since(sent.sent_at));
-            }
+            acked += 1;
+            bytes += sent.payload.len();
+            resent |= sent.transmissions > 1;
+            sample = Some(now.saturating_duration_since(sent.sent_at));
         }
         // Karn: no sample from a retransmission, nor from packets held at
         // the peer behind one.

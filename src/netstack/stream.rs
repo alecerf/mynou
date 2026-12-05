@@ -1455,12 +1455,10 @@ impl<E: Entropy> TcpStack<E> {
 
     /// Moves out-of-order segments that became contiguous into the stream.
     fn merge(&self, flow: &mut Flow) {
-        while flow
+        while let Some((sequence, data)) = flow
             .reorder
-            .front()
-            .is_some_and(|(sequence, _)| le(*sequence, flow.rcv_nxt))
+            .pop_front_if(|(sequence, _)| le(*sequence, flow.rcv_nxt))
         {
-            let (sequence, data) = flow.reorder.pop_front().expect("front segment");
             flow.reordered -= data.len();
             let end = sequence.wrapping_add(data.len() as u32);
             if lt(flow.rcv_nxt, end) {

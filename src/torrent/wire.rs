@@ -2960,12 +2960,9 @@ mod tests {
     impl std::io::Read for TimedMessages {
         fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
             if self.input.input.is_empty()
-                && self
-                    .frames
-                    .front()
-                    .is_some_and(|(at, _)| Instant::now() >= *at)
+                && let Some((_, frame)) = self.frames.pop_front_if(|(at, _)| Instant::now() >= *at)
             {
-                self.input.input = self.frames.pop_front().unwrap().1;
+                self.input.input = frame;
             }
             self.input.read(data)
         }
