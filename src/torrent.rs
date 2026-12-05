@@ -2348,8 +2348,9 @@ impl Client {
     }
     /// Stops a transfer for good. The manager forgets it once its peers,
     /// announces and workers have drained, with its files when asked; until
-    /// then it stays paused, also across a restart.
-    pub fn remove(&self, id: &str, delete_files: bool) -> Result<()> {
+    /// then it stays paused, also across a restart. Returns its status as the
+    /// removal left it: it may be forgotten before any later read.
+    pub fn remove(&self, id: &str, delete_files: bool) -> Result<crate::json::Value> {
         let gate = cross_seed::gate(self, id)?;
         let _admission = gate
             .as_ref()
@@ -2387,7 +2388,8 @@ impl Client {
         job.retiring = true;
         job.cancel.store(true, Ordering::Release);
         job.status.message = "Removing".into();
-        persist_control(&self.config, job)
+        persist_control(&self.config, job)?;
+        Ok(self.transfer_json(job))
     }
     /// Resume using the cached, authenticated identity; never reload a source URL.
     pub fn resume(&self, id: &str) -> Result<DownloadStatus> {
@@ -2617,6 +2619,9 @@ impl Client {
             .map_err(|_| "BitTorrent state lock is poisoned")?;
         self.load(&mut jobs, id)?;
         let job = jobs.get(id).ok_or("Unknown download")?;
+        Ok(self.transfer_json(job))
+    }
+    fn transfer_json(&self, job: &Job) -> crate::json::Value {
         let mut value = transfer_value(
             job,
             0,
@@ -2625,7 +2630,7 @@ impl Client {
             &self.policy.seed_queue,
         );
         transfer_details(job, &self.config, &mut value);
-        Ok(value)
+        value
     }
     pub fn transfers(&self) -> Result<crate::json::Value> {
         Ok(self

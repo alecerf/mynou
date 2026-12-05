@@ -5,3 +5,7 @@ With `downloads.cross_seed_folder` set, cross-seed discovery hard-links a candid
 ## Fixed: Imports no longer fail because another one is starting
 
 An import into the library could fail with "another import is in progress" when another import started at the same moment, even though nothing else was writing there. To check whether a disk is APFS, an import briefly started a separate program, which could keep another import's lock for a moment. Mynou now asks the system for the disk's file system directly.
+
+## Fixed: Removing a transfer no longer reports "Unknown download"
+
+Removing a transfer, from the transfers page or the API, could answer "Unknown download" although the transfer was removed: when nothing was using it, Mynou forgot it before reading the status it answers with. The answer now carries the transfer's status as the removal left it.
