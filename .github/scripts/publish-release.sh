@@ -52,7 +52,7 @@ fi
 printf '\n' >> "$notes"
 cat >> "$notes" <<EOF
 <!-- mynou-ci-release -->
-Mynou $version uses Rust 1.99.1 and the standard library only: no Cargo dependencies, FFI, or external programs at runtime, and no unsafe code outside the SHA instructions.
+Mynou $version uses Rust 1.100.1 and the standard library only: no Cargo dependencies, FFI, or external programs at runtime, and no unsafe code outside the SHA instructions.
 
 This release was built by [GitHub Actions]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) from a trunk commit that only raised the version of a tree whose dependency, formatting, Clippy, test and native start checks passed on macOS in its pull request, then signed with the release key, a secret that only version tags can use, and published.
 

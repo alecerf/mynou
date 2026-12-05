@@ -42,11 +42,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust 1.99.1
-        run: rustup toolchain install 1.99.1 --profile minimal
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Build the fuzzer with release settings, which abort on a panic
         # The fuzz profile is release without LTO: a quicker build, nearly as fast a run.
-        run: cargo +1.99.1 build --profile fuzz --offline --locked --example parser_fuzz
+        run: cargo +1.100.1 build --profile fuzz --offline --locked --example parser_fuzz
       - name: Mutate every parser's inputs
         env:
           INPUTS: ${{ github.event.inputs.inputs_per_target || '1000000' }}

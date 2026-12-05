@@ -19,7 +19,7 @@ propose a change, describe it in an issue. Forking is always fine (see
 
 ## Ground rules for code
 
-- **Rust 1.99.1.** `rust-toolchain.toml` pins it with Clippy and rustfmt, so
+- **Rust 1.100.1.** `rust-toolchain.toml` pins it with Clippy and rustfmt, so
   rustup selects it for you.
 - **Standard library only.** Zero Cargo dependencies and no external program
   at runtime. CI fails if the dependency graph holds anything but `mynou`. No
