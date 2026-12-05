@@ -22,6 +22,9 @@ const MAX_ITEMS: usize = 100_000;
 /// it refuses 200. Listings are read page by page under a deadline, so no
 /// total item or page count applies.
 pub(crate) const PAGE_SIZE: usize = 100;
+/// Episodes of one series read from Plex's catalog, specials included, at
+/// most: a longer series is read from TMDB, one season at a time.
+const MAX_PLEX_EPISODES: u64 = 5_000;
 const SEARCH_BUDGET: Duration = Duration::from_secs(90);
 pub(crate) const SEARCH_EXPIRED: &str = "Search: indexer search exceeded its time budget";
 /// Searches that found nothing to take, or could not ask any indexer: the
@@ -1246,21 +1249,17 @@ fn series_plan_details_before(
             return Err("TMDB catalog: a series plan is limited to 100 seasons".into());
         }
     }
+    let mut from_plex = plex_seasons(config, id, seasons, &chosen, deadline);
     let mut episodes = Vec::new();
     for season in chosen {
-        remaining_search_time(deadline)?;
-        let value = fresh_catalog(config, &format!("tv/{id}/season/{season}"), &[], deadline)?;
-        if integer(&value, "season_number").is_some_and(|actual| actual != u64::from(season)) {
-            return Err("TMDB catalog: season identity mismatch".into());
-        }
-        let items = value
-            .get("episodes")
-            .and_then(Value::as_array)
-            .ok_or("TMDB catalog: missing episodes")?;
+        let items = match from_plex.remove(&season) {
+            Some(items) => items,
+            None => tmdb_season(config, id, season, deadline)?,
+        };
         if items.len() > 1000 {
             return Err("TMDB catalog: too many episodes in a season".into());
         }
-        for item in items {
+        for item in &items {
             if integer(item, "season_number").is_some_and(|actual| actual != u64::from(season)) {
                 return Err("TMDB catalog: episode season mismatch".into());
             }
@@ -1305,6 +1304,156 @@ fn series_plan_details_before(
     plan.validate()?;
     remaining_search_time(deadline)?;
     Ok(plan)
+}
+
+/// The episodes of one season, as TMDB lists them.
+fn tmdb_season(config: &Config, id: u64, season: u32, deadline: Instant) -> Result<Vec<Value>> {
+    remaining_search_time(deadline)?;
+    let value = fresh_catalog(config, &format!("tv/{id}/season/{season}"), &[], deadline)?;
+    if integer(&value, "season_number").is_some_and(|actual| actual != u64::from(season)) {
+        return Err("TMDB catalog: season identity mismatch".into());
+    }
+    let items = value
+        .get("episodes")
+        .and_then(Value::as_array)
+        .ok_or("TMDB catalog: missing episodes")?;
+    Ok(items.clone())
+}
+
+/// The episodes of the `chosen` seasons as Plex's catalog lists them, in
+/// TMDB's form and by season. Plex lists a whole series in pages of 100
+/// where TMDB takes one request per season, so it is asked only when that
+/// takes fewer requests. A season is taken from Plex only when it holds as
+/// many episodes as TMDB counts, each with its own number and its TMDB
+/// identity; every other season, and every season when Plex is not connected
+/// or does not answer, comes from TMDB.
+fn plex_seasons(
+    config: &Config,
+    id: u64,
+    seasons: &[Value],
+    chosen: &BTreeSet<u32>,
+    deadline: Instant,
+) -> BTreeMap<u32, Vec<Value>> {
+    let mut counts = BTreeMap::new();
+    for season in seasons {
+        let number = integer(season, "season_number");
+        if let Some((number, count)) = number.zip(integer(season, "episode_count")) {
+            counts.insert(number, count);
+        }
+    }
+    let total = counts.values().sum::<u64>();
+    let requests = 1 + total.div_ceil(PAGE_SIZE as u64);
+    if !config.plex.enabled
+        || total == 0
+        || total > MAX_PLEX_EPISODES
+        || requests >= chosen.len() as u64
+    {
+        return BTreeMap::new();
+    }
+    let Ok(listed) = plex_episodes(config, id, deadline) else {
+        return BTreeMap::new();
+    };
+    let mut by_season = BTreeMap::<u64, Vec<Value>>::new();
+    let mut partial = BTreeSet::new();
+    for item in &listed {
+        match (integer(item, "parentIndex"), plex_episode(item)) {
+            (Some(season), Some(episode)) => by_season.entry(season).or_default().push(episode),
+            (Some(season), None) => {
+                partial.insert(season);
+            }
+            (None, _) => return BTreeMap::new(),
+        }
+    }
+    by_season
+        .into_iter()
+        .filter(|(season, items)| {
+            let numbers = items
+                .iter()
+                .filter_map(|item| integer(item, "episode_number"))
+                .collect::<BTreeSet<_>>();
+            !partial.contains(season)
+                && counts.get(season) == Some(&(items.len() as u64))
+                && numbers.len() == items.len()
+        })
+        .filter_map(|(season, items)| {
+            let season = u32::try_from(season).ok()?;
+            chosen.contains(&season).then_some((season, items))
+        })
+        .collect()
+}
+
+/// Every episode Plex's catalog lists for the series with TMDB identity `id`,
+/// specials included.
+fn plex_episodes(config: &Config, id: u64, deadline: Instant) -> Result<Vec<Value>> {
+    let headers = plex_headers(config)?;
+    let base = &config.plex.metadata_url;
+    let url = query(
+        &format!("{base}matches"),
+        &[
+            ("type", "2".into()),
+            ("includeGuids", "1".into()),
+            ("guid", format!("tmdb://{id}")),
+        ],
+    )?;
+    let found = fetch_json_before(&url, &headers, deadline, SEARCH_EXPIRED)?;
+    let (shows, _) = metadata_page(&found)?;
+    let show = shows.first().ok_or("Plex: series not found")?;
+    if plex_tmdb_id(show) != Some(id) {
+        return Err("Plex: series identity mismatch".into());
+    }
+    let key = string(show, "ratingKey")
+        .filter(|key| {
+            (1..=64).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .ok_or("Plex: invalid series key")?;
+    let url = format!("{base}{key}/grandchildren");
+    let mut episodes: Vec<Value> = Vec::new();
+    loop {
+        let start = episodes.len() as u64;
+        let (items, total) = plex_page_before(&url, &headers, start, deadline, SEARCH_EXPIRED)?;
+        let total = total.ok_or("Plex: episode listing without a total")?;
+        if total > MAX_PLEX_EPISODES {
+            return Err("Plex: too many episodes".into());
+        }
+        if items.is_empty() && start < total {
+            return Err("Plex: incomplete episode listing".into());
+        }
+        episodes.extend(items);
+        if episodes.len() as u64 >= total {
+            return Ok(episodes);
+        }
+    }
+}
+
+/// One Plex catalog episode in TMDB's form, if it carries a valid number and
+/// its TMDB identity.
+fn plex_episode(metadata: &Value) -> Option<Value> {
+    let number = integer(metadata, "index").filter(|n| (1..=99_999).contains(n))?;
+    let mut episode = Value::object();
+    episode.insert("episode_number", Value::Number(number as f64));
+    episode.insert("id", Value::Number(plex_tmdb_id(metadata)? as f64));
+    if let Some(title) = string(metadata, "title") {
+        episode.insert("name", title);
+    }
+    if let Some(date) = string(metadata, "originallyAvailableAt") {
+        episode.insert("air_date", date);
+    }
+    // Plex counts milliseconds, TMDB whole minutes.
+    if let Some(duration) = integer(metadata, "duration") {
+        let minutes = duration.saturating_add(30_000) / 60_000;
+        episode.insert("runtime", Value::Number(minutes as f64));
+    }
+    Some(episode)
+}
+
+/// The TMDB identity among a Plex item's `Guid` entries.
+fn plex_tmdb_id(metadata: &Value) -> Option<u64> {
+    metadata
+        .get("Guid")?
+        .as_array()?
+        .iter()
+        .find_map(|guid| string(guid, "id")?.strip_prefix("tmdb://")?.parse().ok())
+        .filter(|id| (1..=9_007_199_254_740_991).contains(id))
 }
 
 /// A new IRC demand requires fresh catalog facts, without changing a series plan.
@@ -3967,6 +4116,7 @@ pub(crate) fn assess_feed_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn lost_on_uses_every_rank_key_and_opted_in_tail() {
@@ -4497,5 +4647,173 @@ mod tests {
             acquisition_url("/download?id=1", "https://index.example/rss").unwrap(),
             "https://index.example:443/download?id=1"
         );
+    }
+
+    /// A loopback catalog that answers each request by its path and records
+    /// every request it receives.
+    struct CatalogPeer {
+        url: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl CatalogPeer {
+        fn open(respond: fn(&str) -> (u16, &'static str)) -> Self {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (seen, stopped) = (requests.clone(), stop.clone());
+            let thread = std::thread::spawn(move || {
+                while !stopped.load(Ordering::Acquire) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                            continue;
+                        }
+                        Err(e) => panic!("Catalog peer accept failed: {e}"),
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0];
+                        stream.read_exact(&mut byte).unwrap();
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8(head).unwrap();
+                    let target = head.split(' ').nth(1).unwrap().to_owned();
+                    let (status, body) = respond(target.split('?').next().unwrap());
+                    seen.lock().unwrap().push(target);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} Peer\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            Self {
+                url,
+                requests,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn asked(&self, path: &str) -> bool {
+            let requests = self.requests.lock().unwrap();
+            requests.iter().any(|target| target.starts_with(path))
+        }
+    }
+
+    impl Drop for CatalogPeer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.thread.take()
+                && let Err(e) = handle.join()
+                && !std::thread::panicking()
+            {
+                std::panic::resume_unwind(e)
+            }
+        }
+    }
+
+    // TMDB counts a special and three seasons of two episodes. Plex lists the
+    // special and seasons 1 and 3 in full, but only one episode of season 2.
+    const SERIES: &str = r#"{"id":42,"seasons":[{"season_number":0,"episode_count":1},
+        {"season_number":1,"episode_count":2},{"season_number":2,"episode_count":2},
+        {"season_number":3,"episode_count":2}]}"#;
+    const SEASON_ONE: &str = r#"{"season_number":1,"episodes":[
+        {"id":111,"episode_number":1,"name":"One","air_date":"2020-01-01","runtime":45},
+        {"id":112,"episode_number":2,"name":"Two","air_date":"2020-01-08"}]}"#;
+    const SEASON_TWO: &str = r#"{"season_number":2,"episodes":[
+        {"id":121,"episode_number":1,"name":"One","air_date":"2021-01-01","runtime":40},
+        {"id":122,"episode_number":2,"name":"Two","air_date":"2021-01-08"}]}"#;
+    const SEASON_THREE: &str = r#"{"season_number":3,"episodes":[
+        {"id":131,"episode_number":1,"name":"One","air_date":"2022-01-01","runtime":45},
+        {"id":132,"episode_number":2,"name":"Two","air_date":"2022-01-08","runtime":45}]}"#;
+    const PLEX_SHOW: &str = r#"{"MediaContainer":{"size":1,"totalSize":1,"Metadata":[
+        {"ratingKey":"abc42","Guid":[{"id":"imdb://tt42"},{"id":"tmdb://42"}]}]}}"#;
+    const PLEX_EPISODES: &str = r#"{"MediaContainer":{"size":6,"totalSize":6,"Metadata":[
+        {"parentIndex":0,"index":1,"Guid":[{"id":"tmdb://100"}],"title":"Special"},
+        {"parentIndex":1,"index":1,"Guid":[{"id":"tmdb://111"}],"title":"One",
+            "originallyAvailableAt":"2020-01-01","duration":2700000},
+        {"parentIndex":1,"index":2,"Guid":[{"id":"tmdb://112"}],"title":"Two",
+            "originallyAvailableAt":"2020-01-08"},
+        {"parentIndex":2,"index":1,"Guid":[{"id":"tmdb://121"}],"title":"One",
+            "originallyAvailableAt":"2021-01-01","duration":2400000},
+        {"parentIndex":3,"index":1,"Guid":[{"id":"tmdb://131"}],"title":"One",
+            "originallyAvailableAt":"2022-01-01","duration":2700000},
+        {"parentIndex":3,"index":2,"Guid":[{"id":"tmdb://132"}],"title":"Two",
+            "originallyAvailableAt":"2022-01-08","duration":2690000}]}}"#;
+
+    fn catalog(path: &str) -> (u16, &'static str) {
+        match path {
+            "/3/tv/42" => (200, SERIES),
+            "/3/tv/42/season/1" => (200, SEASON_ONE),
+            "/3/tv/42/season/2" => (200, SEASON_TWO),
+            "/3/tv/42/season/3" => (200, SEASON_THREE),
+            "/plex/matches" => (200, PLEX_SHOW),
+            "/plex/abc42/grandchildren" => (200, PLEX_EPISODES),
+            _ => (404, "{}"),
+        }
+    }
+
+    #[test]
+    fn plex_lists_the_complete_seasons_of_a_series_and_tmdb_the_others() {
+        let peer = CatalogPeer::open(catalog);
+        let root = std::env::temp_dir().join(format!(
+            "mynou-plex-episodes-{}",
+            u64::from_le_bytes(crate::crypto::random_bytes::<8>().unwrap())
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = config::from_json(&config::default_json(), &root).unwrap();
+        config.catalog.enabled = true;
+        config.catalog.url = format!("{}/3", peer.url);
+        config.catalog.token_env = "MYNOU_TEST_SECRET_A".into();
+        config.plex.enabled = true;
+        config.plex.token_override = Some("fixture".into());
+        config.plex.metadata_url = format!("{}/plex/", peer.url);
+        let mut request = movie();
+        request.kind = "series".into();
+        request.tmdb_id = Some(42);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let summary = |built: &crate::series::Plan| {
+            built
+                .episodes
+                .iter()
+                .map(|e| (e.season, e.episode, e.catalog_id, e.runtime_minutes))
+                .collect::<Vec<_>>()
+        };
+        let plan = series_plan_before(&config, &request, false, deadline).unwrap();
+        let expected = vec![
+            (1, 1, Some(111), Some(45)),
+            (1, 2, Some(112), None),
+            (2, 1, Some(121), Some(40)),
+            (2, 2, Some(122), None),
+            (3, 1, Some(131), Some(45)),
+            (3, 2, Some(132), Some(45)),
+        ];
+        assert_eq!(summary(&plan), expected);
+        assert!(plan.episodes.iter().all(|e| e.air_date.is_some()));
+        // TMDB was asked for the series and for the incomplete season only.
+        assert!(peer.asked("/plex/abc42/grandchildren"));
+        assert!(peer.asked("/3/tv/42/season/2"));
+        assert!(!peer.asked("/3/tv/42/season/1"));
+        assert!(!peer.asked("/3/tv/42/season/3"));
+
+        // When Plex does not answer, every season comes from TMDB.
+        config.plex.metadata_url = format!("{}/missing/", peer.url);
+        let plan = series_plan_before(&config, &request, false, deadline).unwrap();
+        assert_eq!(summary(&plan), expected);
+        assert!(peer.asked("/3/tv/42/season/1"));
+        assert!(peer.asked("/3/tv/42/season/3"));
+        let _ = std::fs::remove_dir_all(root);
     }
 }
