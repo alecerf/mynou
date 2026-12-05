@@ -4821,18 +4821,7 @@ fn serve_peer(
             }
         }
     }
-    let (
-        torrent_id,
-        meta,
-        ready,
-        known_peers,
-        cancel,
-        counters,
-        upload_gate,
-        reuse,
-        inbound,
-        base,
-    ) = {
+    let (torrent_id, meta, ready, known_peers, cancel, counters, upload_gate, reuse, inbound, base) = {
         let mut jobs = jobs
             .lock()
             .map_err(|_| "BitTorrent state lock is poisoned")?;
