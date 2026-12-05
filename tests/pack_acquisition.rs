@@ -193,12 +193,34 @@ fn mapped_episodes_import_from_a_partial_torrent_and_cancellation_retains_shared
     assert_eq!(native.get("ready"), Some(&Value::Bool(false)));
     assert_eq!(native.get("selected_ready"), Some(&Value::Bool(true)));
     assert_eq!(native.get("user_paused"), Some(&Value::Bool(false)));
+    // Exactly the pieces of both mapped files are verified: the cancelled
+    // episode's file is still wanted, and no piece of the unmapped files is.
     let required = (2 * include_bytes!("fixtures/demo.mp4").len())
         .div_ceil(transfer_support::BLOCK)
         * transfer_support::BLOCK;
     assert_eq!(
-        native.get("downloaded_bytes"),
+        native.get("verified_bytes"),
         Some(&Value::String(required.to_string()))
+    );
+    // The received payload counts every block that arrives. Submitting the
+    // second episode widens the selection, which retires the running download
+    // while its requests wait at the proxy; the blocks it still reads are
+    // fetched again. More may arrive than is verified, by whole blocks within
+    // the retired download's request window: eight pieces of one block.
+    let downloaded: usize = native
+        .get("downloaded_bytes")
+        .and_then(Value::as_str)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        downloaded >= required,
+        "{downloaded} bytes received for {required} verified"
+    );
+    let (excess, block) = (downloaded - required, transfer_support::BLOCK);
+    assert!(
+        excess.is_multiple_of(block) && excess <= 8 * block,
+        "{excess} bytes received beyond the verified pieces"
     );
     assert!(
         !cfg.downloads
