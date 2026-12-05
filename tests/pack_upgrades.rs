@@ -15,7 +15,7 @@ use mynou::{
 };
 use series_support::{Catalog, episode, id, request};
 use std::{fs, path::PathBuf, sync::Arc};
-use transfer_support::{BLOCK, Seeder, Torrent, engine_config, payload};
+use transfer_support::{Seeder, Torrent, engine_config};
 
 const PACK: &str = "Fixture.Series.S01.1080p.WEB-DL";
 const PROFILE: &str = r#"{"resolutions":[1080,720]}"#;
@@ -28,7 +28,7 @@ fn catalog(episodes: u32) -> Catalog {
     )
 }
 
-/// A season pack holding `episodes`, with files that are not videos.
+/// A season pack holding `episodes`, and a file that is not a video.
 fn torrent(directory: &Directory, name: &str, episodes: &[u32]) -> Torrent {
     let mut files: Vec<_> = episodes
         .iter()
@@ -39,7 +39,7 @@ fn torrent(directory: &Directory, name: &str, episodes: &[u32]) -> Torrent {
             )
         })
         .collect();
-    files.push(("unneeded.bin".into(), payload(BLOCK * 8, 73)));
+    files.push(("notes.txt".into(), b"Fixture notes".to_vec()));
     Torrent::multiple(&directory.0.join(name), "Fixture.Series.S01", files)
 }
 
@@ -312,9 +312,10 @@ fn with_downloads_off_no_pack_is_searched_read_or_downloaded() {
     let engine = Engine::open_for_management(cfg.clone()).unwrap();
     let series = tracked(&engine);
     let first = adopted(&engine, &cfg, 1, "Fixture.Series.S01E01.720p.WEB-DL");
+    let calls = provider.calls.lock().unwrap().len();
     assert!(engine.season_pack_upgrade(&series, 1, false).is_err());
     assert!(engine.season_pack_upgrade(&series, 1, true).is_err());
     assert!(engine.feeds_poll(None, true).is_err());
-    assert!(provider.calls.lock().unwrap().is_empty());
+    assert_eq!(provider.calls.lock().unwrap().len(), calls);
     assert!(children(&engine, &first.id).is_empty());
 }

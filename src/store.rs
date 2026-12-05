@@ -2365,7 +2365,9 @@ impl Store {
                 || child.request.source_url.is_none()
                 || !media.insert(child.request.media_key())
             {
-                return Err("A season pack upgrade replaces distinct episodes of its season".into());
+                return Err(
+                    "A season pack upgrade replaces distinct episodes of its season".into(),
+                );
             }
         }
         self.mutate(|db| {
