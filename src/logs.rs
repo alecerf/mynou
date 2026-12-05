@@ -1173,7 +1173,7 @@ fn named(folder: &Path, prefix: &str, suffix: &str) -> Vec<(String, PathBuf, u64
 
 /// `mynou-2026-11-11.log.gz`: its day, when the name is one.
 fn archive_day(name: &str) -> Option<&str> {
-    let day = name.strip_prefix("mynou-")?.strip_suffix(".log.gz")?;
+    let day = name.strip_circumfix("mynou-", ".log.gz")?;
     let bytes = day.as_bytes();
     (bytes.len() == 10
         && bytes[4] == b'-'

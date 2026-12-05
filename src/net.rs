@@ -609,8 +609,7 @@ fn proxy_exclusion(url: &Url, rule: &str) -> bool {
         return false;
     }
     let host = host
-        .strip_prefix("*.")
-        .unwrap_or(host)
+        .trim_prefix("*.")
         .trim_start_matches('.')
         .to_ascii_lowercase();
     url.host == host || url.host.ends_with(&format!(".{host}"))

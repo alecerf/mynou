@@ -278,7 +278,7 @@ pub fn parse(input: &str) -> Result<Profile, ProfileError> {
             return Err(error(0, ErrorKind::ProfileLimit));
         }
         let raw = match raw.strip_suffix('\n') {
-            Some(line) => line.strip_suffix('\r').unwrap_or(line),
+            Some(line) => line.trim_suffix('\r'),
             None => raw,
         };
         if raw.len() > MAX_LINE_BYTES {

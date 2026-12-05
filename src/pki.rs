@@ -405,7 +405,7 @@ fn parse_extensions(encoded: &[u8], certificate: &mut Certificate) -> Result<()>
 }
 
 fn normalize_dns(name: &str, wildcard: bool) -> Result<String> {
-    let name = name.strip_suffix('.').unwrap_or(name);
+    let name = name.trim_suffix('.');
     if name.is_empty() || name.len() > 253 || !name.is_ascii() {
         return Err("Invalid DNS name".into());
     }

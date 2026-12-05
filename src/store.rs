@@ -129,10 +129,7 @@ const MAX_NOTE_BYTES: usize = 2_048;
 
 /// `note` cut to [`MAX_NOTE_BYTES`] at a character boundary.
 pub fn bounded_note(note: &str) -> String {
-    let mut length = note.len().min(MAX_NOTE_BYTES);
-    while !note.is_char_boundary(length) {
-        length -= 1;
-    }
+    let length = note.floor_char_boundary(MAX_NOTE_BYTES);
     note[..length].to_owned()
 }
 
@@ -246,10 +243,7 @@ fn optional_string(value: &Option<String>) -> Value {
 }
 
 fn bounded_message(message: &str) -> String {
-    let mut length = message.len().min(MAX_EVENT_MESSAGE);
-    while !message.is_char_boundary(length) {
-        length -= 1;
-    }
+    let length = message.floor_char_boundary(MAX_EVENT_MESSAGE);
     message[..length].to_owned()
 }
 

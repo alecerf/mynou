@@ -264,7 +264,7 @@ pub fn parse_response_for(
 /// ASCII letters, digits, hyphen and underscore labels; a single trailing dot is
 /// accepted. Case is preserved on the wire. No IDNA, no empty labels.
 fn encode_name(name: &str) -> Result<Vec<u8>, DnsError> {
-    let name = name.strip_suffix('.').unwrap_or(name);
+    let name = name.trim_suffix('.');
     if name.is_empty() || name.len() > MAX_NAME {
         return Err(DnsError::BadName);
     }
