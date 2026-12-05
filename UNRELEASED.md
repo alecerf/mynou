@@ -9,3 +9,7 @@ An IRC source can now read announcements that name a release and link to it, thr
 ## Fixed: Watchlist requests for titles Mynou already fetches no longer show a conflict
 
 A friend's watchlist request for a film or episode that the operator's own request or a followed series already covers now follows that work, active and then ready, when it goes to the same library under the profile that governs the title, its own profile first.
+
+## Added: Seed torrents from files already on disk
+
+`POST /api/transfers` adds a torrent over files already in the download folder: Mynou checks them in place, without writing, and seeds a complete torrent even while downloads are off; missing pieces download only while they are on. `POST /api/transfers/control` pauses, resumes or checks again up to 500 transfers at once.

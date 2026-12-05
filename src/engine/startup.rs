@@ -7,7 +7,12 @@
 //! A restart validates again from the first stage: the stores may have
 //! changed while Mynou was stopped, so no earlier progress is trusted.
 use super::{Engine, cancel_orphaned_transfers, lock, retire_transfers};
-use crate::{Result, inventory::Key, json::Value, torrent::Client};
+use crate::{
+    Result,
+    inventory::Key,
+    json::Value,
+    torrent::{Client, ClientMode},
+};
 use std::sync::{Arc, atomic::Ordering};
 
 /// Stage names, in order, as reported by status.
@@ -193,7 +198,7 @@ impl Engine {
                 Ok((rows, (!done).then_some([0; 64])))
             }
             12 => {
-                if !self.transfers_waiting() || self.vpn_ready() {
+                if !self.client_waiting() || self.vpn_ready() {
                     self.start_transfers()?;
                 }
                 Ok((0, None))
@@ -228,12 +233,25 @@ impl Engine {
             && self.downloads.get().is_none()
     }
 
+    /// Whether the native client opens at startup: to download, or, with
+    /// downloads off, to seed and check the transfers it already holds.
+    pub(crate) fn client_wanted(&self) -> bool {
+        self.start_downloads
+            && (self.config.downloads_enabled
+                || (self.config.downloads.seed && self.config.downloads.state_dir.is_dir()))
+    }
+
+    /// The native client goes through the VPN and is not open yet.
+    pub(crate) fn client_waiting(&self) -> bool {
+        self.torrents_protected && self.client_wanted() && self.downloads.get().is_none()
+    }
+
     /// Waits for the VPN to connect, then opens the transfers that wait for
     /// it. The VPN's sources and TMDB need the connection too.
     pub(crate) fn start_protected_transfers(&self) {
         while !self.stopped.load(Ordering::Acquire) {
             if self.vpn_ready() {
-                if self.transfers_waiting()
+                if self.client_waiting()
                     && let Err(error) = self.start_transfers()
                 {
                     crate::error!("Transfers did not start: {error}");
@@ -250,46 +268,80 @@ impl Engine {
     /// Opens the native client once requester cancellation settled, then
     /// finishes retirements a previous run recorded but did not complete.
     fn start_transfers(&self) -> Result<()> {
-        if self.start_downloads && self.config.downloads_enabled && self.downloads.get().is_none() {
-            let admission_store = Arc::clone(&self.store);
-            let mut downloads = self.config.downloads.clone();
-            // A forwarded port is listened on before any announce names it.
-            if let Some(port) = self.forwarded_port() {
-                downloads.listen_port = port;
-            }
-            let client = Client::open_with_policy_and_admission(
-                downloads,
-                self.config.download_policy.clone(),
-                Arc::new(move |id| {
-                    // Client workers must never wait for the request journal
-                    // while holding their own state lock: request mutations
-                    // can call native controls while holding the journal.
-                    let mut store = match admission_store.try_lock() {
-                        Ok(store) => store,
-                        Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
-                        Err(std::sync::TryLockError::Poisoned(_)) => {
-                            return Err("Request journal lock is poisoned".into());
-                        }
-                    };
-                    Ok(!store.transfer_cancelled(id)? || store.transfer_has_owner(id)?)
-                }),
-                Arc::clone(&self.torrent_network),
-            )?;
-            let mut sweep = lock(&self.transfer_sweep)?;
-            cancel_orphaned_transfers(&client, &mut *lock(&self.store)?, &mut sweep)?;
-            drop(sweep);
-            // Publish the client only after every check that can fail: an
-            // error drops it, stopping its listener and transfers.
-            if !self.read_only {
-                retire_transfers(Some(&client), &mut *lock(&self.store)?)?;
-            }
-            let _publication = self.torrent_publication()?;
-            self.downloads
-                .set(client)
-                .map_err(|_| "Native transfers already started")?;
+        if self.client_wanted() && self.downloads.get().is_none() {
+            self.open_client()
         } else if !self.read_only {
-            retire_transfers(self.downloads.get(), &mut *lock(&self.store)?)?;
+            retire_transfers(self.downloads.get(), &mut *lock(&self.store)?)
+        } else {
+            Ok(())
         }
+    }
+
+    /// Opens the native client now when downloads are off and it was not
+    /// needed at startup: a torrent added by hand seeds without downloads.
+    pub(crate) fn seeding_client(&self) -> Result<&Client> {
+        if let Some(client) = self.downloads.get() {
+            return Ok(client);
+        }
+        if !self.start_downloads
+            || self.read_only
+            || self.config.downloads_enabled
+            || !self.config.downloads.seed
+        {
+            return self.native_client();
+        }
+        if self.torrents_protected && !self.vpn_ready() {
+            return Err("Torrents wait for the VPN to connect".into());
+        }
+        let _step = lock(&self.startup_runner)?;
+        if self.downloads.get().is_none() {
+            self.open_client()?;
+        }
+        self.native_client()
+    }
+
+    /// Opens the native client: a seed-only one while downloads are off.
+    fn open_client(&self) -> Result<()> {
+        let admission_store = Arc::clone(&self.store);
+        let mut downloads = self.config.downloads.clone();
+        // A forwarded port is listened on before any announce names it.
+        if let Some(port) = self.forwarded_port() {
+            downloads.listen_port = port;
+        }
+        let client = Client::open_with_mode(
+            downloads,
+            self.config.download_policy.clone(),
+            Arc::new(move |id| {
+                // Client workers must never wait for the request journal
+                // while holding their own state lock: request mutations
+                // can call native controls while holding the journal.
+                let mut store = match admission_store.try_lock() {
+                    Ok(store) => store,
+                    Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err("Request journal lock is poisoned".into());
+                    }
+                };
+                Ok(!store.transfer_cancelled(id)? || store.transfer_has_owner(id)?)
+            }),
+            Arc::clone(&self.torrent_network),
+            ClientMode {
+                fetch: self.config.downloads_enabled,
+                check_limit_bps: self.config.check_limit_bps,
+            },
+        )?;
+        let mut sweep = lock(&self.transfer_sweep)?;
+        cancel_orphaned_transfers(&client, &mut *lock(&self.store)?, &mut sweep)?;
+        drop(sweep);
+        // Publish the client only after every check that can fail: an
+        // error drops it, stopping its listener and transfers.
+        if !self.read_only {
+            retire_transfers(Some(&client), &mut *lock(&self.store)?)?;
+        }
+        let _publication = self.torrent_publication()?;
+        self.downloads
+            .set(client)
+            .map_err(|_| "Native transfers already started")?;
         Ok(())
     }
 }
