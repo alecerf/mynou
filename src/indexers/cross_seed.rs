@@ -1,8 +1,13 @@
 //! Opt-in automatic cross-seed discovery. Feeds and the searches for every
-//! complete transfer of the seeding set only nominate candidates: a candidate
-//! is registered through the manual cross-seed path, which verifies every
-//! piece from existing bytes before any announce. Discovery never downloads
-//! payload, creates imports or writes media.
+//! complete transfer of the seeding set only nominate candidates. With a
+//! cross-seed folder set, a candidate whose every file is one of its source's
+//! is hard-linked there and added as a torrent over files on disk, which seeds
+//! only once its check finds every piece; without one, it is registered
+//! through the manual cross-seed path, which verifies every piece from the
+//! source's files before any announce. The entries of scanned download folders
+//! that no transfer holds are searched by name, and added where they are when
+//! a release's files match them exactly. Discovery never copies or writes
+//! media and creates no import.
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
@@ -13,10 +18,12 @@ use crate::{
     engine::{Engine, lock},
     integrations::{self, Offer},
     json::Value,
-    torrent::{CandidateLayout, CrossSeedRequest, ReuseSource},
+    torrent::{CandidateLayout, CrossSeedRequest, LINK_OTHER_DISK, LINK_TAKEN, ReuseSource},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    ffi::OsStr,
+    fs,
     path::Path,
     sync::{Arc, atomic::Ordering},
     thread::{self, JoinHandle},
@@ -35,6 +42,12 @@ const MAX_KEPT: usize = 50;
 /// An offer this close to a transfer's payload size, with its title, year and
 /// numbering, may be the same release renamed: its layout and pieces decide.
 const RENAMED_SIZE_PERCENT: u64 = 5;
+/// Why an indexer refuses one download, while it still answers.
+const REFUSED_DOWNLOADS: &[&str] = &["Indexer: invalid download", "Indexer: response rejected"];
+/// Entries of one scanned folder listed at most.
+const MAX_SCANNED: usize = 10_000;
+/// Files of one scanned entry counted at most; a larger entry is left out.
+const MAX_ENTRY_FILES: usize = 10_000;
 const PASS_INTERVAL: Duration = Duration::from_secs(60);
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
 const FAILURE_RETRY: Duration = Duration::from_secs(300);
@@ -44,8 +57,57 @@ const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "avi", "m4v", "ts", "m2ts", "w
 #[derive(Default)]
 pub(crate) struct Runtime {
     next_feed: BTreeMap<String, Instant>,
+    next_scan: Option<Instant>,
+    /// The scanned folders' entries that no transfer held when listed.
+    scanned: Vec<Scanned>,
     last_pass_at: Option<u64>,
     last_report: Option<Value>,
+}
+
+/// An entry of a scanned folder: a file or a folder named like a release.
+#[derive(Clone, Debug)]
+struct Scanned {
+    /// The scanned folder, relative to the download folder.
+    folder: String,
+    name: String,
+    /// Its bytes: the file's length, or its folder's files together.
+    total: u64,
+}
+
+/// The bytes of a scanned entry's regular files. An entry holding a link or
+/// a special file, or too many files, has none: it is left out.
+fn entry_size(path: &Path) -> Option<u64> {
+    let mut total = 0_u64;
+    let mut files = 0_usize;
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        if metadata.is_file() {
+            files += 1;
+            total = total.saturating_add(metadata.len());
+        } else if metadata.is_dir() {
+            for entry in fs::read_dir(&path).ok()? {
+                pending.push(entry.ok()?.path());
+            }
+        } else {
+            return None;
+        }
+        if files + pending.len() > MAX_ENTRY_FILES {
+            return None;
+        }
+    }
+    Some(total)
+}
+
+/// Whether each file of the layout is in `base` with its length, as a
+/// regular file, below the entry `name`: the release exactly as it is on disk.
+fn on_disk(base: &Path, name: &str, layout: &CandidateLayout) -> bool {
+    layout.files.iter().all(|(path, length)| {
+        let first = path.components().next().map(|part| part.as_os_str());
+        first == Some(OsStr::new(name))
+            && fs::symlink_metadata(base.join(path))
+                .is_ok_and(|file| file.is_file() && file.len() == *length)
+    })
 }
 
 /// One requested pass.
@@ -383,6 +445,8 @@ struct Catalog {
     /// Newest first, so recent completions are searched before older ones.
     order: Vec<(String, String)>,
     truncated: bool,
+    /// Scanned entries no transfer held, searched after the transfers.
+    scanned: Vec<Scanned>,
 }
 impl Catalog {
     fn get(&self, name: &str, id: &str) -> Option<&ReuseSource> {
@@ -446,6 +510,7 @@ struct Context<'a> {
     trigger: &'static str,
     run: &'a Run,
     fetches: usize,
+    searches: usize,
     last_request: Option<Instant>,
     /// Candidates added or proposed in this pass, so repeats cost nothing.
     nominated: BTreeSet<String>,
@@ -496,6 +561,7 @@ impl Engine {
             by_title: BTreeMap::new(),
             order: Vec::new(),
             truncated: false,
+            scanned: Vec::new(),
         };
         let mut after = None;
         let mut count = 0_usize;
@@ -562,9 +628,16 @@ impl Engine {
             .cross_seed_lock
             .try_lock()
             .map_err(|_| "Cross-seed discovery is already running")?;
-        let catalog = self.cross_seed_catalog(run.transfer.as_deref())?;
+        let mut catalog = self.cross_seed_catalog(run.transfer.as_deref())?;
         if run.transfer.is_some() && catalog.order.is_empty() {
             return Err("Cross-seed discovery needs a completed ordinary transfer".into());
+        }
+        // A pass for one transfer searches no scanned entry.
+        if run.transfer.is_none() {
+            catalog.scanned = match self.cross_seed_scan(run)? {
+                Some(entries) => entries,
+                None => lock(&self.cross_seed_runtime)?.scanned.clone(),
+            };
         }
         let mut reports = Vec::new();
         for (indexer, source) in sources {
@@ -576,6 +649,7 @@ impl Engine {
         let mut report = Value::object();
         report.insert("dry_run", run.dry_run);
         report.insert("completed_transfers", catalog.order.len() as u32);
+        report.insert("scanned_entries", catalog.scanned.len() as u32);
         report.insert("catalog_truncated", catalog.truncated);
         report.insert("indexers", Value::Array(reports));
         if !run.dry_run
@@ -585,6 +659,57 @@ impl Engine {
             runtime.last_report = Some(report.clone());
         }
         Ok(report)
+    }
+
+    /// Lists the scanned folders once their interval has passed, or on a
+    /// forced pass: their entries that no transfer holds. `None` when they
+    /// are not listed in this pass.
+    fn cross_seed_scan(&self, run: &Run) -> Result<Option<Vec<Scanned>>> {
+        let folders = &self.config.cross_seed_folders;
+        let Some(interval) = folders.scan_interval_secs else {
+            return Ok(None);
+        };
+        let now = Instant::now();
+        let due = lock(&self.cross_seed_runtime)?
+            .next_scan
+            .is_none_or(|at| at <= now);
+        if folders.scan.is_empty() || !(due || run.force) {
+            return Ok(None);
+        }
+        let client = self.native_client()?;
+        let mut scanned = Vec::new();
+        for folder in &folders.scan {
+            let base = self.config.downloads.data_dir.join(folder);
+            // A missing folder, or one reached through a link, holds nothing.
+            if crate::store::reject_symlinks(&base).is_err() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&base) else {
+                continue;
+            };
+            let held = client.held_names(folder)?;
+            let mut names: Vec<String> = entries
+                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .filter(|name| !name.starts_with('.') && !held.contains(OsStr::new(name)))
+                .collect();
+            names.sort();
+            names.truncate(MAX_SCANNED);
+            for name in names {
+                if let Some(total) = entry_size(&base.join(&name)).filter(|total| *total > 0) {
+                    scanned.push(Scanned {
+                        folder: folder.clone(),
+                        name,
+                        total,
+                    });
+                }
+            }
+        }
+        if !run.dry_run {
+            let mut runtime = lock(&self.cross_seed_runtime)?;
+            runtime.next_scan = Some(now + Duration::from_secs(interval));
+            runtime.scanned = scanned.clone();
+        }
+        Ok(Some(scanned))
     }
 
     fn cross_seed_source(
@@ -603,6 +728,7 @@ impl Engine {
             trigger: "feed",
             run,
             fetches: 0,
+            searches: 0,
             last_request: None,
             nominated: BTreeSet::new(),
             kept: BTreeSet::new(),
@@ -740,7 +866,8 @@ impl Engine {
     /// not searched: by its name, a movie or episode by its title, and a
     /// season pack by its season for its single episodes. Offers that match a
     /// transfer not verified yet, and feed entries kept for it, wait for its
-    /// verification without holding back the other transfers' searches.
+    /// verification without holding back the other transfers' searches. The
+    /// scanned entries are searched by name after the transfers.
     fn cross_seed_searches(
         &self,
         cx: &mut Context,
@@ -749,13 +876,19 @@ impl Engine {
         tally: &mut Tally,
     ) -> &'static str {
         let now = crate::store::now();
-        let mut searches = 0;
         for (transfer, name) in &catalog.order {
             let Some(target) = catalog.get(name, transfer) else {
                 continue;
             };
             if target.paused {
                 continue;
+            }
+            // A cross-seed linked from a transfer shares its files, and the
+            // transfer's own searches already find its other releases.
+            match lock(&self.cross_seed_store).and_then(|mut store| store.provenance(transfer)) {
+                Ok(Some(added)) if added.source_transfer_id.is_some() => continue,
+                Ok(_) => {}
+                Err(_) => return "storage_failed",
             }
             // A query of `None` only compares the feed entries kept for it.
             let stem = strip_video_extension(&target.name);
@@ -783,27 +916,11 @@ impl Engine {
                     (Some(_), _) if !target.ready => continue,
                     (Some(offers), _) => offers,
                     (None, None) => continue,
-                    (None, Some(query)) => {
-                        match self.search_due(cx, &key, now) {
-                            Ok(true) => {}
-                            Ok(false) => continue,
-                            Err(_) => return "storage_failed",
-                        }
-                        if searches == MAX_SEARCHES || !self.space(cx) {
-                            return "pending";
-                        }
-                        searches += 1;
-                        cx.last_request = Some(Instant::now());
-                        tally.searches += 1;
-                        match integrations::offers_before(
-                            cx.source,
-                            Some(&query),
-                            Instant::now() + REQUEST_BUDGET,
-                        ) {
-                            Ok(offers) => offers,
-                            Err(code) => return code,
-                        }
-                    }
+                    (None, Some(query)) => match self.cross_seed_search(cx, &key, &query, tally) {
+                        Ok(Some(offers)) => offers,
+                        Ok(None) => continue,
+                        Err(code) => return code,
+                    },
                 };
                 cx.trigger = if kept { "feed" } else { "completion" };
                 let only = BTreeSet::from([transfer.as_str()]);
@@ -831,7 +948,69 @@ impl Engine {
                 }
             }
         }
+        for entry in &catalog.scanned {
+            let key = format!("scan/{}/{}", entry.folder, entry.name);
+            let pending = match lock(&self.cross_seed_store)
+                .and_then(|mut store| store.pending(&cx.indexer, &key))
+            {
+                Ok(pending) => pending,
+                Err(_) => return "storage_failed",
+            };
+            let offers = match pending {
+                Some(offers) => offers,
+                None => {
+                    let query = strip_video_extension(&entry.name).replace(['.', '_'], " ");
+                    match self.cross_seed_search(cx, &key, &query, tally) {
+                        Ok(Some(offers)) => offers,
+                        Ok(None) => continue,
+                        Err(code) => return code,
+                    }
+                }
+            };
+            cx.trigger = "scan";
+            let (pending, stopped) = unfinished_offers(offers, |offer| {
+                let verdict = self.cross_seed_scan_offer(cx, entry, offer);
+                tally.offers += 1;
+                self.cross_seed_record(cx, verdict, batch, tally)
+            });
+            cx.trigger = "completion";
+            let unfinished = !pending.is_empty();
+            if !cx.run.dry_run {
+                batch.finish_search(&cx.indexer, &key, pending, now);
+            }
+            if stopped {
+                return "stopped";
+            }
+            if unfinished {
+                return "pending";
+            }
+        }
         "ok"
+    }
+
+    /// Searches `query` for `key` when it is due, within the pass's budget:
+    /// `Ok(None)` when it is not due, `Err` with the pass's status when the
+    /// search cannot be made.
+    fn cross_seed_search(
+        &self,
+        cx: &mut Context,
+        key: &str,
+        query: &str,
+        tally: &mut Tally,
+    ) -> std::result::Result<Option<Vec<Offer>>, &'static str> {
+        match self.search_due(cx, key, crate::store::now()) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(_) => return Err("storage_failed"),
+        }
+        if cx.searches == MAX_SEARCHES || !self.space(cx) {
+            return Err("pending");
+        }
+        cx.searches += 1;
+        cx.last_request = Some(Instant::now());
+        tally.searches += 1;
+        integrations::offers_before(cx.source, Some(query), Instant::now() + REQUEST_BUDGET)
+            .map(Some)
     }
 
     /// Whether this source searches the key now: never searched, last
@@ -898,7 +1077,7 @@ impl Engine {
                 }
                 let at = crate::store::now();
                 if result == "added"
-                    && let (Some(source), Some(candidate)) = (&source, &candidate)
+                    && let Some(candidate) = &candidate
                 {
                     batch.added.push(Provenance {
                         candidate_id: candidate.clone(),
@@ -967,7 +1146,13 @@ impl Engine {
         let Some((first, _)) = matches.first() else {
             return Verdict::Unmatched;
         };
-        let limit = self.config.cross_seed_missing_bytes;
+        // Hard links take every file from the source; a cross-seed reusing
+        // the source's files in place may download small extras.
+        let placed = self.config.cross_seed_folders.folder.as_deref();
+        let limit = match placed {
+            Some(_) => 0,
+            None => self.config.cross_seed_missing_bytes,
+        };
         let Ok(client) = self.native_client() else {
             return Verdict::SourceFailed;
         };
@@ -1011,25 +1196,21 @@ impl Engine {
                     .map(|(s, _)| s.id.clone()),
             );
         }
+        // In place, only a transfer in its own folder can lend its files.
+        let own = |source: &&ReuseSource| {
+            placed.is_some() || source.root == self.config.downloads.data_dir.join(&source.id)
+        };
+        let usable: Vec<&ReuseSource> = usable.into_iter().filter(own).collect();
+        if usable.is_empty() {
+            return done("skipped", "needs_cross_seed_folder", Some(&first.id), None);
+        }
         if cx.fetches == MAX_FETCHES || !self.space(cx) {
             return Verdict::Deferred(Some(usable[0].id.clone()));
         }
-        cx.fetches += 1;
-        cx.last_request = Some(Instant::now());
-        let metadata = match integrations::indexer_metainfo_before(
-            cx.source,
-            &offer.url,
-            Instant::now() + REQUEST_BUDGET,
-        ) {
+        let metadata = match self.cross_seed_metainfo(cx, offer) {
             Ok(metadata) => metadata,
-            Err(error) => {
-                return match error.as_str() {
-                    "Indexer: invalid download" | "Indexer: response rejected" => {
-                        done("rejected", "metainfo_unavailable", Some(&first.id), None)
-                    }
-                    _ => Verdict::SourceFailed,
-                };
-            }
+            Err(true) => return Verdict::SourceFailed,
+            Err(false) => return done("rejected", "metainfo_unavailable", Some(&first.id), None),
         };
         let layout = match crate::torrent::candidate_layout(&metadata) {
             Ok(layout) => layout,
@@ -1063,6 +1244,25 @@ impl Engine {
                     Some(&layout.id),
                 );
             }
+            if let Some(folder) = placed {
+                let ids = (Some(source.id.as_str()), Some(layout.id.as_str()));
+                return match client.link_cross_seed(&source.id, &metadata, &mapping, folder) {
+                    Ok(_) => done("added", "check_queued", ids.0, ids.1),
+                    Err(error) if error == LINK_OTHER_DISK => {
+                        done("skipped", "other_disk", ids.0, ids.1)
+                    }
+                    Err(error) if error == LINK_TAKEN => {
+                        done("skipped", "path_taken", ids.0, ids.1)
+                    }
+                    Err(error) if error.contains("already in the client") => {
+                        done("skipped", "already_present", ids.0, ids.1)
+                    }
+                    Err(error) if error.contains("busy") => {
+                        Verdict::Deferred(Some(source.id.clone()))
+                    }
+                    Err(_) => done("rejected", "registration_refused", ids.0, ids.1),
+                };
+            }
             let request = CrossSeedRequest {
                 metadata,
                 mapping: Some(mapping),
@@ -1093,6 +1293,77 @@ impl Engine {
             };
         }
         done("rejected", reason, Some(&first.id), Some(&layout.id))
+    }
+
+    /// Downloads an offer's metainfo within the pass's budget: `Err(true)`
+    /// when the source failed, `Err(false)` when it refused this download.
+    fn cross_seed_metainfo(
+        &self,
+        cx: &mut Context,
+        offer: &Offer,
+    ) -> std::result::Result<Vec<u8>, bool> {
+        cx.fetches += 1;
+        cx.last_request = Some(Instant::now());
+        let deadline = Instant::now() + REQUEST_BUDGET;
+        integrations::indexer_metainfo_before(cx.source, &offer.url, deadline)
+            .map_err(|error| !REFUSED_DOWNLOADS.contains(&error.as_str()))
+    }
+
+    /// An offer found for a scanned entry: a release of the same name whose
+    /// files are all in the entry with their lengths is added where they are,
+    /// to seed only once its check finds every piece.
+    fn cross_seed_scan_offer(&self, cx: &mut Context, entry: &Scanned, offer: &Offer) -> Verdict {
+        let done = |result, reason, candidate: Option<&str>| Verdict::Done {
+            result,
+            reason,
+            source: None,
+            candidate: candidate.map(str::to_owned),
+        };
+        if normalize(&offer.title) != normalize(&entry.name) {
+            return Verdict::Unmatched;
+        }
+        if offer.size.is_some_and(|size| !near(size, entry.total)) {
+            return done("skipped", "size_mismatch", None);
+        }
+        let Ok(client) = self.native_client() else {
+            return Verdict::SourceFailed;
+        };
+        if let Some(hash) = &offer.info_hash
+            && (cx.nominated.contains(hash) || client.contains(hash).unwrap_or(false))
+        {
+            return done("skipped", "already_present", Some(hash));
+        }
+        if cx.fetches == MAX_FETCHES || !self.space(cx) {
+            return Verdict::Deferred(None);
+        }
+        let metadata = match self.cross_seed_metainfo(cx, offer) {
+            Ok(metadata) => metadata,
+            Err(true) => return Verdict::SourceFailed,
+            Err(false) => return done("rejected", "metainfo_unavailable", None),
+        };
+        let layout = match crate::torrent::candidate_layout(&metadata) {
+            Ok(layout) => layout,
+            Err(_) => return done("rejected", "unsupported_metadata", None),
+        };
+        let id = Some(layout.id.as_str());
+        if cx.nominated.contains(&layout.id) || client.contains(&layout.id).unwrap_or(false) {
+            return done("skipped", "already_present", id);
+        }
+        let base = self.config.downloads.data_dir.join(&entry.folder);
+        if !on_disk(&base, &entry.name, &layout) {
+            return done("rejected", "layout_mismatch", id);
+        }
+        cx.nominated.insert(layout.id.clone());
+        if cx.run.dry_run {
+            return done("would_add", "files_in_place", id);
+        }
+        match client.add_if_complete(&metadata, &entry.folder) {
+            Ok(_) => done("added", "check_queued", id),
+            Err(error) if error.contains("already in the client") => {
+                done("skipped", "already_present", id)
+            }
+            Err(_) => done("rejected", "registration_refused", id),
+        }
     }
 
     /// Configuration, schedule, counters and recent outcomes; no titles or URLs.
@@ -1137,6 +1408,17 @@ impl Engine {
             !indexers.is_empty() && self.config.downloads_enabled && self.config.downloads.seed,
         );
         report.insert("indexers", Value::Array(indexers));
+        let folders = &self.config.cross_seed_folders;
+        report.insert("hard_links", folders.folder.is_some());
+        report.insert("scanned_folders", folders.scan.len() as u32);
+        report.insert("scanned_entries", runtime.scanned.len() as u32);
+        report.insert(
+            "next_scan_in_secs",
+            runtime.next_scan.map_or(Value::Null, |at| {
+                let wait = at.saturating_duration_since(Instant::now());
+                Value::String(wait.as_secs().to_string())
+            }),
+        );
         report.insert("counts", store.stats()?);
         report.insert("added_total", total.to_string());
         report.insert(

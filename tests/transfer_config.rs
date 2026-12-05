@@ -223,3 +223,50 @@ fn unknown_transfer_fields_and_top_level_policies_are_ignored() {
     value.insert("download_policy", TransferPolicy::default().to_json());
     assert!(config::from_json(&value, Path::new(".")).is_ok());
 }
+
+fn folders(value: &Value) -> Result<config::CrossSeedFolders, String> {
+    config::from_json(value, Path::new(".")).map(|loaded| loaded.cross_seed_folders)
+}
+
+#[test]
+fn cross_seed_folders_are_off_by_default_and_stay_out_of_the_library() {
+    assert_eq!(
+        folders(&config::default_json()),
+        Ok(config::CrossSeedFolders::default())
+    );
+    let placed = folders(&configured("cross_seed_folder", "links/".into())).unwrap();
+    assert_eq!(placed.folder.as_deref(), Some("links"));
+    let hash = "a".repeat(40);
+    for wrong in ["", "/links", "..", "links/../other", hash.as_str()] {
+        let value = configured("cross_seed_folder", wrong.into());
+        assert!(folders(&value).is_err(), "{wrong}");
+    }
+    let scanned = json::parse(r#"["kept", "kept/", "older"]"#).unwrap();
+    let listed = folders(&configured("cross_seed_scan_folders", scanned)).unwrap();
+    assert_eq!(listed.scan, ["kept", "older"]);
+    assert_eq!(listed.scan_interval_secs, None);
+    // Neither may hold or lie in a library folder.
+    for field in ["cross_seed_folder", "cross_seed_scan_folders"] {
+        let folder = if field == "cross_seed_folder" {
+            Value::from("media")
+        } else {
+            json::parse(r#"["media/movies/one"]"#).unwrap()
+        };
+        let mut value = configured(field, folder);
+        let library = value.get_mut("library").unwrap();
+        library.insert("movies_root", "downloads/media/movies");
+        assert!(folders(&value).is_err(), "{field}");
+    }
+    let many = Value::Array((0..17).map(|n| Value::from(format!("f{n}"))).collect());
+    assert!(folders(&configured("cross_seed_scan_folders", many)).is_err());
+    let daily = configured("cross_seed_scan_interval_secs", 86_400_u32.into());
+    assert_eq!(folders(&daily).unwrap().scan_interval_secs, Some(86_400));
+    for wrong in [
+        Value::from(60_u32),
+        Value::from(2_592_001_u32),
+        Value::from("1"),
+    ] {
+        let value = configured("cross_seed_scan_interval_secs", wrong);
+        assert!(folders(&value).is_err());
+    }
+}

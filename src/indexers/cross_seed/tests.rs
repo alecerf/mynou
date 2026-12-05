@@ -352,7 +352,7 @@ fn storage_is_created_on_first_write_bounded_and_durable() {
         .push(("tracker-a".into(), "a".repeat(40), 77));
     batch.added.push(store::Provenance {
         candidate_id: "b".repeat(40),
-        source_transfer_id: "a".repeat(40),
+        source_transfer_id: Some("a".repeat(40)),
         indexer: "tracker-a".into(),
         trigger: "completion".into(),
         at: 78,

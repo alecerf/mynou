@@ -13,6 +13,8 @@ mod discovery;
 mod index;
 #[path = "torrent/inspection.rs"]
 mod inspection;
+#[path = "torrent/link.rs"]
+mod link;
 #[path = "torrent/metainfo.rs"]
 mod metainfo;
 #[path = "torrent/mse.rs"]
@@ -36,6 +38,7 @@ pub use cross_seed::{
     downloadable_extra,
 };
 pub use inspection::{MetadataFile, TorrentMetadata, inspect_metadata};
+pub use link::{LINK_OTHER_DISK, LINK_TAKEN};
 pub use selection::{FileSelection, SelectionUpdate};
 
 use crate::{Result, bencode::Value};
@@ -1527,9 +1530,11 @@ fn load_job(config: &DownloadConfig, id: &str) -> Result<Job> {
                 .collect(),
             message: "Verifying persisted data".into(),
         };
+        let hold = check::held(config, id)?;
         let check = check::State {
             folder,
-            held: check::held(config, id)?,
+            held: hold.is_some(),
+            until_complete: hold == Some(true),
             ..check::State::default()
         };
         map.insert(

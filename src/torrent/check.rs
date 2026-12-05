@@ -18,7 +18,10 @@ const RESTARTS: usize = 3;
 const MAX_CHECKPOINT: u64 = 16 * 1024 * 1024;
 /// Bytes of a folder name, relative to the download folder.
 const MAX_FOLDER: usize = 1024;
+/// Held until checked, then paused.
 const HOLD: &[u8] = b"hold\n";
+/// Held until checked, then seeding if complete and paused otherwise.
+const UNTIL_COMPLETE: &[u8] = b"complete\n";
 /// Why a transfer with missing pieces does not download them.
 const WAITING: &str = "Some pieces are missing; they download once downloads are on";
 
@@ -31,6 +34,9 @@ pub(super) struct State {
     /// Added paused: checked, then paused, without announcing or meeting a
     /// peer before it is resumed.
     pub held: bool,
+    /// Held only until checked: a complete torrent then seeds, and one with
+    /// a missing piece stays paused, so it never downloads or writes.
+    pub until_complete: bool,
     /// Its pieces are known from a check, or a checkpoint that still matches.
     pub checked: bool,
     /// A check runs now.
@@ -495,7 +501,10 @@ fn finish(
         }
         .into();
     }
-    if job.check.held {
+    if job.check.held && job.check.until_complete && job.status.ready {
+        // Complete: it seeds as if it had been added to seed.
+        release(config, job)?;
+    } else if job.check.held {
         // Paused first: an interruption leaves a paused transfer.
         let mut control = snapshot_control(job);
         control.user_paused = true;
@@ -570,13 +579,26 @@ pub(super) fn load_folder(config: &DownloadConfig, id: &str) -> Result<Option<Pa
     parse_folder(config, &text).map(Some)
 }
 
-/// Whether the transfer was added paused and is not checked yet.
-pub(super) fn held(config: &DownloadConfig, id: &str) -> Result<bool> {
-    match fs::symlink_metadata(config.state_dir.join(format!("{id}.hold"))) {
-        Ok(metadata) => private_state_file(&metadata).map(|()| true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err("Could not inspect the transfer state".into()),
-    }
+/// Whether the transfer waits for its check before it runs: `Some(true)`
+/// when it then seeds only if complete, `Some(false)` when it then pauses.
+pub(super) fn held(config: &DownloadConfig, id: &str) -> Result<Option<bool>> {
+    let path = config.state_dir.join(format!("{id}.hold"));
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("Could not inspect the transfer state".into()),
+    };
+    private_state_file(&metadata)?;
+    let mut marker = Vec::new();
+    crate::store::open_inspected(&path, &metadata)
+        .and_then(|file| {
+            file.take(UNTIL_COMPLETE.len() as u64 + 1)
+                .read_to_end(&mut marker)
+                .map_err(|error| error.to_string())
+        })
+        .map_err(|_| "Could not read the transfer state")?;
+    // Any other marker pauses it once checked.
+    Ok(Some(marker == UNTIL_COMPLETE))
 }
 
 /// Lets a transfer added paused run as any other.
@@ -591,6 +613,7 @@ pub(super) fn release(config: &DownloadConfig, job: &mut Job) -> Result<()> {
         Err(_) => return Err("Could not resume the transfer".into()),
     }
     job.check.held = false;
+    job.check.until_complete = false;
     Ok(())
 }
 
@@ -607,6 +630,22 @@ impl Client {
     /// deletes its files, and never writes into a file that has other hard
     /// links. The torrent waits in the queue: this returns before its check.
     pub fn add(&self, metadata: &[u8], folder: &str, paused: bool) -> Result<DownloadStatus> {
+        self.add_held(metadata, folder, paused.then_some(HOLD))
+    }
+
+    /// Adds a torrent as [`Client::add`] does, to seed only if its check
+    /// finds every piece. Until then it announces nothing and meets no peer;
+    /// with a missing piece it stays paused, so it never downloads or writes.
+    pub fn add_if_complete(&self, metadata: &[u8], folder: &str) -> Result<DownloadStatus> {
+        self.add_held(metadata, folder, Some(UNTIL_COMPLETE))
+    }
+
+    fn add_held(
+        &self,
+        metadata: &[u8],
+        folder: &str,
+        hold: Option<&[u8]>,
+    ) -> Result<DownloadStatus> {
         let meta = Meta::parse(metadata)?;
         let v1 = meta
             .v1
@@ -651,18 +690,18 @@ impl Client {
         atomic_write(&state("control"), &control.encode()?)?;
         atomic_write(&state("torrent"), &meta.encoded)?;
         atomic_write(&state("folder"), text.as_bytes())?;
-        if paused {
-            atomic_write(&state("hold"), HOLD)?;
+        if let Some(hold) = hold {
+            atomic_write(&state("hold"), hold)?;
         }
         // Built from its state files, as when it is loaded again; the manager
         // loads it from the queue when the working set has room.
         let mut job = load_job(&self.config, &id)?;
         job.fresh = true;
         job.index = Some(self.index.clone());
-        job.status.message = if paused {
-            "Waiting to be checked, then paused"
-        } else {
-            "Waiting to be checked"
+        job.status.message = match hold {
+            None => "Waiting to be checked",
+            Some(HOLD) => "Waiting to be checked, then paused",
+            Some(_) => "Waiting to be checked, then seeded if complete",
         }
         .into();
         persist_index(&job)?;
