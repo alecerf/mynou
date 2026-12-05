@@ -268,6 +268,43 @@ never shown, logged or recorded.
 </details>
 
 <details>
+<summary><strong>An IRC channel announces releases with a download link</strong></summary>
+
+Some trackers announce each new release in a line that names it and links to
+it, such as `[NEW] [Films] [Name.2024.1080p.WEB-GRP] [WEB] [4 GiB] [0%] par
+someone -> https://tracker.example/torrents/123`. Give the IRC source an
+`announcement_format` of type `release`, and Mynou hands each release to the
+feed watch of one of your indexers, as if that indexer's feed had listed it:
+the same wanted titles, upgrades, profiles and duplicate checks decide, and
+nothing is downloaded while downloads are off. For example:
+
+```json
+"announcement_format": {
+  "type": "release",
+  "indexer": "tracker",
+  "pattern": "[{*}] [{category}] [{title}] [{*}] [{size}] [{freeleech}%]{*} par {*} -> https://tracker.example/torrents/{id}",
+  "download_url": "https://tracker.example/torrent/download/{id}.{secret}",
+  "secret_env": "MYNOU_TRACKER_RSS_KEY",
+  "categories": ["Films", "Series"]
+}
+```
+
+The pattern is plain text with `{title}`, other `{fields}` in lowercase, and
+`{*}` for text to skip. Text separates any two fields, and each field ends
+where the text after it first appears. `download_url` fixes the tracker's host
+and takes the pattern's fields, plus `{secret}` when `secret_env` names a key
+saved with `POST /api/secrets`. Mynou reads `size` (`1.5 GiB`, `700 MB`) and
+`freeleech` (a percentage) when the pattern has them; with `categories`, it
+ignores the other categories. The indexer, named by its `id`, must have its
+feed watched, and announcements count only after its first poll. Such a source
+takes no rules. `POST /api/irc/preview` with `source_id` and `text` shows what
+a line gives. `GET /api/irc` counts what each source received, ignored and
+rejected, and `unexpected_sender` shows the last prefix that used the sender's
+nickname from another user or host. Download links and their key are never
+shown or logged.
+</details>
+
+<details>
 <summary><strong>Which releases are cross-seeded?</strong></summary>
 
 With cross-seed discovery on for a source, Mynou looks there for other
