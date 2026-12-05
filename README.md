@@ -340,6 +340,22 @@ announces, turn off `monitoring.search`.
 </details>
 
 <details>
+<summary><strong>Can Mynou seed torrents another client downloaded?</strong></summary>
+
+Yes: `POST /api/transfers` with the `.torrent` file in Base64 as `torrent`
+and the `folder` that holds its files, relative to the download folder: they
+are looked for in `<folder>/<torrent name>`. Mynou checks them where they
+are, only reading them, one torrent at a time and at most at the **Check
+speed limit**, and remembers what it found: a restart checks nothing again
+unless a file changed. A complete torrent then seeds, even with **Download
+torrents** off; missing pieces download only while it is on. Mynou never
+writes into a file that has other hard links, and never deletes these files.
+Add `"paused": true` to check a torrent without seeding it, then resume it
+with `POST /api/transfers/control` and `{"action": "resume", "ids": […]}`, up
+to 500 at a time; `pause` and `recheck` work the same way.
+</details>
+
+<details>
 <summary><strong>The VPN server stopped answering</strong></summary>
 
 Open **Settings → VPN**. With several profiles, when a server stops answering
