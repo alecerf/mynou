@@ -880,6 +880,86 @@ fn monitored_owned_media_takes_a_strictly_better_new_entry_once() {
     assert_eq!(num(first(&report), "upgrades_queued"), 0);
 }
 
+/// A film another program put in the library, adopted with the release it
+/// came from.
+fn adopted_film(engine: &Engine, dir: &Directory, release_title: &str) -> Job {
+    let folder = dir.0.join("library/movies/Fixture Movie (2024)");
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("Fixture Movie (2024).mp4");
+    fs::write(&path, include_bytes!("fixtures/demo.mp4")).unwrap();
+    let adoption = mynou::library::Adoption {
+        request: movie("Fixture Movie", 42),
+        path: path.to_str().unwrap().into(),
+        release_title: release_title.into(),
+        monitored: true,
+    };
+    let report = engine.adopt(&[adoption], true).unwrap();
+    let entry = &report.get("entries").unwrap().as_array().unwrap()[0];
+    assert_eq!(text(entry, "action"), "adopted");
+    stored(engine, &text(entry, "job_id"))
+}
+
+#[test]
+fn an_adopted_file_takes_only_a_better_quality_from_a_feed() {
+    // The profile no longer accepts 2160p; a 1080p release is still no
+    // better than an adopted 2160p file.
+    for (adopted, upgrades) in [
+        ("Fixture.Movie.2024.720p.WEB-DL.EN", 1),
+        ("Fixture.Movie.2024.2160p.WEB-DL.EN", 0),
+    ] {
+        let dir = Directory::new();
+        let feed = Feed::open(rss(&[]));
+        let mut v = library_support::configuration(
+            None,
+            r#"{"resolutions":[1080,720],"languages":["en"]}"#,
+        );
+        // Only feeds bring better versions: no title is searched for.
+        v.insert(
+            "monitoring",
+            json::parse(r#"{"enabled":true,"search":false}"#).unwrap(),
+        );
+        v.get_mut("downloads").unwrap().insert("enabled", true);
+        v.insert(
+            "indexers",
+            Value::Array(vec![source("feed-a", &feed, "rss")]),
+        );
+        let engine = Engine::open_for_management(config::from_json(&v, &dir.0).unwrap()).unwrap();
+        let original = adopted_film(&engine, &dir, adopted);
+        assert_eq!(
+            outcome(first(&engine.feeds_poll(None, true).unwrap())),
+            "ok"
+        );
+        feed.set(rss(&[
+            item("Fixture.Movie.2024.1080p.WEB-DL.EN", 2, 5),
+            item("Fixture.Movie.2024.480p.WEB-DL.EN", 3, 5),
+            item("Another.Movie.2024.1080p.WEB-DL.EN", 4, 5),
+        ]));
+        let report = engine.feeds_poll(None, true).unwrap();
+        assert_eq!(
+            num(first(&report), "upgrades_queued"),
+            upgrades,
+            "{adopted}"
+        );
+        let children: Vec<_> = lock(&engine.store)
+            .unwrap()
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|job| job.upgrade_parent.as_deref() == Some(original.id.as_str()))
+            .collect();
+        assert_eq!(children.len() as u64, upgrades);
+        if let Some(child) = children.first() {
+            assert_eq!(child.request.source_url, Some(magnet(2)));
+            assert!(child.request.source_path.is_none());
+        }
+        // The adopted file stays current until a better one is in place.
+        assert_eq!(
+            fs::read(&original.imports[0]).unwrap(),
+            include_bytes!("fixtures/demo.mp4")
+        );
+    }
+}
+
 #[test]
 fn protected_status_exposes_only_redacted_freshness() {
     let dir = Directory::new();

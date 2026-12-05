@@ -4,16 +4,19 @@ mod groups;
 mod tunnel_tests;
 use crate::{
     Result,
+    config::{Config, Source},
     engine::{Engine, lock, public_job},
-    integrations,
+    integrations::{self, FeedEntry, WatchCandidate},
     json::Value,
     media,
-    store::{self, Job, RecordedRelease, Store, reject_symlinks},
+    numbering::{EpisodeNumber, SourceNumber},
+    selection::{Assessment, Profile},
+    store::{self, Job, RecordedRelease, Request, Store, reject_symlinks},
 };
 pub use groups::GroupRequest;
 use std::{
     fs,
-    path::Path,
+    path::{Component, Path},
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
@@ -25,6 +28,296 @@ pub(crate) fn import_exists(job: &Job) -> bool {
             reject_symlinks(path).is_ok()
                 && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
         })
+}
+
+/// Whether `job` is a file another program put in the library, adopted
+/// where it was: its only import is the file its request names.
+pub(crate) fn adopted(job: &Job) -> bool {
+    let [file] = job.imports.as_slice() else {
+        return false;
+    };
+    job.upgrade_parent.is_none() && job.request.source_path.as_ref() == Some(file)
+}
+
+/// How `profile` judges the current version `parent`: the assessment of its
+/// recorded release, or `None` without one.
+pub(crate) fn assess_current(profile: &Profile, parent: &Job) -> Option<Assessment> {
+    let recorded = parent.release.as_ref()?;
+    Some(profile.assess_with_runtime(
+        &recorded.title,
+        &parent.request.title,
+        recorded.size_bytes,
+        Some(1),
+        parent.request.runtime_minutes,
+        parent.request.original_language.as_deref(),
+    ))
+}
+
+/// Whether a release assessed as `candidate` replaces the current version
+/// `parent`, assessed as `current`. An adopted file gives way only to a
+/// better quality, as in the program it came from
+/// ([`Profile::is_quality_upgrade`]).
+pub(crate) fn upgrades(
+    parent: &Job,
+    profile: &Profile,
+    current: &Assessment,
+    candidate: &Assessment,
+    candidate_title: &str,
+) -> bool {
+    let Some(recorded) = &parent.release else {
+        return false;
+    };
+    if adopted(parent) {
+        profile.is_quality_upgrade(candidate, current, candidate_title, &recorded.title)
+    } else {
+        profile.is_upgrade(candidate, current, candidate_title, &recorded.title)
+    }
+}
+
+/// Whether one of `entries` names the film or episode of `job`. It needs no
+/// lock and reads no disk, so a large library is checked against every new
+/// release cheaply: [`upgrade_candidate`] runs only for the titles it names.
+pub(crate) fn offered(job: &Job, entries: &[&FeedEntry]) -> bool {
+    entries
+        .iter()
+        .any(|entry| integrations::release_identity_matches(&job.request, &entry.release.title))
+}
+
+/// The best of `entries`, the new releases of one source, that would replace
+/// the current version `parent`: it passes the gates of an indexer search for
+/// the title and its profile, was never refused for the title, and is an
+/// upgrade ([`upgrades`]). Feeds use it, and so does any IRC announcement
+/// that joins a feed.
+pub(crate) fn upgrade_candidate(
+    config: &Config,
+    parent: &Job,
+    entries: &[&FeedEntry],
+    source: &Source,
+) -> Option<WatchCandidate> {
+    let (_, profile) = config.selection.profile(&parent.request.kind).ok()?;
+    let current = assess_current(profile, parent)?;
+    let mut request = parent.request.clone();
+    request.source_path = None;
+    request.source_url = None;
+    entries
+        .iter()
+        .filter(|entry| !integrations::refused(&parent.rejected_releases, &entry.release.title))
+        .filter_map(|entry| integrations::assess_feed_entry(config, &request, entry, source))
+        .filter(|candidate| {
+            upgrades(
+                parent,
+                profile,
+                &current,
+                &candidate.assessment,
+                &candidate.title,
+            )
+        })
+        .reduce(|best, next| if next.beats(&best) { next } else { best })
+}
+
+/// Files one adoption call may describe.
+pub const MAX_ADOPTIONS: usize = 100;
+const FIELDS: [&str; 4] = ["request", "path", "release_title", "monitored"];
+
+/// A file another program put in the library, to adopt as the current
+/// version of its film or episode.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Adoption {
+    /// The film or episode, with its TMDB identity (its series' for an
+    /// episode) and no source.
+    pub request: Request,
+    /// The file, in a folder inside the library folder of its kind.
+    pub path: String,
+    /// The release the file came from, or a name that tells its quality the
+    /// way a release name does: the baseline later upgrades must beat.
+    pub release_title: String,
+    /// Whether better versions are looked for; true when not given.
+    pub monitored: bool,
+}
+
+impl Adoption {
+    pub fn from_json(value: &Value) -> Result<Self> {
+        let fields = value
+            .as_object()
+            .ok_or("Adoption: each entry must be a JSON object")?;
+        if fields.keys().any(|key| !FIELDS.contains(&key.as_str())) {
+            return Err("Adoption: unknown entry field".into());
+        }
+        let Some(request) = value.get("request") else {
+            return Err("Adoption: request is required".into());
+        };
+        let request = Request::from_json(request)?;
+        if !matches!(request.kind.as_str(), "movie" | "episode") {
+            return Err("Adoption: only a film or an episode can be adopted".into());
+        }
+        if request.tmdb_id.is_none() {
+            return Err("Adoption: the request needs the title's TMDB identity".into());
+        }
+        if request.source_path.is_some() || request.source_url.is_some() {
+            return Err("Adoption: the request takes no source; path names the file".into());
+        }
+        if request.kind == "episode" && request.episode == 0 {
+            return Err("Adoption: an episode needs its number".into());
+        }
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| format!("Adoption: {key} must be a string"))
+        };
+        let monitored = match value.get("monitored") {
+            None => true,
+            Some(flag) => flag.as_bool().ok_or("Adoption: monitored is a boolean")?,
+        };
+        Ok(Self {
+            path: text("path")?,
+            release_title: text("release_title")?,
+            monitored,
+            request,
+        })
+    }
+
+    /// The entries of one adoption call: 1 to [`MAX_ADOPTIONS`].
+    pub fn list(value: Option<&Value>) -> Result<Vec<Self>> {
+        let entries = value
+            .and_then(Value::as_array)
+            .ok_or("Adoption: entries must be an array")?;
+        if entries.is_empty() || entries.len() > MAX_ADOPTIONS {
+            return Err(format!("Adoption: 1 to {MAX_ADOPTIONS} entries per call"));
+        }
+        entries.iter().map(Self::from_json).collect()
+    }
+}
+
+/// Why `path` cannot be adopted: it must be a regular video file with a
+/// video stream, in a folder inside `root` where an upgrade can take its
+/// place, named by plain components and reached without a symbolic link.
+fn adoptable_file(root: &Path, path: &Path) -> Result<()> {
+    let folder = path.parent().unwrap_or(root);
+    if !path.is_absolute()
+        || folder == root
+        || !folder.starts_with(root)
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+    {
+        return Err(format!(
+            "Adoption: the file must be in a folder inside {}",
+            root.display()
+        ));
+    }
+    if reject_symlinks(path).is_err() {
+        return Err("Adoption: the path goes through a symbolic link".into());
+    }
+    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return Err("Adoption: the file is missing or not a regular file".into());
+    }
+    if !crate::organizer::is_video(path) {
+        return Err("Adoption: the file is not a video file".into());
+    }
+    if media::analyze(path)?.video_streams.is_empty() {
+        return Err("Adoption: the file has no video stream".into());
+    }
+    Ok(())
+}
+
+impl Engine {
+    /// Adopts files another program put in the library, each as the current
+    /// version of its film or episode, so that a better release can replace
+    /// it as it replaces a version Mynou imported. Nothing is copied, moved or
+    /// deleted here. Without `apply` the report only tells what would happen.
+    pub fn adopt(&self, entries: &[Adoption], apply: bool) -> Result<Value> {
+        if apply && self.read_only {
+            return Err("Read-only preview cannot adopt files".into());
+        }
+        let mut newly_adopted = 0_u32;
+        let mut items = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let mut item = Value::object();
+            item.insert("index", index as u32);
+            item.insert("media_key", entry.request.media_key());
+            match self.adopt_entry(entry, apply, &mut item) {
+                Ok(fresh) => newly_adopted += u32::from(fresh),
+                Err(error) => {
+                    item.insert("action", "refused");
+                    item.insert("reason", integrations::report_text(&error, 1_024));
+                }
+            }
+            items.push(item);
+        }
+        let mut value = Value::object();
+        value.insert("apply", apply);
+        value.insert("adopted", newly_adopted);
+        value.insert("entries", Value::Array(items));
+        Ok(value)
+    }
+
+    /// Checks one adoption and, with `apply`, records it; tells in `item`
+    /// the baseline it sets and whether the file was newly adopted.
+    fn adopt_entry(&self, entry: &Adoption, apply: bool, item: &mut Value) -> Result<bool> {
+        let mut request = entry.request.clone();
+        request.source_path = Some(entry.path.clone());
+        request.validate()?;
+        let config = self.configuration_for_request(&request)?;
+        let path = Path::new(&entry.path);
+        let root = if request.kind == "movie" {
+            &config.movies_root
+        } else {
+            &config.series_root
+        };
+        adoptable_file(root, path)?;
+        // An upgrade replaces the whole file: one that holds other episodes
+        // too would take them with it.
+        let number = SourceNumber::SeasonEpisode(EpisodeNumber {
+            season: request.season,
+            episode: request.episode,
+        });
+        if request.kind == "episode" && !number.matches_file(path, request.year, &request.title) {
+            return Err("Adoption: the file name must name this episode and no other".into());
+        }
+        let title = &entry.release_title;
+        if title.is_empty() || title.len() > 2_048 || title.chars().any(char::is_control) {
+            return Err("Adoption: release_title must hold 1 to 2048 bytes, no controls".into());
+        }
+        if !integrations::release_identity_matches(&request, title) {
+            return Err("Adoption: release_title does not name this film or episode".into());
+        }
+        let (name, profile) = config.selection.profile(&request.kind)?;
+        let release = RecordedRelease {
+            source_id: None,
+            size_bytes: None,
+            title: title.clone(),
+            profile: name.into(),
+        };
+        release.validate()?;
+        let baseline = profile.assess_with_runtime(
+            title,
+            &request.title,
+            None,
+            Some(1),
+            request.runtime_minutes,
+            request.original_language.as_deref(),
+        );
+        let (job, action) = if apply {
+            let (job, fresh) = lock(&self.store)?.adopt(request, release, entry.monitored)?;
+            let action = if fresh { "adopted" } else { "already_adopted" };
+            (Some(job), action)
+        } else {
+            match lock(&self.store)?.check_adoption(&request)? {
+                Some(job) => (Some(job), "already_adopted"),
+                None => (None, "adoptable"),
+            }
+        };
+        item.insert("action", action);
+        if let Some(job) = job {
+            item.insert("job_id", job.id);
+        }
+        item.insert("profile", name);
+        item.insert("baseline_assessment", baseline.to_json());
+        item.insert("cutoff_reached", profile.cutoff_reached(&baseline));
+        Ok(action == "adopted")
+    }
 }
 
 /// Shared-group entries listed in one report; more set `limited`.
@@ -55,6 +348,7 @@ pub fn describe(store: &mut Store, current: &[Job]) -> Result<Value> {
             job.shared_file.is_some() && job.release.is_none(),
         );
         value.insert("imports_present", import_exists(job));
+        value.insert("adopted", adopted(job));
         value.insert(
             "pending_upgrade_id",
             store
@@ -430,8 +724,8 @@ impl Engine {
             let selected = match integrations::select_upgrade_before(
                 &config,
                 &request,
-                &baseline,
-                &recorded.title,
+                (&baseline, &recorded.title),
+                adopted(&job),
                 &job.rejected_releases,
                 started + Duration::from_secs(90),
             ) {
@@ -452,11 +746,12 @@ impl Engine {
             item.insert("candidate_id", selected.id);
             item.insert("candidate_title", title);
             item.insert("candidate_assessment", selected.assessment.to_json());
-            if !profile.is_upgrade(
-                &selected.assessment,
+            if !upgrades(
+                &job,
+                profile,
                 &baseline,
+                &selected.assessment,
                 &selected.title,
-                &recorded.title,
             ) {
                 if profile.cutoff_reached(&baseline) {
                     item.insert("action", "cutoff_reached");

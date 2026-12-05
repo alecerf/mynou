@@ -940,6 +940,12 @@ pub(crate) fn route(
             };
             Ok((200, engine.check_upgrades(apply)?))
         }
+        ("POST", "/api/library/adopt") => {
+            let value = control_body(body, &["entries", "apply"], false)?;
+            let apply = optional_boolean(&value, "apply")?.unwrap_or(false);
+            let entries = crate::library::Adoption::list(value.get("entries"))?;
+            Ok((200, engine.adopt(&entries, apply)?))
+        }
         ("POST", path) if path == "/api/search" || path.starts_with("/api/search?") => {
             let page = integrations::SearchPage::parse(
                 path.split_once('?').map_or("", |(_, query)| query),

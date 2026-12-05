@@ -2445,6 +2445,44 @@ impl Store {
         })
     }
 
+    /// Whether the file `request.source_path` names may be adopted as the
+    /// current version of its film or episode; its entry when it already is.
+    pub(crate) fn check_adoption(&mut self, request: &Request) -> Result<Option<Job>> {
+        self.read(None, |db| db.adoption(request))
+    }
+
+    /// Records a file another program put in the library as the current
+    /// version of its film or episode, with `release` as the baseline later
+    /// upgrades must beat. `request.source_path` names the file, which stays
+    /// where it is: nothing is copied, moved or deleted. Adopting the same
+    /// file again returns its entry and `false`.
+    pub(crate) fn adopt(
+        &mut self,
+        request: Request,
+        release: RecordedRelease,
+        monitored: bool,
+    ) -> Result<(Job, bool)> {
+        request.validate()?;
+        release.validate()?;
+        self.mutate(|db| {
+            if let Some(existing) = db.adoption(&request)? {
+                return Ok((existing, false));
+            }
+            let file = request
+                .source_path
+                .clone()
+                .ok_or("Adoption: the request must name its file")?;
+            let mut job = fresh_job(request.canonical_key(), request, None, None, None)?;
+            job.state = "ready".to_owned();
+            job.progress = 1.0;
+            job.imports = vec![file];
+            job.release = Some(release);
+            job.monitored = monitored;
+            db.commit_jobs(vec![job.clone()], "library file adopted")?;
+            Ok((job, true))
+        })
+    }
+
     pub fn submit(&mut self, request: Request) -> Result<Job> {
         self.submit_with_mapping(request, None, None, None)
     }
@@ -3109,6 +3147,43 @@ impl JobLookup for Store {
 }
 
 impl Db<'_> {
+    /// Whether the file `request.source_path` names may become the current
+    /// version of its film or episode: `Some` with its entry when it already
+    /// is, an error naming what stands in the way otherwise.
+    fn adoption(&mut self, request: &Request) -> Result<Option<Job>> {
+        let Some(file) = request.source_path.as_deref() else {
+            return Err("Adoption: the request must name its file".into());
+        };
+        if !matches!(request.kind.as_str(), "movie" | "episode") || request.source_url.is_some() {
+            return Err("Adoption: only the file of a film or an episode can be adopted".into());
+        }
+        if let Some(existing) = self.by_key(&request.canonical_key())? {
+            if existing.state == "ready"
+                && existing.upgrade_parent.is_none()
+                && existing.imports == [file]
+                && existing.request.media_key() == request.media_key()
+            {
+                return Ok(Some(existing));
+            }
+            return Err("Adoption: another request already names this file".into());
+        }
+        let media = request.media_key();
+        if self
+            .current_media_job(&media)?
+            .is_some_and(|job| layout::imported(&job))
+        {
+            return Err("Adoption: the title already has a current version".into());
+        }
+        if self.other_pending(&media, None)? {
+            return Err("Adoption: an upgrade of this title is pending".into());
+        }
+        let digest = layout::digest_bytes(&media)?;
+        if self.exists(&layout::shared_media_key(&digest))? {
+            return Err("Adoption: the episode belongs to a shared file".into());
+        }
+        Ok(None)
+    }
+
     /// Whether a queued job may run now, under the rules the claim applies.
     fn claimable(
         &mut self,

@@ -2671,6 +2671,9 @@ fn search_candidates_before(
 struct SearchChoice<'a> {
     candidate: Option<&'a str>,
     baseline: Option<(&'a Assessment, &'a str)>,
+    /// The baseline is a file adopted from another program: only a better
+    /// quality replaces it ([`crate::selection::Profile::is_quality_upgrade`]).
+    adopted: bool,
     /// Release titles refused for this title once downloaded.
     refused: &'a [String],
 }
@@ -2785,7 +2788,11 @@ fn search_candidates_mode(
                 );
                 // Keep a valid revision ahead of qualities the cutoff already excludes.
                 if choice.baseline.is_some_and(|(baseline, title)| {
-                    !profile.is_upgrade(&assessment, baseline, &release.title, title)
+                    if choice.adopted {
+                        !profile.is_quality_upgrade(&assessment, baseline, &release.title, title)
+                    } else {
+                        !profile.is_upgrade(&assessment, baseline, &release.title, title)
+                    }
                 }) {
                     position[0] = 1;
                 }
@@ -3078,12 +3085,13 @@ pub fn select_release_before(
     selected_release(search_candidates_before(config, request, deadline)?)
 }
 
-/// Upgrade checks consider every improvement before retaining a diagnostic fallback.
+/// Upgrade checks consider every improvement before retaining a diagnostic
+/// fallback. For an `adopted` baseline only a better quality counts.
 pub(crate) fn select_upgrade_before(
     config: &Config,
     request: &Request,
-    baseline: &Assessment,
-    current_title: &str,
+    (baseline, current_title): (&Assessment, &str),
+    adopted: bool,
     refused: &[String],
     deadline: Instant,
 ) -> Result<SelectedRelease> {
@@ -3100,6 +3108,7 @@ pub(crate) fn select_upgrade_before(
         0,
         SearchChoice {
             baseline: Some((baseline, current_title)),
+            adopted,
             refused,
             ..SearchChoice::default()
         },
