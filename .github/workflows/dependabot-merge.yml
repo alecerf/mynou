@@ -1,21 +1,19 @@
 name: Merge Dependabot updates
 # A Dependabot pull request merges by rebase on its own once the required
 # checks pass. Protection requires an up-to-date branch and Dependabot rebases
-# only a conflicting branch, so each trunk commit asks Dependabot to rebase the
-# pull requests it left behind; their checks then run again on the new base.
+# only a conflicting branch: one that falls behind trunk waits until someone
+# with push access comments `@dependabot rebase`, since Dependabot refuses that
+# command from this workflow's token.
 on:
   pull_request:
     types: [opened, reopened, synchronize]
-  push:
-    branches: [trunk]
 permissions: {}
 jobs:
   merge:
     # Only Dependabot's own pushes to its own pull requests qualify. A run that
     # Dependabot triggers receives no repository secrets.
     if: >-
-      github.event_name == 'pull_request'
-      && github.actor == 'dependabot[bot]'
+      github.actor == 'dependabot[bot]'
       && github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -33,23 +31,3 @@ jobs:
             exit 0
           fi
           gh pr merge --auto --rebase "$PR_URL"
-  rebase:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/trunk'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      pull-requests: write
-    steps:
-      - name: Ask Dependabot to rebase its pull requests behind trunk
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh pr list --repo "$GITHUB_REPOSITORY" --author app/dependabot --base trunk \
-            --state open --json number,headRefOid --jq '.[] | "\(.number) \(.headRefOid)"' |
-          while read -r number head; do
-            behind=$(gh api "repos/$GITHUB_REPOSITORY/compare/trunk...$head" --jq .behind_by)
-            if [ "$behind" -gt 0 ]; then
-              echo "#$number is $behind commit(s) behind trunk."
-              gh pr comment "$number" --repo "$GITHUB_REPOSITORY" --body '@dependabot rebase'
-            fi
-          done
