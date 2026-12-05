@@ -1,7 +1,7 @@
 //! Torrents added over files already on disk: checked where they are, seeded
 //! while downloads are off, silent while paused, and never written into a
 //! file that has other hard links.
-use crate::transfer_support::{BLOCK, Scratch, client_config, configuration, payload, ready, wait};
+use crate::transfer_support::{BLOCK, Scratch, client_config, configuration, ready, wait};
 use mynou::bencode::{self, Value as Bencode};
 use mynou::crypto::sha1;
 use mynou::engine::Engine;
@@ -22,6 +22,13 @@ use std::time::Duration;
 
 /// What a seed-only client says of a torrent with pieces it lacks.
 const WAITING: &str = "Some pieces are missing; they download once downloads are on";
+
+/// Deterministic synthetic bytes; each variant differs everywhere.
+fn content(length: usize, variant: usize) -> Vec<u8> {
+    (0..length)
+        .map(|index| ((index * 131 + variant * 17) % 251) as u8)
+        .collect()
+}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -272,8 +279,8 @@ fn a_torrent_added_over_its_files_is_checked_in_place_and_seeds_while_downloads_
     let fixture = Fixture::new(
         "Pack",
         &[
-            ("one.bin", payload(BLOCK * 3 + 100, 1)),
-            ("two.bin", payload(BLOCK * 2, 2)),
+            ("one.bin", content(BLOCK * 3 + 100, 1)),
+            ("two.bin", content(BLOCK * 2, 2)),
         ],
         Some(&tracker.url),
     );
@@ -342,7 +349,7 @@ fn a_torrent_added_paused_is_checked_then_stays_silent_until_it_is_resumed() {
     let tracker = Tracker::open();
     let fixture = Fixture::new(
         "Held",
-        &[("held.bin", payload(BLOCK * 2 + 5, 3))],
+        &[("held.bin", content(BLOCK * 2 + 5, 3))],
         Some(&tracker.url),
     );
     let config = client_config(&scratch.0.join("client"), true);
@@ -374,7 +381,7 @@ fn a_torrent_added_paused_is_checked_then_stays_silent_until_it_is_resumed() {
 #[test]
 fn a_restart_trusts_the_check_until_the_files_change() {
     let scratch = Scratch::new();
-    let fixture = Fixture::new("Kept", &[("kept.bin", payload(BLOCK * 3, 4))], None);
+    let fixture = Fixture::new("Kept", &[("kept.bin", content(BLOCK * 3, 4))], None);
     let config = client_config(&scratch.0.join("client"), true);
     let folder = config.data_dir.join("kept");
     fixture.place(&folder);
@@ -422,8 +429,8 @@ fn missing_pieces_download_when_downloads_are_on_and_linked_files_are_never_writ
     let fixture = Fixture::new(
         "Mixed",
         &[
-            ("linked.bin", payload(BLOCK * 3 + 100, 5)),
-            ("missing.bin", payload(BLOCK * 2 + 7, 6)),
+            ("linked.bin", content(BLOCK * 3 + 100, 5)),
+            ("missing.bin", content(BLOCK * 2 + 7, 6)),
         ],
         Some(&tracker.url),
     );
@@ -456,7 +463,7 @@ fn missing_pieces_download_when_downloads_are_on_and_linked_files_are_never_writ
 #[test]
 fn folders_outside_the_download_folder_are_refused() {
     let scratch = Scratch::new();
-    let fixture = Fixture::new("Out", &[("out.bin", payload(BLOCK, 7))], None);
+    let fixture = Fixture::new("Out", &[("out.bin", content(BLOCK, 7))], None);
     let config = client_config(&scratch.0.join("client"), true);
     fs::create_dir_all(&config.data_dir).unwrap();
     std::os::unix::fs::symlink(&scratch.0, config.data_dir.join("link")).unwrap();
@@ -474,7 +481,7 @@ fn folders_outside_the_download_folder_are_refused() {
         );
     }
     // A torrent named like an info hash goes to a folder of its own.
-    let named = Fixture::new(&"ab".repeat(20), &[("x.bin", payload(BLOCK, 8))], None);
+    let named = Fixture::new(&"ab".repeat(20), &[("x.bin", content(BLOCK, 8))], None);
     assert!(client.add(&named.metadata, "", false).is_err());
     assert!(client.add(&named.metadata, "named", false).is_ok());
     assert!(client.check(&fixture.id).is_err());
@@ -555,7 +562,7 @@ fn base64(bytes: &[u8]) -> String {
 fn the_api_adds_torrents_paused_and_resumes_them_in_bulk_while_downloads_are_off() {
     let scratch = Scratch::new();
     let server = Server::open(&scratch.0.join("engine"));
-    let fixture = Fixture::new("Api", &[("api.bin", payload(BLOCK * 2, 9))], None);
+    let fixture = Fixture::new("Api", &[("api.bin", content(BLOCK * 2, 9))], None);
     fixture.place(&server.engine.config.downloads.data_dir.join("api"));
 
     let mut body = Value::object();
