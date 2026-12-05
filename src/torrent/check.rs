@@ -359,8 +359,7 @@ pub(super) fn due(job: &Job, fetch: bool) -> bool {
     job.meta.is_some()
         && job.cross_seed.is_none()
         && (job.check.held
-            || (!job.check.checked
-                && (job.check.folder.is_some() || (!fetch && job.needs_rehash))))
+            || (!job.check.checked && (job.check.folder.is_some() || (!fetch && job.needs_rehash))))
 }
 
 /// Waits so that a check reads at most `limit` bytes per second; zero does
