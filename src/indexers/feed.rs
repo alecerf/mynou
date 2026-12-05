@@ -210,6 +210,43 @@ pub(crate) fn observe(current: &Record, ids: &[&str], at: u64, max_new: usize) -
     }
 }
 
+/// Releases announced for a watched source join its deduplication window like
+/// polled entries, leaving its cursor and poll statistics alone. Before a poll
+/// sets the baseline, or once it is stale, nothing is new: `None`.
+pub(crate) fn announced(current: &Record, ids: &[&str], at: u64) -> Option<Observation> {
+    if !current.baselined || at.saturating_sub(current.last_success_at) > STALE_SECS {
+        return None;
+    }
+    let known: BTreeSet<&str> = current.seen.iter().map(String::as_str).collect();
+    let mut listed = BTreeSet::new();
+    let mut fresh = Vec::new();
+    let mut duplicates = 0_u32;
+    for (index, id) in ids.iter().enumerate() {
+        if known.contains(id) || !listed.insert(*id) {
+            duplicates = duplicates.saturating_add(1);
+        } else {
+            fresh.push(index);
+        }
+    }
+    let mut record = current.clone();
+    // Oldest first, as announcements arrived.
+    for index in &fresh {
+        record.seen.push(ids[*index].to_owned());
+    }
+    if record.seen.len() > MAX_SEEN {
+        let excess = record.seen.len() - MAX_SEEN;
+        record.seen.drain(..excess);
+    }
+    record.revision = current.revision.saturating_add(1);
+    record.new_entries = current.new_entries.saturating_add(fresh.len() as u64);
+    Some(Observation {
+        record,
+        baseline: false,
+        fresh,
+        duplicates,
+    })
+}
+
 pub(crate) struct FeedStore {
     storage: storage::Storage,
     // Configuration, bounded by MAX_WATCHED; historical records remain on disk.
@@ -499,6 +536,31 @@ mod tests {
         let poll = observe(&base, &refs(&later), 100 + STALE_SECS, 10);
         assert!(!poll.baseline);
         assert_eq!(poll.fresh, vec![0]);
+    }
+
+    #[test]
+    fn announced_releases_join_the_window_only_after_a_baseline() {
+        let ids: Vec<_> = (1..=2).map(id).collect();
+        assert!(announced(&record(), &refs(&ids), 100).is_none());
+        let base = observe(&record(), &refs(&ids), 100, 10).record;
+        let heard = [id(5), id(1), id(5), id(6)];
+        let seen = announced(&base, &refs(&heard), 150).unwrap();
+        assert!(!seen.baseline);
+        assert_eq!(seen.fresh, vec![0, 3]);
+        assert_eq!(seen.duplicates, 2);
+        assert_eq!(seen.record.cursor, base.cursor);
+        assert_eq!(seen.record.last_success_at, 100);
+        assert_eq!(seen.record.successes, base.successes);
+        assert_eq!(seen.record.revision, base.revision + 1);
+        assert_eq!(seen.record.seen[2..], [id(5), id(6)]);
+        // A later poll that lists them finds nothing new.
+        let polled = [id(6), id(5), id(1)];
+        assert!(
+            observe(&seen.record, &refs(&polled), 200, 10)
+                .fresh
+                .is_empty()
+        );
+        assert!(announced(&base, &refs(&heard), 101 + STALE_SECS).is_none());
     }
 
     #[test]

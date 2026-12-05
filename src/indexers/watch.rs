@@ -27,6 +27,8 @@ const ROUTE_BUDGET: Duration = Duration::from_secs(10);
 const POLL_BUDGET: Duration = Duration::from_secs(30);
 const BUSY_RETRY: Duration = Duration::from_secs(10);
 const MAX_RETRY: Duration = Duration::from_secs(3_600);
+/// Announced releases waiting per source; the oldest leave first.
+const MAX_ANNOUNCED: usize = 64;
 
 /// Volatile health: it resets when the service restarts, unlike the cursor.
 pub(crate) struct Runtime {
@@ -41,6 +43,16 @@ impl Default for Runtime {
         }
     }
 }
+impl Runtime {
+    /// Whether announced releases are due: `Some(true)` while a capture of them
+    /// still routes, `Some(false)` when only queued ones wait.
+    fn announced(&self, id: &str) -> Option<bool> {
+        let state = self.sources.get(id)?;
+        let waiting = state.announcing || !state.announced.is_empty();
+        let due = state.announce_due.is_none_or(|at| at <= Instant::now());
+        (waiting && due).then_some(state.announcing)
+    }
+}
 #[derive(Default)]
 struct State {
     next_due: Option<Instant>,
@@ -53,6 +65,15 @@ struct State {
     last: Tally,
     routed: u64,
     upgrades: u64,
+    /// Releases announced on IRC that wait for routing, oldest first.
+    announced: Vec<FeedEntry>,
+    /// The pending capture holds announced releases, so announcements route it.
+    announcing: bool,
+    announce_due: Option<Instant>,
+    announce_outcome: &'static str,
+    announcements: u64,
+    /// Announced releases that left a full queue unrouted.
+    dropped: u64,
 }
 #[derive(Clone, Copy, Default)]
 struct Tally {
@@ -142,6 +163,11 @@ fn best(
         .filter(|entry| !integrations::refused(refused, &entry.release.title))
         .filter_map(|entry| integrations::assess_feed_entry(config, request, entry, source))
         .reduce(|best, next| if next.beats(&best) { next } else { best })
+}
+
+/// Whether `source` is the watched indexer with this stable ID.
+fn watches(source: &Source, indexer: &str) -> bool {
+    source.options.id.as_deref() == Some(indexer) && source.options.watched()
 }
 
 /// When the source may be polled again. A 429 cooldown and the source interval
@@ -261,6 +287,8 @@ impl Engine {
                 state.outcome = outcome;
                 state.next_due = None;
                 state.next_due_at = None;
+                state.announced.clear();
+                state.announcing = false;
                 continue;
             }
             // Captured work is due at once after a restart and while it advances;
@@ -271,7 +299,8 @@ impl Engine {
                     .get(&id)
                     .and_then(|state| state.next_due)
                     .is_none_or(|at| at <= Instant::now());
-            if !due {
+            let announced = lock(&self.feed_runtime)?.announced(&id);
+            if !due && announced.is_none() {
                 not_due += 1;
                 continue;
             }
@@ -286,7 +315,13 @@ impl Engine {
                 reports.push(failure);
                 break;
             }
-            reports.push(self.poll_source(source, &id));
+            let report = match announced {
+                Some(announcing) if announcing || !due => {
+                    self.route_announced(source, &id, announcing)
+                }
+                _ => self.poll_source(source, &id),
+            };
+            reports.push(report);
         }
         let mut report = Value::object();
         report.insert("polled", reports.len() as u32);
@@ -317,6 +352,8 @@ impl Engine {
             state.polls = state.polls.saturating_add(1);
             state.last_attempt_at = at;
             state.outcome = outcome;
+            // A poll resumes whatever capture is pending, announced or not.
+            state.announcing = false;
             if outcome == "ok" {
                 if state.consecutive_failures > 0 {
                     crate::info!("Feed {}: polling again", source.name);
@@ -447,6 +484,173 @@ impl Engine {
                 .map_err(|_| "storage_failed")?;
         }
         Ok(())
+    }
+
+    /// Queues a release an IRC channel announced for a watched indexer: the
+    /// next feed pass routes it as an entry of that indexer's feed. Returns
+    /// `queued`, `duplicate` or `ignored`.
+    pub(crate) fn feed_announce(&self, indexer: &str, entry: FeedEntry) -> Result<&'static str> {
+        let watched = self
+            .config
+            .sources
+            .iter()
+            .any(|source| watches(source, indexer));
+        if !watched || !self.config.downloads_enabled || self.read_only {
+            return Ok("ignored");
+        }
+        let mut runtime = lock(&self.feed_runtime)?;
+        let state = runtime.sources.entry(indexer.to_owned()).or_default();
+        if state.announced.iter().any(|queued| queued.id == entry.id) {
+            return Ok("duplicate");
+        }
+        if state.announced.len() == MAX_ANNOUNCED {
+            state.announced.remove(0);
+            state.dropped = state.dropped.saturating_add(1);
+        }
+        state.announced.push(entry);
+        state.announcements = state.announcements.saturating_add(1);
+        Ok("queued")
+    }
+
+    /// Routes the releases announced for a source between its polls.
+    fn route_announced(&self, source: &Source, id: &str, announcing: bool) -> Value {
+        let mut tally = Tally::default();
+        let (outcome, owned) = match self.run_announced(source, id, announcing, &mut tally) {
+            Ok(owned) => ("ok", owned),
+            Err(code) => (code, false),
+        };
+        if let Ok(mut runtime) = lock(&self.feed_runtime) {
+            let state = runtime.sources.entry(id.to_owned()).or_default();
+            if outcome == "disabled" {
+                state.announced.clear();
+            } else if outcome != "ok" && outcome != state.announce_outcome {
+                crate::warn!("Feed {}: announcements wait ({outcome})", source.name);
+            }
+            state.announce_outcome = outcome;
+            state.announcing = owned;
+            state.routed = state.routed.saturating_add(u64::from(tally.routed));
+            state.upgrades = state.upgrades.saturating_add(u64::from(tally.upgrades));
+            let advanced = owned && tally.examined > 0 && tally.unverified == 0;
+            state.announce_due = if outcome != "ok" {
+                Some(Instant::now() + delay(source, outcome, 1))
+            } else if tally.pending && !advanced {
+                Some(Instant::now() + BUSY_RETRY)
+            } else {
+                None
+            };
+        }
+        let mut report = Value::object();
+        report.insert("id", id);
+        report.insert("outcome", outcome);
+        report.insert("announced", true);
+        tally.insert_into(&mut report);
+        report
+    }
+
+    /// Captures the queued announcements as one generation of the source's
+    /// feed, or resumes the one they captured before. Returns whether a capture
+    /// of announced releases still routes.
+    fn run_announced(
+        &self,
+        source: &Source,
+        id: &str,
+        announcing: bool,
+        tally: &mut Tally,
+    ) -> std::result::Result<bool, &'static str> {
+        let at = store::now();
+        let generation = {
+            let _publication = self
+                .source_publication(source.options.protection)
+                .map_err(|_| "protection_unavailable")?;
+            let mut policy = lock(&self.indexer_store).map_err(|_| "storage_failed")?;
+            let (enabled, revision) = policy.authorization(id).map_err(|_| "storage_failed")?;
+            if !enabled || !source.options.watched() {
+                return Err("disabled");
+            }
+            let mut feeds = lock(&self.feed_store).map_err(|_| "storage_failed")?;
+            let pending = feeds.pending_header(id).map_err(|_| "storage_failed")?;
+            if pending.is_some() {
+                if !announcing {
+                    // The poll that captured it routes it first.
+                    tally.pending = true;
+                    return Ok(false);
+                }
+                let generation = feeds
+                    .pending(id)
+                    .map_err(|_| "storage_failed")?
+                    .ok_or("storage_failed")?;
+                tally.resumed = true;
+                if generation.header.policy_revision != revision {
+                    feeds.suspend(id).map_err(|_| "storage_failed")?;
+                    return Ok(false);
+                }
+                generation
+            } else {
+                let queued = self.queued_announcements(id);
+                if queued.is_empty() {
+                    return Ok(false);
+                }
+                let current = feeds
+                    .row(id)
+                    .map_err(|_| "storage_failed")?
+                    .ok_or("storage_failed")?;
+                let ids: Vec<&str> = queued.iter().map(|entry| entry.id.as_str()).collect();
+                tally.observed = queued.len() as u32;
+                let Some(observation) = feed::announced(&current, &ids, at) else {
+                    // Until a poll sets the baseline, nothing the feed lists is new.
+                    tally.skipped = tally.observed;
+                    self.settle_announcements(id, &queued);
+                    return Ok(false);
+                };
+                tally.new_entries = observation.fresh.len() as u32;
+                tally.duplicates = observation.duplicates;
+                if observation.fresh.is_empty() {
+                    self.settle_announcements(id, &queued);
+                    return Ok(false);
+                }
+                let entries = observation
+                    .fresh
+                    .iter()
+                    .map(|index| queued[*index].clone())
+                    .collect();
+                let Ok(generation) =
+                    feed::generation::Generation::new(&observation.record, revision, entries, at)
+                else {
+                    self.settle_announcements(id, &queued);
+                    return Err("capture_rejected");
+                };
+                feeds
+                    .capture(observation.record, generation.clone())
+                    .map_err(|_| "storage_failed")?;
+                self.settle_announcements(id, &queued);
+                generation
+            }
+        };
+        self.route_generation(source, &generation, tally)
+            .map_err(|_| "storage_failed")?;
+        Ok(tally.pending)
+    }
+
+    fn queued_announcements(&self, id: &str) -> Vec<FeedEntry> {
+        let Ok(runtime) = lock(&self.feed_runtime) else {
+            return Vec::new();
+        };
+        runtime
+            .sources
+            .get(id)
+            .map(|state| state.announced.clone())
+            .unwrap_or_default()
+    }
+
+    /// Removes announcements that were captured, or that are known or early.
+    fn settle_announcements(&self, id: &str, settled: &[FeedEntry]) {
+        if let Ok(mut runtime) = lock(&self.feed_runtime)
+            && let Some(state) = runtime.sources.get_mut(id)
+        {
+            state
+                .announced
+                .retain(|entry| !settled.iter().any(|done| done.id == entry.id));
+        }
     }
 
     fn route_generation(
@@ -858,6 +1062,27 @@ impl Engine {
             v.insert(
                 "upgrades_queued",
                 state.map_or(0, |state| state.upgrades).to_string(),
+            );
+            v.insert(
+                "announced",
+                state.map_or(0, |state| state.announcements).to_string(),
+            );
+            v.insert(
+                "announced_waiting",
+                state.map_or(0, |state| state.announced.len() as u32),
+            );
+            v.insert(
+                "announced_dropped",
+                state.map_or(0, |state| state.dropped).to_string(),
+            );
+            let announced = state.map_or("", |state| state.announce_outcome);
+            v.insert(
+                "last_announced_outcome",
+                if announced.is_empty() {
+                    Value::Null
+                } else {
+                    announced.into()
+                },
             );
             rows.push(v);
         }
