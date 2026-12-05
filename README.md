@@ -271,10 +271,16 @@ never shown, logged or recorded.
 <summary><strong>Which releases are cross-seeded?</strong></summary>
 
 With cross-seed discovery on for a source, Mynou looks there for other
-releases of what it completed and seeds them from the same files, read-only.
-A candidate must be a v1 torrent whose videos match local files byte for byte:
-the whole release, or a single episode of a season pack you have (Mynou also
-searches the pack's season for them). Other files it lacks, such as an `.nfo`
+releases of every complete transfer it seeds and seeds them from the same
+files, read-only. It reads the source's feed, and searches it once for each
+transfer: by name, a movie also by title and year, an episode by title and
+number, and a season pack by its season. A candidate must be a v1 torrent
+whose videos match local files byte for byte: the whole release, or a single
+episode of a season pack you have. A release the source renamed, with the year
+added or the codec spelled otherwise, qualifies when its title, year and
+numbering agree and its stated size is within 5% of the transfer's. A
+candidate found while its transfer is being checked waits for the check to
+end. Other files it lacks, such as an `.nfo`
 or a sample, are downloaded into its own folder up to **Settings → Downloads →
 Cross-seed extras** (50 MB by default); video is never downloaded, and every
 piece is verified before it is seeded. While the tracker of a new transfer
