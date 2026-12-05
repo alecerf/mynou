@@ -386,8 +386,7 @@ struct Catalog {
 }
 impl Catalog {
     fn get(&self, name: &str, id: &str) -> Option<&ReuseSource> {
-        self
-            .by_name
+        self.by_name
             .get(name)
             .and_then(|group| group.iter().find(|s| s.id == id))
     }
