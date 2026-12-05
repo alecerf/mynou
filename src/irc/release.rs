@@ -601,7 +601,10 @@ mod tests {
             .unwrap()
             .configuration();
         assert_eq!(Format::from_json(&v).unwrap().pattern, LINE_PATTERN);
-        v.insert("pattern", " {title} -> https://tracker.example/torrents/{id}");
+        v.insert(
+            "pattern",
+            " {title} -> https://tracker.example/torrents/{id}",
+        );
         assert!(Format::from_json(&v).is_err());
         v.insert("pattern", "{title} {id}");
         v.insert("categories", Value::Array(vec![Value::from("Films")]));
