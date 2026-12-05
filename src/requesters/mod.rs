@@ -1,4 +1,6 @@
 //! Durable per-account demand and explicit acquisition policies.
+#[cfg(test)]
+mod covered_tests;
 pub(crate) mod engine;
 pub(crate) mod friends;
 #[cfg(test)]
