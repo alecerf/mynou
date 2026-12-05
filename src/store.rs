@@ -208,6 +208,15 @@ fn fresh_job(
     })
 }
 
+/// A library episode a season pack replaces: its current version, the
+/// request and release of the new version, and the pack file holding it.
+pub(crate) struct PackChild {
+    pub parent: String,
+    pub request: Request,
+    pub file: String,
+    pub release: RecordedRelease,
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2328,6 +2337,97 @@ impl Store {
             };
             db.commit_jobs(vec![job.clone()], "library upgrade recorded")?;
             Ok(job)
+        })
+    }
+
+    /// Records the upgrades of library episodes from one season pack in one
+    /// commit. Each child downloads only its episode's file of the pack,
+    /// bound to the inspected torrent, and replaces its parent once imported,
+    /// as any upgrade does. A child already recorded for its parent and file
+    /// is returned again; any other conflict records nothing.
+    pub(crate) fn submit_pack_upgrades(
+        &mut self,
+        origin: &crate::pack::PackOrigin,
+        children: &[PackChild],
+    ) -> Result<Vec<Job>> {
+        origin.validate()?;
+        if children.is_empty() || children.len() > crate::pack::MAX_PACK_EPISODES {
+            return Err("A season pack upgrade replaces 1 to 64 episodes".into());
+        }
+        let mut media = BTreeSet::new();
+        for child in children {
+            child.request.validate()?;
+            child.release.validate()?;
+            crate::pack::validate_file_path(&child.file)?;
+            if child.request.kind != "episode"
+                || child.request.season != origin.season
+                || child.request.source_path.is_some()
+                || child.request.source_url.is_none()
+                || !media.insert(child.request.media_key())
+            {
+                return Err("A season pack upgrade replaces distinct episodes of its season".into());
+            }
+        }
+        self.mutate(|db| {
+            let mut jobs = Vec::with_capacity(children.len());
+            let mut fresh = Vec::new();
+            for child in children {
+                let parent = db.get(&child.parent)?.ok_or("unknown upgrade parent")?;
+                if child.request.media_key() != parent.request.media_key() {
+                    return Err("upgrade media identity differs from its parent".into());
+                }
+                let url = child.request.source_url.as_deref();
+                if parent.request.source_url.as_deref() == url
+                    || parent.acquisition_url.as_deref() == url
+                {
+                    return Err("an upgrade must use a different acquisition URL".into());
+                }
+                let key = child.request.canonical_key();
+                if let Some(existing) = db.by_key(&key)? {
+                    if existing.upgrade_parent.as_ref() != Some(&parent.id)
+                        || existing.pack_file.as_ref() != Some(&child.file)
+                    {
+                        return Err(
+                            "upgrade source URL is already owned by an unrelated request".into(),
+                        );
+                    }
+                    jobs.push(existing);
+                    continue;
+                }
+                if parent.state != "ready"
+                    || parent.imports.is_empty()
+                    || parent.release.is_none()
+                    || !parent.monitored
+                    || parent.shared_file.is_some()
+                    || !db.is_tip(&parent.id)?
+                {
+                    return Err(
+                        "an upgrade requires a monitored current library import with a release baseline"
+                            .into(),
+                    );
+                }
+                if db.other_pending(&child.request.media_key(), None)? {
+                    return Err("an upgrade for this media is already pending".into());
+                }
+                let mut job = fresh_job(
+                    key,
+                    child.request.clone(),
+                    Some(child.file.clone()),
+                    Some(origin.clone()),
+                    parent.requester.clone(),
+                )?;
+                job.release = Some(child.release.clone());
+                job.upgrade_parent = Some(parent.id.clone());
+                job.monitored = parent.monitored;
+                // Releases refused for this title stay refused for its next version.
+                job.rejected_releases = parent.rejected_releases.clone();
+                jobs.push(job.clone());
+                fresh.push(job);
+            }
+            if !fresh.is_empty() {
+                db.commit_operation(fresh, "season pack upgrades recorded")?;
+            }
+            Ok(jobs)
         })
     }
 

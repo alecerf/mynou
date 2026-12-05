@@ -11,10 +11,12 @@ mod automatic_tunnel_tests;
 mod shared;
 #[cfg(test)]
 pub(crate) mod tunnel_tests;
+mod upgrade;
 pub(crate) use automatic::NO_PACK;
 pub(crate) use automatic::season_title_matches;
 pub use automatic::{AutoPackRequest, PackOrigin};
 pub use shared::{SharedFile, SharedFileRequest};
+pub(crate) use upgrade::{FeedPack, Inspected};
 
 pub const MAX_PACK_EPISODES: usize = 64;
 

@@ -670,6 +670,9 @@ impl Engine {
         let eligible = window.jobs;
         let mut queued = 0_u32;
         let mut completed = true;
+        // Series seasons searched for a pack in this pass.
+        let mut seasons = std::collections::BTreeSet::new();
+        let deadline = started + Duration::from_secs(90);
         for job in eligible.into_iter().take(self.config.monitoring.max_checks) {
             if self.stopped.load(Ordering::Acquire) || started.elapsed() >= Duration::from_secs(90)
             {
@@ -697,6 +700,24 @@ impl Engine {
             if !import_exists(&job) {
                 entries.push(entry(&job, "imports_missing"));
                 continue;
+            }
+            // A season pack may upgrade the whole season at once; the episodes
+            // it does not upgrade are searched one by one.
+            if apply
+                && job.request.kind == "episode"
+                && self.config.series_packs_enabled
+                && self.config.downloads_enabled
+                && seasons.insert((job.request.tmdb_id, job.request.season))
+                && let Ok(count) = self.monitor_season_pack(&job, deadline)
+                && count > 0
+            {
+                queued += count;
+                if let Some(pending) = lock(&self.store)?.pending_for(&media_key)? {
+                    let mut item = entry(&job, "season_pack_queued");
+                    item.insert("upgrade_job_id", pending.id.clone());
+                    entries.push(item);
+                    continue;
+                }
             }
             let config = self.configuration_for(&job)?;
             let (_, profile) = config.selection.profile(&job.request.kind)?;

@@ -176,17 +176,10 @@ pub(super) struct Scope {
     episodes: Vec<Episode>,
 }
 
-pub(super) fn capture_scope(record: &Record, store: &mut Store, season: u32) -> Result<Scope> {
-    if season > 9999
-        || !record
-            .plan
-            .episodes
-            .iter()
-            .any(|episode| episode.season == season)
-    {
-        return Err("Season is absent from the accepted catalog plan".into());
-    }
-    if record
+/// Whether an episode of `season` is numbered otherwise by sources: file
+/// names then say nothing reliable about which episode a file is.
+pub(super) fn alternate_numbering(record: &Record, season: u32) -> bool {
+    record
         .plan
         .episodes
         .iter()
@@ -205,7 +198,48 @@ pub(super) fn capture_scope(record: &Record, store: &mut Store, season: u32) -> 
                         )
                 })
         })
+}
+
+/// The request a season pack of `season` is searched and judged with: the
+/// series, that season, and the season's runtime when every episode has one.
+pub(super) fn season_request(record: &Record, season: u32) -> Request {
+    let mut request = record.plan.request.clone();
+    request.season = season;
+    request.episode = 0;
+    request.runtime_minutes = record
+        .plan
+        .episodes
+        .iter()
+        .filter(|ep| ep.season == season)
+        .try_fold(0_u32, |sum, ep| {
+            sum.checked_add(ep.runtime_minutes.filter(|n| *n > 0)?)
+        })
+        .filter(|n| *n > 0);
+    request
+}
+
+/// Catalog episodes of `season`: a season release covers them all, including
+/// those already owned.
+pub(super) fn season_size(record: &Record, season: u32) -> u32 {
+    record
+        .plan
+        .episodes
+        .iter()
+        .filter(|ep| ep.season == season)
+        .count() as u32
+}
+
+pub(super) fn capture_scope(record: &Record, store: &mut Store, season: u32) -> Result<Scope> {
+    if season > 9999
+        || !record
+            .plan
+            .episodes
+            .iter()
+            .any(|episode| episode.season == season)
     {
+        return Err("Season is absent from the accepted catalog plan".into());
+    }
+    if alternate_numbering(record, season) {
         return Err("Alternate source numbering requires explicit pack file mappings".into());
     }
     let today = date::today();
@@ -343,19 +377,34 @@ fn map_metadata(
     metadata: &TorrentMetadata,
     season: u32,
 ) -> Result<Vec<PackEpisode>> {
-    let known: BTreeMap<_, _> = scope
-        .record
-        .plan
-        .episodes
-        .iter()
-        .map(|episode| ((episode.season, episode.episode), episode))
-        .collect();
     let desired: BTreeSet<_> = scope
         .episodes
         .iter()
         .map(|episode| (episode.season, episode.episode))
         .collect();
-    let expected = tokens(&scope.record.plan.request.title);
+    let mapped = map_files(&scope.record, &desired, metadata, season)?;
+    if mapped.len() != desired.len() {
+        return Err("Pack is missing one or more requested aired episodes".into());
+    }
+    Ok(mapped)
+}
+
+/// The files of a season pack that hold the `desired` episodes of `season`,
+/// each named by its own episode number. A video the catalog season cannot
+/// account for, or two videos of one episode, reject the whole pack.
+pub(super) fn map_files(
+    record: &Record,
+    desired: &BTreeSet<(u32, u32)>,
+    metadata: &TorrentMetadata,
+    season: u32,
+) -> Result<Vec<PackEpisode>> {
+    let known: BTreeMap<_, _> = record
+        .plan
+        .episodes
+        .iter()
+        .map(|episode| ((episode.season, episode.episode), episode))
+        .collect();
+    let expected = tokens(&record.plan.request.title);
     let mut seen = BTreeSet::new();
     let mut mapped = Vec::new();
     for file in &metadata.files {
@@ -406,7 +455,7 @@ fn map_metadata(
                 || (prefix.starts_with(&expected)
                     && prefix.len() == expected.len() + 1
                     && prefix.last().and_then(|n| n.parse::<u32>().ok())
-                        == Some(scope.record.plan.request.year)))
+                        == Some(record.plan.request.year)))
         {
             return Err("Pack video prefix conflicts with the accepted series title".into());
         }
@@ -438,9 +487,6 @@ fn map_metadata(
                 file_path: file.path.clone(),
             });
         }
-    }
-    if mapped.len() != desired.len() {
-        return Err("Pack is missing one or more requested aired episodes".into());
     }
     mapped.sort_by_key(|mapping| (mapping.season, mapping.episode));
     Ok(mapped)
@@ -532,19 +578,7 @@ impl Engine {
         if query.scope_id.as_ref().is_some_and(|id| id != &scope.id) {
             return Err("Pack preview scope changed; search again before acquiring".into());
         }
-        let mut request = scope.record.plan.request.clone();
-        request.season = query.season;
-        request.episode = 0;
-        request.runtime_minutes = scope
-            .record
-            .plan
-            .episodes
-            .iter()
-            .filter(|ep| ep.season == query.season)
-            .try_fold(0_u32, |sum, ep| {
-                sum.checked_add(ep.runtime_minutes.filter(|n| *n > 0)?)
-            })
-            .filter(|n| *n > 0);
+        let request = season_request(&scope.record, query.season);
         let mut config = self.configuration_for_request(&request)?;
         if let Some(profile) = profile {
             let name = config.selection.episode_profile.clone();
@@ -564,15 +598,7 @@ impl Engine {
                 &request,
                 // A season release covers the catalog season, including episodes
                 // already owned, rather than only the missing requested subset.
-                Some(
-                    scope
-                        .record
-                        .plan
-                        .episodes
-                        .iter()
-                        .filter(|ep| ep.season == query.season)
-                        .count() as u32,
-                ),
+                Some(season_size(&scope.record, query.season)),
                 deadline,
             )?
         };
@@ -898,6 +924,22 @@ mod tests {
         let mut empty = metadata(&["Pack/S01E01.mp4", "Pack/S01E02.mp4"]);
         empty.files[0].length = 0;
         assert!(map_metadata(&scope, &empty, 1).is_err());
+    }
+
+    #[test]
+    fn upgrade_mapping_returns_the_wanted_episodes_a_pack_holds_and_checks_every_video() {
+        let record = scope().record;
+        let wanted = BTreeSet::from([(1, 1), (1, 3)]);
+        // The pack lacks episode 3: episode 1 alone is mapped.
+        let pack = metadata(&["Pack/S01E01.mp4", "Pack/S01E02.mp4", "Pack/sample.mp4"]);
+        let mapped = map_files(&record, &wanted, &pack, 1).unwrap();
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(mapped[0].file_path, "Pack/S01E01.mp4");
+        // A video of an unwanted episode is still checked.
+        let pack = metadata(&["Pack/S01E01.mp4", "Pack/S01E01E02.mp4"]);
+        assert!(map_files(&record, &wanted, &pack, 1).is_err());
+        let pack = metadata(&["Pack/S01E02.mp4"]);
+        assert!(map_files(&record, &wanted, &pack, 1).unwrap().is_empty());
     }
 
     #[test]

@@ -388,6 +388,22 @@ announces, turn off `monitoring.search`.
 </details>
 
 <details>
+<summary><strong>Can a season pack upgrade episodes I already have?</strong></summary>
+
+Yes, for a tracked series. With `series_packs` on, a season pack from a feed,
+from an IRC announce that joins one, or from monitoring's search upgrades the
+season's library episodes, adopted or imported by Mynou, when it improves every
+one of them under the rules of a single episode: one episode it would not
+improve rejects the pack. Unmonitored episodes and those already upgrading are
+left as they are. Mynou reads the pack's file list first and downloads only
+the files of the episodes it upgrades; each replaces its episode once imported
+and checked, and an episode missing from the pack, or whose file fails, keeps
+its file. `POST /api/series/{id}/pack-upgrade` with a `season` searches on
+demand; add `"apply": true` once the preview suits you. Nothing is read or
+downloaded while downloads are off.
+</details>
+
+<details>
 <summary><strong>The VPN server stopped answering</strong></summary>
 
 Open **Settings → VPN**. With several profiles, when a server stops answering

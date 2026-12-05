@@ -1227,6 +1227,16 @@ pub(crate) fn route(
                         let query = crate::pack::AutoPackRequest::from_json(&value)?;
                         engine.search_packs(&id, &query)?
                     }
+                    "pack-upgrade" => {
+                        let value = control_body(body, &["season", "apply"], false)?;
+                        let season = value
+                            .get("season")
+                            .and_then(Value::as_u64)
+                            .and_then(|number| u32::try_from(number).ok())
+                            .ok_or("season must be a nonnegative integer")?;
+                        let apply = optional_boolean(&value, "apply")?.unwrap_or(false);
+                        engine.season_pack_upgrade(&id, season, apply)?
+                    }
                     "packs" => {
                         let value = control_body(body, &["source_url", "episodes"], false)?;
                         let pack = crate::pack::PackSubmission::from_json(&value)?;
