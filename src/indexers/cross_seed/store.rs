@@ -65,7 +65,9 @@ fn text(bytes: &[u8]) -> Result<Value> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Provenance {
     pub candidate_id: String,
-    pub source_transfer_id: String,
+    /// The transfer whose files it reuses; `None` for one found in a scanned
+    /// folder, which seeds the files already there.
+    pub source_transfer_id: Option<String>,
     pub indexer: String,
     pub trigger: String,
     pub at: u64,
@@ -74,7 +76,12 @@ impl Provenance {
     pub fn to_json(&self) -> Value {
         let mut v = Value::object();
         v.insert("candidate_id", self.candidate_id.clone());
-        v.insert("source_transfer_id", self.source_transfer_id.clone());
+        v.insert(
+            "source_transfer_id",
+            self.source_transfer_id
+                .clone()
+                .map_or(Value::Null, Value::String),
+        );
         v.insert("indexer", self.indexer.clone());
         v.insert("trigger", self.trigger.clone());
         v.insert("at", self.at.to_string());
@@ -89,7 +96,10 @@ impl Provenance {
         };
         Ok(Self {
             candidate_id: field("candidate_id")?,
-            source_transfer_id: field("source_transfer_id")?,
+            source_transfer_id: v
+                .get("source_transfer_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             indexer: field("indexer")?,
             trigger: field("trigger")?,
             at: field("at")?
@@ -282,6 +292,13 @@ impl DiscoveryStore {
             });
         }
         Ok(Some(offers))
+    }
+
+    /// Where a cross-seed discovery added came from.
+    pub fn provenance(&mut self, candidate: &str) -> Result<Option<Provenance>> {
+        self.get(&key(T_ADDED, &[candidate]))?
+            .map(|bytes| Provenance::from_json(&text(&bytes)?))
+            .transpose()
     }
 
     /// Registered cross-seeds, newest pages first by identity digest.

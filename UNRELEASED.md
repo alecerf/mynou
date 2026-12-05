@@ -1,0 +1,3 @@
+## Added: Cross-seeds as hard links, and scanned download folders
+
+With `downloads.cross_seed_folder` set, cross-seed discovery hard-links a candidate's files from its source into that folder and adds it as an ordinary torrent that seeds once every piece checks, so it keeps seeding after its source is removed; `downloads.cross_seed_scan_folders` and `downloads.cross_seed_scan_interval_secs` search the entries of download folders that no transfer holds by name and seed exact matches where they are.

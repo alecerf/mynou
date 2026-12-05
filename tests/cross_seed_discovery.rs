@@ -16,6 +16,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::TcpListener,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -844,6 +845,159 @@ fn feed_entries_past_the_fetch_budget_wait_for_the_next_pass() {
         .filter_map(|p| p.get("trigger").and_then(Value::as_str))
         .collect();
     assert_eq!(triggers, ["feed"; 9]);
+    drop(engine);
+    drop(f.scratch);
+}
+
+#[test]
+fn a_cross_seed_is_hard_linked_and_seeds_after_its_source_is_removed() {
+    let indexer = Indexer::open();
+    let mut f = fixture(&indexer);
+    f.cfg.cross_seed_folders.folder = Some("linked".into());
+    // Reordered files under another source tag: each one is the source's.
+    let (good, good_id) = metainfo(NAME, &[("info.nfo", &f.nfo), ("ep.mkv", &f.video)], "B");
+    // Same name and lengths, other bytes: checked, then left paused.
+    let forged = content(f.video.len(), 9);
+    let (bad, bad_id) = metainfo(NAME, &[("ep.mkv", &forged), ("info.nfo", &f.nfo)], "C");
+    // A file the source lacks would have to be downloaded: refused.
+    let extra = content(30, 4);
+    let files: [(&str, &[u8]); 3] = [
+        ("ep.mkv", &f.video),
+        ("info.nfo", &f.nfo),
+        ("extra.txt", &extra),
+    ];
+    let (more, more_id) = metainfo(NAME, &files, "D");
+    for (key, bytes) in [("good", &good), ("bad", &bad), ("more", &more)] {
+        indexer.publish(key, bytes);
+    }
+    *indexer.feed.lock().unwrap() = rss(&[
+        ("g1", TITLE, "good", None, None),
+        ("g2", TITLE, "bad", None, None),
+        ("g3", TITLE, "more", None, None),
+    ]);
+    let engine = open(&f);
+    let report = engine.cross_seed_discover(&Run::default()).unwrap();
+    let text = json::stringify(&report);
+    assert_eq!(number(&report, "added"), 2, "{text}");
+    assert_eq!(number(&report, "rejected"), 1, "{text}");
+    assert!(transfer(&engine, &more_id).is_none());
+    wait(|| transfer(&engine, &good_id).is_some_and(|t| flag(&t, "ready")));
+    let linked = transfer(&engine, &good_id).unwrap();
+    assert!(!flag(&linked, "seed_only") && !flag(&linked, "paused"));
+    let folder = linked.get("folder").and_then(Value::as_str);
+    assert_eq!(folder, Some("linked"));
+    let missing = |t: &Value| {
+        let message = t.get("message").and_then(Value::as_str).unwrap_or_default();
+        flag(t, "paused") && message.contains("missing")
+    };
+    wait(|| transfer(&engine, &bad_id).is_some_and(|t| missing(&t)));
+    assert!(!flag(&transfer(&engine, &bad_id).unwrap(), "ready"));
+    // Each placed file is the source's file itself, never written.
+    let data = f.cfg.downloads.data_dir.clone();
+    let identity = |file: &fs::Metadata| (file.dev(), file.ino());
+    for (name, bytes) in [("ep.mkv", &f.video), ("info.nfo", &f.nfo)] {
+        let original = fs::metadata(data.join(&f.source).join(NAME).join(name)).unwrap();
+        let path = data.join("linked").join(NAME).join(name);
+        let placed = fs::metadata(&path).unwrap();
+        assert_eq!(identity(&original), identity(&placed));
+        assert_eq!(placed.nlink(), 2);
+        assert_eq!(fs::read(&path).unwrap(), *bytes);
+    }
+    assert!(!data.join("linked").join(NAME).join("extra.txt").exists());
+    // The cross-seed keeps its files and seeds once its source is gone.
+    engine.remove_transfer(&f.source, true).unwrap();
+    assert!(!data.join(&f.source).exists());
+    let path = data.join("linked").join(NAME).join("ep.mkv");
+    assert_eq!(fs::read(&path).unwrap(), f.video);
+    assert!(flag(&transfer(&engine, &good_id).unwrap(), "ready"));
+    let status = engine.cross_seed_status().unwrap();
+    assert_eq!(status.get("hard_links"), Some(&Value::Bool(true)));
+    let sources: Vec<_> = status
+        .get("added")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|p| p.get("source_transfer_id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(sources, [f.source.as_str(); 2]);
+    drop(engine);
+    drop(f.scratch);
+}
+
+#[test]
+fn a_scanned_entry_is_found_by_name_and_seeded_where_it_is() {
+    let indexer = Indexer::open();
+    let mut f = fixture(&indexer);
+    f.cfg.cross_seed_folders.scan = vec!["kept".into()];
+    f.cfg.cross_seed_folders.scan_interval_secs = Some(86_400);
+    let kept = f.cfg.downloads.data_dir.join("kept");
+    // A release another client left there, and one whose file differs.
+    let name = "Film.2020.1080p.BluRay.x264";
+    let film = content(2 * BLOCK + 5, 6);
+    let subtitles = content(50, 7);
+    let files: [(&str, &[u8]); 2] = [("film.mkv", &film), ("film.srt", &subtitles)];
+    let (release, release_id) = metainfo(name, &files, "S");
+    let other = "Film.2020.720p.WEB.x264";
+    let (resized, resized_id) = metainfo(other, &[("film.mkv", &content(BLOCK, 8))], "T");
+    for (folder, file, bytes) in [
+        (name, "film.mkv", &film),
+        (name, "film.srt", &subtitles),
+        (other, "film.mkv", &content(BLOCK + 1, 8)),
+    ] {
+        fs::create_dir_all(kept.join(folder)).unwrap();
+        fs::write(kept.join(folder).join(file), bytes).unwrap();
+    }
+    indexer.publish("release", &release);
+    indexer.publish("resized", &resized);
+    let total = (film.len() + subtitles.len()) as u64;
+    let (found, smaller) = ("Film 2020 1080p BluRay x264", "Film 2020 720p WEB x264");
+    *indexer.search.lock().unwrap() = rss(&[
+        ("k1", found, "release", Some(total), None),
+        ("k2", smaller, "resized", None, None),
+    ]);
+    let scanned = |report: &Value| report.get("scanned_entries").and_then(Value::as_u64);
+    let engine = open(&f);
+    // One search a pass: the transfer's name and title, then each entry.
+    let first = engine.cross_seed_discover(&Run::default()).unwrap();
+    assert_eq!(scanned(&first), Some(2));
+    engine.cross_seed_discover(&Run::default()).unwrap();
+    assert_eq!(indexer.downloads(), 0);
+    let third = engine.cross_seed_discover(&Run::default()).unwrap();
+    let text = json::stringify(&third);
+    assert_eq!(number(&third, "added"), 1, "{text}");
+    wait(|| transfer(&engine, &release_id).is_some_and(|t| flag(&t, "ready")));
+    let seeded = transfer(&engine, &release_id).unwrap();
+    assert!(!flag(&seeded, "paused"));
+    let folder = seeded.get("folder").and_then(Value::as_str);
+    assert_eq!(folder, Some("kept"));
+    // The seeded release is searched for too, before the other entry.
+    let mut rejected = 0;
+    for _ in 0..4 {
+        let report = engine.cross_seed_discover(&Run::default()).unwrap();
+        rejected += number(&report, "rejected");
+    }
+    assert_eq!(rejected, 1);
+    assert!(transfer(&engine, &resized_id).is_none());
+    let path = kept.join(name).join("film.mkv");
+    assert_eq!(fs::read(&path).unwrap(), film);
+    assert_eq!(fs::metadata(&path).unwrap().nlink(), 1);
+    // Listed again, the entry its transfer now holds is left out.
+    let again = engine
+        .cross_seed_discover(&Run {
+            force: true,
+            ..Run::default()
+        })
+        .unwrap();
+    assert_eq!(scanned(&again), Some(1));
+    let status = engine.cross_seed_status().unwrap();
+    let triggers: Vec<_> = status
+        .get("added")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|p| p.get("trigger").and_then(Value::as_str))
+        .collect();
+    assert_eq!(triggers, ["scan"]);
     drop(engine);
     drop(f.scratch);
 }

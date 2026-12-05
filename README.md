@@ -328,6 +328,26 @@ Cross-seed extras** (50 MB by default); video is never downloaded, and every
 piece is verified before it is seeded. While the tracker of a new transfer
 answers with an error, as a private tracker does until it lists a new upload,
 Mynou asks it again every 7 seconds for 10 minutes, then every 30 seconds.
+
+Such a cross-seed reads its source's files and goes with it. Set
+`downloads.cross_seed_folder` to a folder of the download folder to make each
+new cross-seed a torrent of its own instead: Mynou hard-links the source's
+files into `<folder>/<torrent name>` and adds the torrent as
+`POST /api/transfers` does. It checks the links where they are and seeds the
+torrent once every piece is there, or leaves it paused; it keeps seeding after
+its source is removed. Every file must then be one of the source's: nothing is
+downloaded, and nothing is ever copied, so a folder on another disk than the
+source's files skips the candidate (`other_disk`). Torrents added to a folder
+can only lend their files this way.
+
+`downloads.cross_seed_scan_folders` lists folders of the download folder, such
+as one another client left its torrents in, and
+`downloads.cross_seed_scan_interval_secs` how often Mynou lists them (from
+3600 to 2592000; null, the default, never does). Each entry that no transfer
+holds is searched by name on the sources that search, after the transfers. A
+release of the same name whose files are all in the entry, each with its
+length, is added where it is, and seeds once its check finds every piece.
+Neither setting may name a folder that holds or lies in the library.
 </details>
 
 <details>
