@@ -9,6 +9,7 @@ pub(crate) mod lookup;
 mod nickserv;
 mod persistence;
 pub mod protocol;
+pub(crate) mod release;
 pub(crate) mod routing;
 pub(crate) mod sasl;
 #[cfg(test)]
@@ -19,6 +20,7 @@ pub use invite::Settings as Invite;
 pub use lookup::{Candidate, Lookup};
 pub use nickserv::Settings as NickServ;
 pub(crate) use persistence::AnnouncementStore;
+pub use release::Format as ReleaseFormat;
 pub use routing::Origin;
 pub use sasl::Settings as Sasl;
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,6 +74,9 @@ fn only(v: &Value, fields: &[&str]) -> Result<()> {
 /// Parse the configured wire format and evaluate it without storage or network I/O.
 pub fn preview_text(config: &crate::config::Config, source_id: &str, text: &str) -> Result<Value> {
     let source = config.irc.source(source_id)?;
+    if let Some(format) = &source.announcement_release {
+        return release::preview(source, format, text);
+    }
     let body = source
         .wire_payload(text)?
         .ok_or("IRC: text does not match the configured format")?;
@@ -154,12 +159,15 @@ fn profile_name(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
+/// RFC 2812 nicknames: letters, digits, `-`, `[]\^_{|}` and the backtick,
+/// with neither a digit nor `-` first. Announcers such as `_bot_` qualify.
 fn nickname(s: &str) -> bool {
+    let special = |b: u8| b"[]\\`_^{|}".contains(&b);
     !s.is_empty()
         && s.len() <= 24
-        && s.as_bytes()[0].is_ascii_alphabetic()
+        && (s.as_bytes()[0].is_ascii_alphabetic() || special(s.as_bytes()[0]))
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || special(b))
 }
 fn channel(s: &str) -> bool {
     s.starts_with('#')
@@ -202,6 +210,8 @@ pub struct Source {
     pub invite: Option<Invite>,
     pub announcement_format: Option<Delimited>,
     pub announcement_lookup: Option<Lookup>,
+    /// Releases with a download link, for the feed watch of an indexer.
+    pub announcement_release: Option<ReleaseFormat>,
     pub magnet_template: Option<String>,
     pub idle_timeout_secs: u64,
     pub reconnect_min_secs: u64,
@@ -262,6 +272,11 @@ impl Source {
             .filter(|f| f.get("type").and_then(Value::as_str) == Some("bracketed"))
             .map(Lookup::from_json)
             .transpose()?;
+        let release = v
+            .get("announcement_format")
+            .filter(|f| f.get("type").and_then(Value::as_str) == Some("release"))
+            .map(ReleaseFormat::from_json)
+            .transpose()?;
         let s = Self {
             id: text(v, "id")?,
             protection: crate::source_network::Protection::from_json(v)?,
@@ -288,10 +303,11 @@ impl Source {
             },
             announcement_format: match v.get("announcement_format") {
                 None | Some(Value::Null) => None,
-                Some(_) if lookup.is_some() => None,
+                Some(_) if lookup.is_some() || release.is_some() => None,
                 Some(v) => Delimited::from_json(v)?,
             },
             announcement_lookup: lookup,
+            announcement_release: release,
             magnet_template: match v.get("magnet_template") {
                 None | Some(Value::Null) => None,
                 Some(v) => Some(
@@ -367,6 +383,9 @@ impl Source {
         if let Some(lookup) = &self.announcement_lookup {
             v.insert("announcement_format", lookup.configuration());
         }
+        if let Some(release) = &self.announcement_release {
+            v.insert("announcement_format", release.configuration());
+        }
         digest(crate::json::stringify(&v).as_bytes())
     }
     pub fn public_json(&self) -> Value {
@@ -382,10 +401,15 @@ impl Source {
                 "delimited"
             } else if self.announcement_lookup.is_some() {
                 "bracketed"
+            } else if self.announcement_release.is_some() {
+                "release"
             } else {
                 "json"
             },
         );
+        if let Some(release) = &self.announcement_release {
+            v.insert("indexer", release.indexer.clone());
+        }
         v.insert(
             "authentication",
             if self.sasl.is_some() {
@@ -411,6 +435,9 @@ impl Source {
         if let Some(lookup) = &self.announcement_lookup {
             return lookup.payload(line);
         }
+        if let Some(release) = &self.announcement_release {
+            return Ok(release.payload(line));
+        }
         match &self.announcement_format {
             Some(format) => format.payload(line),
             None => Ok(line.strip_prefix("MYNOU ").map(str::to_owned)),
@@ -419,6 +446,9 @@ impl Source {
     pub(crate) fn decode_payload(&self, payload: &str) -> Result<Announcement> {
         if self.announcement_lookup.is_some() {
             return Err("IRC: this source announces candidates that require a lookup".into());
+        }
+        if self.announcement_release.is_some() {
+            return Err("IRC: this source announces releases for an indexer's feed".into());
         }
         match &self.announcement_format {
             Some(format) => format.decode(payload),
@@ -547,6 +577,9 @@ impl Settings {
                     return Err("IRC: duplicate rule or unknown source/profile".into());
                 }
                 let source = settings.source(&r.source)?;
+                if source.announcement_release.is_some() {
+                    return Err("IRC: a source that announces releases takes no rules".into());
+                }
                 if matches!(r.action.as_str(), "grab" | "request") && !source.can_acquire() {
                     return Err(
                         "IRC: acquisition rules require a magnet template or a lookup".into(),
