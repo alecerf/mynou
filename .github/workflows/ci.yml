@@ -115,10 +115,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust 1.99.1
+      - name: Install Rust 1.100.1
         run: |
-          rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
-          rustup default 1.99.1
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.100.1
       - name: Restore incremental build state from trunk
         # Only test-cache.yml, on trunk, saves this cache. Cargo still checks
         # every input and rebuilds what changed: the cache only makes the
@@ -126,8 +126,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/debug
-          key: rust-1.99.1-${{ runner.arch }}-debug0-v4-${{ github.sha }}
-          restore-keys: rust-1.99.1-${{ runner.arch }}-debug0-v4-
+          key: rust-1.100.1-${{ runner.arch }}-debug0-v4-${{ github.sha }}
+          restore-keys: rust-1.100.1-${{ runner.arch }}-debug0-v4-
       - name: Verify the dependency graph
         id: metadata
         run: |
@@ -212,10 +212,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust 1.99.1 and target
+      - name: Install Rust 1.100.1 and target
         run: |
-          rustup toolchain install 1.99.1 --profile minimal --target aarch64-apple-darwin
-          rustup default 1.99.1
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-darwin
+          rustup default 1.100.1
       # Always built from scratch: a published binary never comes from a cache.
       # The build runs beside validate, off its critical path.
       - name: Build the release executable
