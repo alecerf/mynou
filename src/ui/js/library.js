@@ -7,6 +7,7 @@ import { data, views, itemsOf, titleOf, emptyOrError, loadedItems, libraryTail, 
 import { openReleases, episodeSearch } from './releases.js';
 import { openJob, libraryState } from './jobs.js';
 import { titleQuality } from './quality.js';
+import { covering, exclusionButton, titleExclusions } from './exclusions.js';
 
 // Library: films, followed series and their episodes.
 
@@ -256,14 +257,31 @@ function openShow(show) {
   const side = h('div', {},
     sheetPoster(title, tone, artFor({ ...request, kind: 'series' }), Number(request.year) ? String(request.year) : ''),
     h('div', { class: 'sheet-sidebar-info' }, h('span', { class: 'chip', dataset: { tone: stateTone } }, icon(stateTone === 'bad' ? 'alert' : 'check'), stateText)));
+  const actions = h('div', { class: 'sheet-actions' }, h('button', { type: 'button', class: 'primary', onclick: () => tabs.show('episodes') }, icon('library'), 'Explore the episodes'));
   openDetail({ title, tone, side, crumb: ['Your collection', 'Series'], eyebrow: 'Series' },
     h('p', { class: 'detail-sub' }, [Number(request.year) ? request.year : null, total ? `${owned} of ${total} episodes` : `${owned} ${owned === 1 ? 'episode' : 'episodes'}`].filter(Boolean).join(' · ')),
     series?.last_error ? h('p', { class: 'sheet-status', dataset: { tone: 'bad' } }, series.last_error) : null,
-    h('div', { class: 'sheet-actions' }, h('button', { type: 'button', class: 'primary', onclick: () => tabs.show('episodes') }, icon('library'), 'Explore the episodes')),
+    actions,
     tabs);
-  if (!series) return;
+  // The series, a season or an episode can be excluded: Mynou then never fetches it.
+  const tmdb = request.tmdb_id;
+  const exclusions = () => (tmdb != null ? titleExclusions('series', tmdb).catch(() => null) : Promise.resolve(null));
+  let record = null;
+  let shown = null;   // the season on screen
+  const refresh = async () => {
+    const rows = await exclusions();
+    placeSeriesButton(rows);
+    if (record) paintEpisodes(rows);
+  };
+  const placeSeriesButton = (rows) => {
+    actions.querySelector('[data-exclusion]')?.remove();
+    if (tmdb == null) return;
+    const button = exclusionButton({ kind: 'series', tmdb_id: tmdb, title, year: request.year }, rows, refresh);
+    button.dataset.exclusion = '';
+    actions.append(button);
+  };
   // Every catalog episode, season by season, with what Mynou holds for it.
-  link.call('GET', `/api/series/${encodeURIComponent(series.id)}`).then((record) => {
+  const paintEpisodes = (rows) => {
     const jobs = new Map(jobsLoaded().filter((j) => j.request?.kind === 'episode' && j.state !== 'cancelled'
       && String(j.request?.tmdb_id) === String(request.tmdb_id)).map((j) => [episodeCode(j.request), j]));
     const today = new Date().toISOString().slice(0, 10);
@@ -273,23 +291,36 @@ function openShow(show) {
       seasons.get(episode.season).push(episode);
     }
     if (!seasons.size) { episodes.replaceChildren(h('p', { class: 'muted' }, 'The catalog lists no episode yet.')); return; }
-    const last = [...seasons.keys()].filter((n) => n > 0).at(-1) ?? [...seasons.keys()][0];
+    if (!seasons.has(shown)) shown = [...seasons.keys()].filter((n) => n > 0).at(-1) ?? [...seasons.keys()][0];
     const picker = h('div', { class: 'segmented season-picker', role: 'group', 'aria-label': 'Season' });
+    const seasonButton = h('span', { class: 'season-exclusion' });
+    const placeSeasonButton = () => {
+      seasonButton.replaceChildren(tmdb == null ? '' : exclusionButton({ kind: 'season', tmdb_id: tmdb, season: shown, title, year: request.year }, rows, refresh));
+    };
     const panels = [...seasons].map(([number, list]) => {
       const have = list.filter((e) => imported.has(episodeCode(e))).length;
-      picker.append(h('button', { type: 'button', 'aria-pressed': String(number === last), dataset: { season: String(number) } },
+      picker.append(h('button', { type: 'button', 'aria-pressed': String(number === shown), dataset: { season: String(number) } },
         number ? `Season ${number}` : 'Specials', h('small', {}, `${have}/${list.length}`)));
-      return h('ol', { class: 'activity-list', hidden: number !== last, dataset: { season: String(number) } }, list.map((episode) =>
-        episodeRow(series, episode, imported.get(episodeCode(episode)), jobs.get(episodeCode(episode)), today, back)));
+      return h('ol', { class: 'activity-list', hidden: number !== shown, dataset: { season: String(number) } }, list.map((episode) =>
+        episodeRow(series, episode, imported.get(episodeCode(episode)), jobs.get(episodeCode(episode)), today, back, rows, refresh)));
     });
     picker.addEventListener('click', (event) => {
       const button = event.target.closest('button');
       if (!button) return;
+      shown = Number(button.dataset.season);
       for (const b of picker.children) b.setAttribute('aria-pressed', String(b === button));
       for (const panel of panels) panel.hidden = panel.dataset.season !== button.dataset.season;
+      placeSeasonButton();
     });
-    episodes.replaceChildren(h('div', { class: 'season-toolbar' }, picker), ...panels);
+    placeSeasonButton();
+    episodes.replaceChildren(h('div', { class: 'season-toolbar' }, picker, seasonButton), ...panels);
     Motion.arrive(panels.filter((p) => !p.hidden).flatMap((p) => [...p.children]));
+  };
+  exclusions().then(placeSeriesButton);
+  if (!series) return;
+  Promise.all([link.call('GET', `/api/series/${encodeURIComponent(series.id)}`), exclusions()]).then(([found, rows]) => {
+    record = found;
+    paintEpisodes(rows);
   }).catch((error) => episodes.replaceChildren(h('p', { class: 'error' }, error.message)));
 }
 
@@ -308,14 +339,19 @@ function importedList(show, back) {
   }));
 }
 
-/** One catalog episode: imported, on its way, missing or not aired, with a manual search when it is not imported. */
-function episodeRow(series, episode, item, job, today, back) {
+/** One catalog episode: imported, on its way, excluded, missing or not aired,
+    with a manual search when it is not imported, and a way to exclude it. */
+function episodeRow(series, episode, item, job, today, back, rows, changed) {
   const code = episodeCode(episode);
   const aired = episode.air_date && episode.air_date <= today;
+  const tmdb = series.request?.tmdb_id;
+  const scope = { kind: 'episode', tmdb_id: tmdb, season: episode.season, episode: episode.episode, title: series.request?.title, year: series.request?.year };
+  const excluded = tmdb != null && covering(rows, scope);
   let state;
   let tone;
   let mark;
-  if (item) { [state, tone] = libraryState(item); state ||= 'In your library'; mark = tone === 'bad' ? 'alert' : 'check'; }
+  if (item) { [state, tone] = libraryState(item); state ||= 'In your library'; mark = tone === 'bad' ? 'alert' : 'check'; if (excluded) state += ' · Excluded'; }
+  else if (excluded) { state = job ? `Excluded · ${label('job', job.state)}` : 'Excluded: never fetched'; tone = ''; mark = 'block'; }
   else if (job) {
     state = job.state === 'wanted' ? `${label('job', job.state)} · ${wantedNote(job)}`
       : job.last_error ? `${label('job', job.state)} · ${job.last_error}` : label('job', job.state);
@@ -330,8 +366,10 @@ function episodeRow(series, episode, item, job, today, back) {
     h(open ? 'button' : 'div', { type: open ? 'button' : undefined, class: 'open', onclick: open ?? undefined },
       h('span', { class: 'title' }, `${code} · ${episode.title ?? ''}`),
       h('span', { class: 'sub', dataset: { tone: tone === 'bad' ? 'bad' : '' } }, sub)),
-    item ? quality(qualityOf(item.release?.title))
-      : aired ? h('button', { type: 'button', class: 'icon-button', title: 'Choose a release', 'aria-label': `Choose a release for ${code}`,
-        onclick: () => openReleases(`${series.request?.title ?? ''} ${code}`, episodeSearch(series.id, episode.season, episode.episode), { label: 'All episodes', run: back }) },
-      icon('search')) : null);
+    h('div', { class: 'buttons' },
+      item ? quality(qualityOf(item.release?.title))
+        : aired && !excluded ? h('button', { type: 'button', class: 'icon-button', title: 'Choose a release', 'aria-label': `Choose a release for ${code}`,
+          onclick: () => openReleases(`${series.request?.title ?? ''} ${code}`, episodeSearch(series.id, episode.season, episode.episode), { label: 'All episodes', run: back }) },
+        icon('search')) : null,
+      tmdb != null ? exclusionButton(scope, rows, changed, { compact: true }) : null));
 }

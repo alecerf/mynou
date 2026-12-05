@@ -44,6 +44,7 @@ const MODULES: &[(&str, &str)] = modules![
     "components",
     "dashboard",
     "dom",
+    "exclusions",
     "format",
     "jobs",
     "library",

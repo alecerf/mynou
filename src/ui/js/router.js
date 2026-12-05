@@ -17,6 +17,8 @@ export const VIEWS = [
 const REQUEST_VIEW = ['requests', 'New request'];
 // Disk space is reached from the library and the transfers, and from the search.
 export const STORAGE_VIEW = ['storage', 'Storage'];
+// What Mynou never fetches is reached from the library.
+const EXCLUSIONS_VIEW = ['exclusions', 'Exclusions'];
 // The service's log sits at the foot of the sidebar, above the settings, and in the phone's bottom bar.
 export const LOGS_VIEW = ['logs', 'Logs'];
 
@@ -53,7 +55,7 @@ function show(hash) {
   Motion.enter(moved ? $(`#view-${name}`) : views[name].page?.() ?? $(`#view-${name}`), moved && index(name) < index(from));
 }
 // Every view in the order it is reached, for titles and the direction of a move.
-const ORDER = [...VIEWS.slice(0, -1), REQUEST_VIEW, STORAGE_VIEW, LOGS_VIEW, VIEWS.at(-1)];
+const ORDER = [...VIEWS.slice(0, -1), REQUEST_VIEW, STORAGE_VIEW, EXCLUSIONS_VIEW, LOGS_VIEW, VIEWS.at(-1)];
 
 // Safari keeps a plain-HTTP page of another machine in an Enhanced Security
 // process, and loads the whole page again in a new process for every fragment

@@ -6,6 +6,7 @@ import { views, itemsOf, loadedItems, jobsLoaded, libraryTail, seriesTail } from
 import { createMediaCard, paintCover, coverTone } from './library.js';
 import { openReleases, requestSearch } from './releases.js';
 import { profilePicker, pickedProfile, remember, savedProfiles, bindTitle } from './quality.js';
+import { covering, exclusionButton, titleExclusions } from './exclusions.js';
 
 // New request: find the title on TMDB, then add the film or follow the series.
 // Mynou then searches the indexers by itself; a release can also be chosen by hand.
@@ -106,6 +107,9 @@ function titleCard(title) {
   return card;
 }
 
+/** A catalog title as an exclusion names it. */
+const scopeOf = (title) => ({ kind: title.kind === 'series' ? 'series' : 'movie', tmdb_id: title.tmdb_id, title: title.title, year: title.year });
+
 function markCard(card) {
   // The grid may hold a loading skeleton between two searches: only results are marked.
   const state = $('.media-state', card);
@@ -113,6 +117,17 @@ function markCard(card) {
   const status = card._title && known(card._title);
   state.hidden = !status;
   if (status) { state.textContent = status[0]; state.dataset.tone = status[1]; }
+  // An excluded title says so: Mynou never fetches it, whoever asks.
+  const title = card._title;
+  if (title?.tmdb_id == null) return;
+  const scope = scopeOf(title);
+  titleExclusions(scope.kind, scope.tmdb_id).then((rows) => {
+    // A card reused for another title meanwhile keeps its own state.
+    if (card._title !== title || !covering(rows, scope)) return;
+    state.textContent = 'Excluded';
+    state.dataset.tone = 'warn';
+    state.hidden = false;
+  }, () => {});
 }
 
 /** The sheet of one title: its poster, synopsis and what can be done with it. */
@@ -170,6 +185,30 @@ async function openTitle(title) {
     note.textContent = 'Mynou downloads each episode once it has aired. Pick a release for one episode from its series in the Library.';
   } else {
     actions.append(h('a', { class: 'secondary', href: '#library', onclick: () => $('#detail').close() }, icon('library'), 'Open the library'));
+  }
+  // Excluding the title, or lifting its exclusion, from its sheet.
+  if (title.tmdb_id != null) {
+    const scope = scopeOf(title);
+    const before = note.textContent;
+    const read = () => titleExclusions(scope.kind, scope.tmdb_id).catch(() => null);
+    const place = (rows) => {
+      actions.querySelector('[data-exclusion]')?.remove();
+      const button = exclusionButton(scope, rows, async () => {
+        place(await read());
+        for (const card of $('#catalog-out').children) markCard(card);
+      });
+      button.dataset.exclusion = '';
+      actions.append(button);
+      if (covering(rows, scope)) {
+        mark(['Excluded', 'warn']);
+        note.textContent = 'Excluded: Mynou never fetches it, whoever asks. Lift the exclusion to add it.';
+      } else {
+        const current = known(title);
+        if (current) mark(current); else state.hidden = true;
+        note.textContent = before;
+      }
+    };
+    read().then(place);
   }
   openDetail({
     title: title.title, tone: coverTone(title.title), crumb: ['New request', film ? 'Film' : 'Series'], eyebrow: film ? 'Film' : 'Series',
