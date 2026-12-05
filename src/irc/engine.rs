@@ -108,6 +108,12 @@ impl Engine {
         let Some(body) = source.wire_payload(text)? else {
             return Ok(None);
         };
+        if source.announcement_release.is_some() {
+            let mut v = Value::object();
+            v.insert("source_id", source.id.clone());
+            v.insert("outcome", self.irc_announce_release(source, &body)?);
+            return Ok(Some(v));
+        }
         if let Some(candidate) = source.lookup_candidate(&body)? {
             return self.irc_queue_candidate(source, candidate).map(Some);
         }

@@ -763,6 +763,17 @@ pub fn from_json(v: &Value, base: &Path) -> Result<Config> {
             return Err("IRC: lookup_indexer must name a Torznab indexer, or a JSON indexer whose mapping has details, tmdb_id and info_hash, with that id".into());
         }
     }
+    for release in irc
+        .sources
+        .iter()
+        .filter_map(|s| s.announcement_release.as_ref())
+    {
+        if !sources.iter().any(|s| {
+            s.options.id.as_deref() == Some(&release.indexer) && s.options.watch.enabled
+        }) {
+            return Err("IRC: a release format needs a watched indexer with that id".into());
+        }
+    }
     Ok(Config {
         store_dir: store_dir(&base),
         data_dir: base.clone(),

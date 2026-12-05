@@ -139,6 +139,9 @@ pub enum Event {
     Join,
     Joined,
     Announcement(String),
+    /// A channel message from the sender's nickname under another user or
+    /// host: nothing is read from it, but its prefix shows a moved announcer.
+    Stranger(String),
 }
 pub struct Protocol {
     source: super::Source,
@@ -271,8 +274,21 @@ impl Protocol {
                     .wire_payload(&m.params[1])?
                     .map_or(Event::Ignore, Event::Announcement))
             }
+            "NOTICE" | "PRIVMSG"
+                if self.joined
+                    && m.params.len() == 2
+                    && m.params[0].eq_ignore_ascii_case(&self.source.channel)
+                    && m.prefix.as_deref().is_some_and(|p| self.namesake(p)) =>
+            {
+                Ok(Event::Stranger(m.prefix.clone().unwrap_or_default()))
+            }
             _ => Ok(Event::Ignore),
         }
+    }
+    /// Another prefix with the configured sender's nickname.
+    fn namesake(&self, prefix: &str) -> bool {
+        let nick = |p: &str| p.split_once('!').map(|(n, _)| n.to_ascii_lowercase());
+        prefix != self.source.sender && nick(prefix) == nick(&self.source.sender)
     }
     fn own_sender(&self, m: &Message) -> bool {
         m.prefix
