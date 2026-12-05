@@ -1,8 +1,9 @@
 //! Announcements that name a release and where to download it. A declarative
 //! pattern reads the line, and a URL template whose host the configuration
-//! fixes builds the download link, completed by an optional secret. The release
-//! then joins the feed watch of the indexer the source names, as if that feed
-//! had listed it: the same wanted titles, upgrades and profiles decide.
+//! fixes builds the download link from the line's fields and saved secrets.
+//! The release then joins the feed watch of the indexer the source names, as
+//! if that feed had listed it: the same wanted titles, upgrades and profiles
+//! decide. Nothing here knows a tracker: every format comes from settings.
 use super::{Source, format::formatting};
 use crate::{
     Result,
@@ -16,15 +17,14 @@ const MAX_PATTERN: usize = 512;
 const MAX_TEMPLATE: usize = 1024;
 const MAX_FIELDS: usize = 16;
 const MAX_CATEGORIES: usize = 32;
+const MAX_SECRETS: usize = 4;
 const MAX_TITLE: usize = 512;
 /// The longest field or secret a download link takes.
 const MAX_VALUE: usize = 256;
-/// The template placeholder the secret fills.
-const SECRET: &str = "secret";
 const PATTERN: &str = "IRC: invalid release pattern ({title} once, text between fields)";
-const TEMPLATE: &str = "IRC: invalid download_url (https, fixed host, pattern fields, {secret})";
-/// Error before connecting when the download link's secret is not saved.
-pub(crate) const CREDENTIAL: &str = "IRC: the download link's secret is unavailable or invalid";
+const TEMPLATE: &str = "IRC: invalid download_url (https, fixed host, fields and secrets)";
+/// Error before connecting when a secret of the download link is not saved.
+pub(crate) const CREDENTIAL: &str = "IRC: a secret of the download link is unavailable or invalid";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Part {
@@ -41,7 +41,8 @@ pub struct Format {
     pattern: String,
     parts: Vec<Part>,
     download_url: String,
-    secret_env: Option<String>,
+    /// Each template placeholder a secret fills, with the secret's name.
+    secrets: BTreeMap<String, String>,
     categories: Vec<String>,
 }
 
@@ -63,7 +64,7 @@ fn parts(pattern: &str) -> Result<Vec<Part>> {
             }
             if name == "*" {
                 parts.push(Part::Field(None));
-            } else if field_name(name) && name != SECRET && names.insert(name) {
+            } else if field_name(name) && names.insert(name) {
                 parts.push(Part::Field(Some(name.to_owned())));
             } else {
                 return Err(PATTERN.into());
@@ -140,15 +141,9 @@ fn render(template: &str, value: &dyn Fn(&str) -> Option<String>) -> Option<Stri
     Some(out)
 }
 
-/// A value every placeholder accepts, to check what a template builds.
-fn sample(name: &str) -> Option<String> {
-    Some(if name == SECRET { "key" } else { "1" }.to_owned())
-}
-
 /// An HTTPS link (HTTP only to a loopback IP) whose scheme and host are fixed:
-/// placeholders name fields of the pattern, and `{secret}` appears once
-/// exactly when a secret is configured.
-fn template(url: &str, names: &BTreeSet<&str>, secret: bool) -> Result<()> {
+/// placeholders name fields of the pattern or secrets, and every secret is used.
+fn template(url: &str, fields: &BTreeSet<&str>, secrets: &BTreeSet<&str>) -> Result<()> {
     if url.len() > MAX_TEMPLATE || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(TEMPLATE.into());
     }
@@ -160,23 +155,21 @@ fn template(url: &str, names: &BTreeSet<&str>, secret: bool) -> Result<()> {
     if after[..host].contains(['{', '}']) {
         return Err(TEMPLATE.into());
     }
-    let mut secrets = 0;
+    let mut used = BTreeSet::new();
     let mut rest = &after[host..];
     while let Some(start) = rest.find('{') {
         let (name, tail) = rest[start + 1..].split_once('}').ok_or(TEMPLATE)?;
-        if rest[..start].contains('}') || name.contains('{') {
+        let known = fields.contains(name) || secrets.contains(name);
+        if rest[..start].contains('}') || !known {
             return Err(TEMPLATE.into());
         }
-        if name == SECRET {
-            secrets += 1;
-        } else if !names.contains(name) {
-            return Err(TEMPLATE.into());
-        }
+        used.insert(name);
         rest = tail;
     }
-    if rest.contains('}') || secrets != usize::from(secret) {
+    if rest.contains('}') || secrets.iter().any(|name| !used.contains(name)) {
         return Err(TEMPLATE.into());
     }
+    let sample = |_: &str| Some("1".to_owned());
     let example = render(url, &sample).ok_or(TEMPLATE)?;
     let parsed = crate::net::parse_url(&example).map_err(|_| TEMPLATE)?;
     let loopback = parsed
@@ -274,14 +267,13 @@ impl Format {
                 "indexer",
                 "pattern",
                 "download_url",
-                "secret_env",
+                "secrets",
                 "categories",
             ],
         )?;
         let indexer = super::text(v, "indexer")?;
         let pattern = super::text(v, "pattern")?;
         let download_url = super::text(v, "download_url")?;
-        let secret_env = super::variable(v, "secret_env")?;
         if !super::valid_id(&indexer) {
             return Err("IRC: a release format names its indexer by its stable id".into());
         }
@@ -299,7 +291,25 @@ impl Format {
                 _ => None,
             })
             .collect();
-        template(&download_url, &names, secret_env.is_some())?;
+        let mut secrets = BTreeMap::new();
+        if let Some(map) = v.get("secrets") {
+            let keys = map
+                .as_object()
+                .filter(|m| (1..=MAX_SECRETS).contains(&m.len()))
+                .ok_or("IRC: release secrets map 1 to 4 placeholders to secret names")?
+                .keys();
+            for key in keys {
+                let name = key
+                    .strip_suffix("_env")
+                    .filter(|name| field_name(name) && !names.contains(name))
+                    .ok_or("IRC: a secret placeholder is a new lowercase name, then _env")?;
+                let variable = super::variable(map, key)?;
+                let variable = variable.ok_or("IRC: a release secret needs a name")?;
+                secrets.insert(name.to_owned(), variable);
+            }
+        }
+        let placeholders: BTreeSet<&str> = secrets.keys().map(String::as_str).collect();
+        template(&download_url, &names, &placeholders)?;
         let mut categories = Vec::new();
         if let Some(list) = v.get("categories") {
             let list = list
@@ -326,7 +336,7 @@ impl Format {
             pattern,
             parts,
             download_url,
-            secret_env,
+            secrets,
             categories,
         })
     }
@@ -336,8 +346,12 @@ impl Format {
         v.insert("indexer", self.indexer.clone());
         v.insert("pattern", self.pattern.clone());
         v.insert("download_url", self.download_url.clone());
-        if let Some(name) = &self.secret_env {
-            v.insert("secret_env", name.clone());
+        if !self.secrets.is_empty() {
+            let mut map = Value::object();
+            for (name, variable) in &self.secrets {
+                map.insert(format!("{name}_env"), variable.clone());
+            }
+            v.insert("secrets", map);
         }
         if !self.categories.is_empty() {
             let list = self.categories.iter().cloned().map(Value::from).collect();
@@ -385,30 +399,24 @@ impl Format {
         let followed = |k: &String| k.eq_ignore_ascii_case(category);
         self.categories.iter().any(followed)
     }
-    fn secret(&self) -> Result<Option<String>> {
-        let Some(name) = &self.secret_env else {
-            return Ok(None);
-        };
-        match crate::config::secret(name) {
-            Ok(value) if plain(&value) => Ok(Some(value)),
-            _ => Err(CREDENTIAL.into()),
+    /// The saved secrets the download link takes, by placeholder.
+    fn secret_values(&self) -> Result<BTreeMap<&str, String>> {
+        let mut values = BTreeMap::new();
+        for (name, variable) in &self.secrets {
+            let value = crate::config::secret(variable).ok().filter(|v| plain(v));
+            values.insert(name.as_str(), value.ok_or(CREDENTIAL)?);
         }
+        Ok(values)
     }
-    /// Fails before connecting when the secret of the download link is missing.
+    /// Fails before connecting when a secret of the download link is missing.
     pub(crate) fn credential(&self) -> Result<()> {
-        self.secret().map(|_| ())
+        self.secret_values().map(|_| ())
     }
     /// The release as a feed entry of the indexer. Its link may hold the
     /// secret, so it goes only where feed links go: never to a report.
     fn entry(&self, a: &Announced) -> Result<FeedEntry> {
-        let secret = self.secret()?;
-        let value = |name: &str| {
-            if name == SECRET {
-                secret.clone()
-            } else {
-                a.fields.get(name).cloned()
-            }
-        };
+        let secrets = self.secret_values()?;
+        let value = |name: &str| secrets.get(name).or_else(|| a.fields.get(name)).cloned();
         let Some(url) = render(&self.download_url, &value) else {
             return Err("IRC: an announced field cannot go in the download link".into());
         };
@@ -433,12 +441,12 @@ impl Format {
 
 /// Why a source with a release format failed, for its health.
 pub(crate) fn failure(source: &Source, error: &str) -> Option<(&'static str, String)> {
-    let name = source.announcement_release.as_ref()?.secret_env.as_ref()?;
+    let format = source.announcement_release.as_ref()?;
+    let names: Vec<&str> = format.secrets.values().map(String::as_str).collect();
+    let names = names.join(", ");
     (error == CREDENTIAL).then(|| {
-        (
-            "download_secret_unavailable",
-            format!("the secret {name} that completes download links is not saved"),
-        )
+        let detail = format!("save {names} for download links: letters, digits, -._~");
+        ("download_secret_unavailable", detail)
     })
 }
 
@@ -486,30 +494,36 @@ pub(crate) fn preview(source: &Source, format: &Format, line: &str) -> Result<Va
 mod tests {
     use super::*;
 
+    /// A made-up announcement format: no tracker writes exactly this.
     const LINE_PATTERN: &str = concat!(
-        "[{*}] [{category}] [{title}] [{*}] [{size}] [{freeleech}%]{*}",
-        " par {*} -> https://tracker.example/torrents/{id}"
+        "New in {category}: {title} ({size}, {freeleech}% off){*}",
+        " https://tracker.example/details/{id}"
     );
-    const DOWNLOAD: &str = "https://tracker.example/torrent/download/{id}.{secret}";
+    const DOWNLOAD: &str = "https://tracker.example/download/{id}?key={key}";
 
-    fn release_format(categories: &[&str], secret: &str) -> Result<Format> {
+    fn release_format(categories: &[&str], variable: &str) -> Result<Format> {
+        let mut secrets = Value::object();
+        secrets.insert("key_env", variable);
         let mut v = Value::object();
         v.insert("type", "release");
         v.insert("indexer", "fixture");
         v.insert("pattern", LINE_PATTERN);
         v.insert("download_url", DOWNLOAD);
-        v.insert("secret_env", secret);
+        v.insert("secrets", secrets);
         if !categories.is_empty() {
             let list = categories.iter().map(|c| Value::from(*c)).collect();
             v.insert("categories", Value::Array(list));
         }
         Format::from_json(&v)
     }
+    fn set(names: &[&'static str]) -> BTreeSet<&'static str> {
+        names.iter().copied().collect()
+    }
 
     #[test]
     fn the_pattern_reads_each_field_up_to_the_text_after_it() {
         let f = release_format(&["Films", "Series"], "MYNOU_TEST_SECRET_A").unwrap();
-        let line = "[NEW] [Series] [Some.Show.S01E02.1080p.WEB.H264-GRP] [WEB-DL] [487.27 MiB] [0%] [pre 0h 1m 52s] par someone -> https://tracker.example/torrents/12345";
+        let line = "New in Series: Some.Show.S01E02.1080p.WEB.H264-GRP (487.27 MiB, 0% off) shared by someone https://tracker.example/details/12345";
         let a = f.read(line).unwrap();
         assert_eq!(a.title, "Some.Show.S01E02.1080p.WEB.H264-GRP");
         assert_eq!(a.category.as_deref(), Some("Series"));
@@ -517,20 +531,20 @@ mod tests {
         assert_eq!(a.freeleech, Some(false));
         assert_eq!(a.fields.get("id").map(String::as_str), Some("12345"));
         assert!(f.follows(&a));
-        // The skipped group may be absent, and formatting codes go first.
-        let short = " \u{2}[EXCLUSiVE]\u{2} [films] [Some.Movie.2024.MULTi.2160p.WEB-GRP] [WEB] [71.16 GiB] [100%] par x -> https://tracker.example/torrents/7";
+        // The skipped text may be absent, and formatting codes go first.
+        let short = " \u{2}New in\u{2} films: Some.Movie.2024.MULTi.2160p.WEB-GRP (71.16 GiB, 100% off) https://tracker.example/details/7";
         let b = f.read(&f.payload(short).unwrap()).unwrap();
         assert_eq!(b.freeleech, Some(true));
         assert_eq!(b.size, Some(76_407_468_196));
         assert!(f.follows(&b));
-        let other = "[NEW] [Jeux] [Some.Game-GRP] [ISO] [1 GiB] [0%] par x -> https://tracker.example/torrents/8";
+        let other = "New in Games: Some.Game-GRP (1 GiB, 0% off) https://tracker.example/details/8";
         assert!(!f.follows(&f.read(other).unwrap()));
         for unmatched in [
             "Welcome to the announce channel",
-            "[NEW] [Series] [Name] [WEB] [1 GiB] [0%] par x -> https://elsewhere.example/torrents/8",
-            "[NEW] [Series] [] [WEB] [1 GiB] [0%] par x -> https://tracker.example/torrents/8",
-            "[NEW] [Series] [Name] [WEB] [1 GiB] [0%] par x -> https://tracker.example/torrents/",
-            "[NEW] [Series] [https://x.example/a] [WEB] [1 GiB] [0%] par x -> https://tracker.example/torrents/8",
+            "New in Series: Name (1 GiB, 0% off) https://elsewhere.example/details/8",
+            "New in Series:  (1 GiB, 0% off) https://tracker.example/details/8",
+            "New in Series: Name (1 GiB, 0% off) https://tracker.example/details/",
+            "New in Series: https://x.example/a (1 GiB, 0% off) https://tracker.example/details/8",
         ] {
             assert!(f.read(unmatched).is_none(), "{unmatched}");
         }
@@ -539,44 +553,47 @@ mod tests {
     #[test]
     fn links_keep_their_host_and_take_only_plain_values() {
         let f = release_format(&[], "MYNOU_TEST_SECRET_A").unwrap();
-        let line = "[NEW] [Films] [Some.Movie.2024.1080p-GRP] [WEB] [2 GB] [0%] par x -> https://tracker.example/torrents/42";
+        let line = "New in Films: Some.Movie.2024.1080p-GRP (2 GB, 0% off) https://tracker.example/details/42";
         let a = f.read(line).unwrap();
         assert_eq!(a.size, Some(2_000_000_000));
         let entry = f.entry(&a).unwrap();
         assert_eq!(
             entry.release.url,
-            "https://tracker.example/torrent/download/42.mynou-test-secret-a"
+            "https://tracker.example/download/42?key=mynou-test-secret-a"
         );
         assert_eq!((entry.release.seeders, entry.release.size), (1, a.size));
         assert_eq!(entry.id.len(), 32);
         // A field that would need escaping never reaches a link.
-        let odd = line.replace("/torrents/42", "/torrents/4/../2");
+        let odd = line.replace("/details/42", "/details/4/../2");
         assert!(f.entry(&f.read(&odd).unwrap()).is_err());
-        let names = BTreeSet::from(["id", "title"]);
+        let fields = set(&["id", "title"]);
+        let secrets = set(&["key"]);
         for bad in [
-            "http://tracker.example/{id}.{secret}",
-            "https://{id}.example/{secret}",
+            "http://tracker.example/{id}.{key}",
+            "https://{id}.example/{key}",
             "https://tracker.example/{id}",
-            "https://tracker.example/{id}.{secret}.{secret}",
-            "https://tracker.example/{unknown}.{secret}",
-            "https://tracker.example/{title{id}}.{secret}",
-            "https://tracker.example/{id}}.{secret}",
-            "ftp://tracker.example/{id}.{secret}",
-            "https://tracker.example/a b/{id}.{secret}",
-            "https://user@tracker.example/{id}.{secret}",
+            "https://tracker.example/{unknown}.{key}",
+            "https://tracker.example/{title{id}}.{key}",
+            "https://tracker.example/{id}}.{key}",
+            "ftp://tracker.example/{id}.{key}",
+            "https://tracker.example/a b/{id}.{key}",
+            "https://user@tracker.example/{id}.{key}",
             "https://tracker.example",
         ] {
-            assert!(template(bad, &names, true).is_err(), "{bad}");
+            assert!(template(bad, &fields, &secrets).is_err(), "{bad}");
         }
-        assert!(template("http://127.0.0.1:9/{id}", &names, false).is_ok());
-        assert!(template("https://tracker.example/dl/{id}?key={secret}", &names, true).is_ok());
+        let both = set(&["uid", "key"]);
+        let link = "https://tracker.example/dl/{id}?uid={uid}&key={key}";
+        assert!(template(link, &fields, &both).is_ok());
+        let (loopback, none) = ("http://127.0.0.1:9/{id}", set(&[]));
+        assert!(template(loopback, &fields, &none).is_ok());
     }
 
     #[test]
     fn a_missing_secret_explains_itself_before_any_link() {
         let f = release_format(&[], "MYNOU_TEST_RELEASE_ABSENT").unwrap();
         assert_eq!(f.credential(), Err(CREDENTIAL.to_owned()));
-        let line = "[NEW] [Films] [Some.Movie.2024.1080p-GRP] [WEB] [2 GB] [0%] par x -> https://tracker.example/torrents/42";
+        let line = "New in Films: Some.Movie.2024.1080p-GRP (2 GB, 0% off) https://tracker.example/details/42";
         assert!(f.entry(&f.read(line).unwrap()).is_err());
         let present = release_format(&[], "MYNOU_TEST_SECRET_A").unwrap();
         assert!(present.credential().is_ok());
@@ -589,7 +606,6 @@ mod tests {
             "{title}{id}",
             "{title} {title}",
             "{title} {Bad}",
-            "{title} {secret}",
             "{title} {id",
             "{title} id}",
         ] {
@@ -601,10 +617,14 @@ mod tests {
             .unwrap()
             .configuration();
         assert_eq!(Format::from_json(&v).unwrap().pattern, LINE_PATTERN);
-        v.insert(
-            "pattern",
-            " {title} -> https://tracker.example/torrents/{id}",
-        );
+        // A secret cannot hide a field of the same name.
+        let mut clash = Value::object();
+        clash.insert("id_env", "MYNOU_TEST_SECRET_A");
+        clash.insert("key_env", "MYNOU_TEST_SECRET_A");
+        let mut both = v.clone();
+        both.insert("secrets", clash);
+        assert!(Format::from_json(&both).is_err());
+        v.insert("pattern", " {title} https://tracker.example/details/{id}");
         assert!(Format::from_json(&v).is_err());
         v.insert("pattern", "{title} {id}");
         v.insert("categories", Value::Array(vec![Value::from("Films")]));

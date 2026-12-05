@@ -21,11 +21,12 @@ use std::{
     time::Duration,
 };
 
+/// A made-up announcement format: no tracker writes exactly this.
 const PATTERN: &str = concat!(
-    "[{*}] [{category}] [{title}] [{*}] [{size}] [{freeleech}%]{*}",
-    " par {*} -> https://tracker.example/torrents/{id}"
+    "New in {category}: {title} ({size}, {freeleech}% off){*}",
+    " https://tracker.example/details/{id}"
 );
-const DOWNLOAD: &str = "http://127.0.0.1:9/torrent/download/{id}.{secret}";
+const DOWNLOAD: &str = "http://127.0.0.1:9/download/{id}?key={key}";
 /// What `.cargo/config.toml` sets `MYNOU_TEST_SECRET_A` to for tests.
 const KEY: &str = "mynou-test-secret-a";
 
@@ -89,7 +90,9 @@ fn release(categories: &[&str]) -> Value {
     f.insert("indexer", "tracker");
     f.insert("pattern", PATTERN);
     f.insert("download_url", DOWNLOAD);
-    f.insert("secret_env", "MYNOU_TEST_SECRET_A");
+    let mut secrets = Value::object();
+    secrets.insert("key_env", "MYNOU_TEST_SECRET_A");
+    f.insert("secrets", secrets);
     if !categories.is_empty() {
         let list = categories.iter().map(|c| Value::from(*c)).collect();
         f.insert("categories", Value::Array(list));
@@ -159,7 +162,7 @@ fn stored(engine: &Engine, id: &str) -> Job {
 }
 fn line(category: &str, title: &str, id: u64) -> String {
     format!(
-        "[NEW] [{category}] [{title}] [WEB-DL] [4.36 GiB] [0%] [pre 0h 1m 52s] par someone -> https://tracker.example/torrents/{id}"
+        "New in {category}: {title} (4.36 GiB, 0% off) shared by someone https://tracker.example/details/{id}"
     )
 }
 fn announce(engine: &Engine, text: &str) -> String {
@@ -181,7 +184,7 @@ fn flag(v: &Value, key: &str) -> bool {
 }
 fn private(v: &Value) {
     let text = json::stringify(v);
-    for secret in [KEY, "127.0.0.1:9", "torrent/download"] {
+    for secret in [KEY, "127.0.0.1:9", "/download/"] {
         assert!(!text.contains(secret), "A report exposed {secret}");
     }
 }
@@ -197,7 +200,7 @@ fn an_announced_release_routes_like_an_entry_of_the_indexer_feed() {
     assert_eq!(first(&report).get("baseline"), Some(&Value::Bool(true)));
 
     let title = "Fixture.Movie.2024.1080p.WEB-DL";
-    assert_eq!(announce(&engine, &line("Jeux", title, 40)), "ignored");
+    assert_eq!(announce(&engine, &line("Games", title, 40)), "ignored");
     assert_eq!(announce(&engine, "Welcome to the channel"), "unmatched");
     assert_eq!(announce(&engine, &line("films", title, 41)), "queued");
     assert_eq!(announce(&engine, &line("Films", title, 41)), "duplicate");
@@ -210,7 +213,7 @@ fn an_announced_release_routes_like_an_entry_of_the_indexer_feed() {
     assert_eq!(row.get("announced"), Some(&Value::Bool(true)));
     assert_eq!((num(row, "new"), num(row, "routed")), (1, 1));
     let routed = stored(&engine, &job.id);
-    let url = format!("http://127.0.0.1:9/torrent/download/41.{KEY}");
+    let url = format!("http://127.0.0.1:9/download/41?key={KEY}");
     assert_eq!(routed.acquisition_url.as_deref(), Some(url.as_str()));
     let recorded = routed.release.clone().unwrap();
     assert_eq!(recorded.source_id.as_deref(), Some("tracker"));
@@ -299,8 +302,9 @@ fn a_release_format_needs_a_watched_indexer_and_takes_no_rules() {
     assert!(config::from_json(&ruled, &dir.0).is_err());
 
     for host in [
-        "https://{id}.example/{secret}",
-        "http://tracker.example/{id}.{secret}",
+        "https://{id}.example/{key}",
+        "http://tracker.example/{id}?key={key}",
+        "https://tracker.example/{id}",
     ] {
         let mut format = release(&[]);
         format.insert("download_url", host);
@@ -309,37 +313,65 @@ fn a_release_format_needs_a_watched_indexer_and_takes_no_rules() {
     }
 }
 
-#[test]
-fn only_the_exact_sender_announces_and_a_namesake_is_reported() {
-    let dir = Directory::new();
-    let feed = Feed::open();
-    let mut value = configuration(&feed, release(&[]));
-    let Some(Value::Array(sources)) = value.get_mut("irc").unwrap().get_mut("sources") else {
+fn set_sender(value: &mut Value, sender: Value) {
+    let irc = value.get_mut("irc").unwrap();
+    let Some(Value::Array(sources)) = irc.get_mut("sources") else {
         panic!("sources")
     };
-    // RFC 2812 lets a nickname start with an underscore.
-    sources[0].insert("sender", "_announce_!bot@fixture");
+    sources[0].insert("sender", sender);
+}
+fn joined(dir: &Directory, feed: &Feed, sender: Value) -> Protocol {
+    let mut value = configuration(feed, release(&[]));
+    set_sender(&mut value, sender);
     let cfg = config::from_json(&value, &dir.0).unwrap();
     let mut p = Protocol::new(cfg.irc.sources[0].clone());
-    let joined = [
+    for wire in [
         ":server 001 mynou :Hello",
         ":mynou!user@host JOIN :#announces",
-    ];
-    for wire in joined {
+    ] {
         p.receive(&Message::parse(wire).unwrap()).unwrap();
     }
+    p
+}
+fn heard(p: &mut Protocol, prefix: &str) -> Event {
     let text = line("Films", "Fixture.Movie.2024.1080p.WEB-DL", 41);
-    let mut heard = |prefix: &str| {
-        let wire = format!(":{prefix} PRIVMSG #announces :{text}");
-        p.receive(&Message::parse(&wire).unwrap()).unwrap()
-    };
-    assert_eq!(
-        heard("_announce_!bot@fixture"),
-        Event::Announcement(text.clone())
-    );
-    assert_eq!(
-        heard("_ANNOUNCE_!bot@elsewhere"),
-        Event::Stranger("_ANNOUNCE_!bot@elsewhere".into())
-    );
-    assert_eq!(heard("other!bot@fixture"), Event::Ignore);
+    let wire = format!(":{prefix} PRIVMSG #announces :{text}");
+    p.receive(&Message::parse(&wire).unwrap()).unwrap()
+}
+
+#[test]
+fn only_configured_announcers_are_read_and_a_namesake_is_reported() {
+    let dir = Directory::new();
+    let feed = Feed::open();
+    let text = line("Films", "Fixture.Movie.2024.1080p.WEB-DL", 41);
+    let announced = Event::Announcement(text);
+    // RFC 2812 lets a nickname start with an underscore.
+    let mut exact = joined(&dir, &feed, Value::from("_announce_!bot@fixture"));
+    assert_eq!(heard(&mut exact, "_announce_!bot@fixture"), announced);
+    let moved = "_ANNOUNCE_!bot@elsewhere";
+    assert_eq!(heard(&mut exact, moved), Event::Stranger(moved.into()));
+    assert_eq!(heard(&mut exact, "other!bot@fixture"), Event::Ignore);
+
+    // A bare nickname accepts any user and host, and a list names several.
+    let mut any = joined(&dir, &feed, Value::from("_announce_"));
+    assert_eq!(heard(&mut any, moved), announced);
+    assert_eq!(heard(&mut any, "other!bot@fixture"), Event::Ignore);
+    let list = json::parse(r#"["first", "second!bot@fixture"]"#).unwrap();
+    let mut several = joined(&dir, &feed, list);
+    assert_eq!(heard(&mut several, "First!x@y"), announced);
+    assert_eq!(heard(&mut several, "second!bot@fixture"), announced);
+    let other = "second!bot@other";
+    assert_eq!(heard(&mut several, other), Event::Stranger(other.into()));
+
+    for bad in [
+        "[]",
+        r#"["a", "b", "c", "d", "e"]"#,
+        r#"["a", "A"]"#,
+        r#""1bad""#,
+        r#""a!b""#,
+    ] {
+        let mut value = configuration(&feed, release(&[]));
+        set_sender(&mut value, json::parse(bad).unwrap());
+        assert!(config::from_json(&value, &dir.0).is_err(), "{bad}");
+    }
 }

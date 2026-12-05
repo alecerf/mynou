@@ -27,6 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_SOURCES: usize = 8;
 pub const MAX_RULES: usize = 64;
+/// Announcers one source accepts.
+pub const MAX_SENDERS: usize = 4;
 pub fn valid_id(s: &str) -> bool {
     crate::requesters::valid_id(s)
 }
@@ -169,6 +171,41 @@ fn nickname(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || special(b))
 }
+/// `nick!user@host`, or a bare nickname that any user and host may use.
+fn valid_sender(s: &str) -> bool {
+    let Some((nick, rest)) = s.split_once('!') else {
+        return nickname(s);
+    };
+    let Some((user, host)) = rest.split_once('@') else {
+        return false;
+    };
+    s.len() <= 128
+        && nickname(nick)
+        && !user.is_empty()
+        && !host.is_empty()
+        && user
+            .bytes()
+            .chain(host.bytes())
+            .all(|b| b.is_ascii_alphanumeric() || b"._-~:/".contains(&b))
+}
+/// One announcer, or a list of them.
+fn senders(v: &Value) -> Result<Vec<String>> {
+    let Some(Value::Array(list)) = v.get("sender") else {
+        return Ok(vec![text(v, "sender")?]);
+    };
+    if !(1..=MAX_SENDERS).contains(&list.len()) {
+        return Err("IRC: a source lists 1 to 4 senders".into());
+    }
+    let mut senders: Vec<String> = Vec::new();
+    for sender in list {
+        let sender = sender.as_str().ok_or("IRC: invalid sender")?;
+        if senders.iter().any(|s| s.eq_ignore_ascii_case(sender)) {
+            return Err("IRC: duplicate sender".into());
+        }
+        senders.push(sender.to_owned());
+    }
+    Ok(senders)
+}
 fn channel(s: &str) -> bool {
     s.starts_with('#')
         && (2..=64).contains(&s.len())
@@ -202,7 +239,11 @@ pub struct Source {
     pub enabled: bool,
     pub nickname: String,
     pub channel: String,
+    /// The announcer: `nick!user@host`, or a bare nickname from any user
+    /// and host.
     pub sender: String,
+    /// Further announcers of the same channel.
+    pub other_senders: Vec<String>,
     pub password_env: Option<String>,
     pub join_key_env: Option<String>,
     pub sasl: Option<Sasl>,
@@ -277,6 +318,7 @@ impl Source {
             .filter(|f| f.get("type").and_then(Value::as_str) == Some("release"))
             .map(ReleaseFormat::from_json)
             .transpose()?;
+        let mut senders = senders(v)?;
         let s = Self {
             id: text(v, "id")?,
             protection: crate::source_network::Protection::from_json(v)?,
@@ -286,7 +328,8 @@ impl Source {
                 .get("nickname")
                 .map_or(Ok("mynou".into()), |_| text(v, "nickname"))?,
             channel: text(v, "channel")?,
-            sender: text(v, "sender")?,
+            sender: senders.remove(0),
+            other_senders: senders,
             password_env: variable(v, "password_env")?,
             join_key_env: variable(v, "join_key_env")?,
             sasl: match v.get("sasl") {
@@ -320,23 +363,10 @@ impl Source {
             reconnect_min_secs: count(v, "reconnect_min_secs", 1, 1, 30)?,
             reconnect_max_secs: count(v, "reconnect_max_secs", 60, 1, 300)?,
         };
-        let prefix = s
-            .sender
-            .split_once('!')
-            .and_then(|(nick, rest)| rest.split_once('@').map(|(user, host)| (nick, user, host)));
         if !valid_id(&s.id)
             || !nickname(&s.nickname)
             || !channel(&s.channel)
-            || s.sender.len() > 128
-            || prefix.is_none_or(|(n, u, h)| {
-                !nickname(n)
-                    || u.is_empty()
-                    || h.is_empty()
-                    || !u
-                        .bytes()
-                        .chain(h.bytes())
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-~:/".contains(&b))
-            })
+            || !s.senders().all(valid_sender)
             || s.reconnect_max_secs < s.reconnect_min_secs
             || s.sasl.is_some() && s.nickserv.is_some()
         {
@@ -347,6 +377,18 @@ impl Source {
             routing::validate_template(template)?;
         }
         Ok(s)
+    }
+    /// Every configured announcer.
+    pub(crate) fn senders(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.sender.as_str())
+            .chain(self.other_senders.iter().map(String::as_str))
+    }
+    /// Whether a message prefix is a configured announcer: an exact
+    /// `nick!user@host`, or any prefix with a configured bare nickname.
+    pub fn sent_by(&self, prefix: &str) -> bool {
+        let nick = prefix.split('!').next().unwrap_or(prefix);
+        let matches = |s: &str| s == prefix || (!s.contains('!') && s.eq_ignore_ascii_case(nick));
+        self.senders().any(matches)
     }
     /// Acquisition needs pinned discovery or a lookup supplying verified metainfo.
     pub fn can_acquire(&self) -> bool {
@@ -371,6 +413,15 @@ impl Source {
             "join_key_env",
             self.join_key_env.clone().map_or(Value::Null, Value::from),
         );
+        if !self.other_senders.is_empty() {
+            let others = self
+                .other_senders
+                .iter()
+                .cloned()
+                .map(Value::from)
+                .collect();
+            v.insert("other_senders", Value::Array(others));
+        }
         if let Some(sasl) = &self.sasl {
             v.insert("sasl", sasl.configuration());
         }
