@@ -581,12 +581,9 @@ fn metadata(
                     let data = input.read(value.data, (value.end - value.data) as usize)?;
                     let kind = u32be(&data, 0)? & 0x00ff_ffff;
                     let value = if kind == 2 {
-                        let chars = data[8..]
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|b| u16::from_be_bytes([b[0], b[1]]));
-                        String::from_utf16_lossy(&chars.collect::<Vec<_>>())
+                        // Whole UTF-16 code units only: a trailing odd byte is ignored.
+                        let units = data[8..].as_chunks::<2>().0.as_flattened();
+                        String::from_utf16be_lossy(units)
                             .trim_matches('\0')
                             .to_owned()
                     } else {
