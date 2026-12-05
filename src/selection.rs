@@ -693,6 +693,37 @@ impl Profile {
             })
     }
 
+    /// [`Self::is_upgrade`] for a file whose quality another program judged,
+    /// such as a library adopted from it: the quality decides, as there. A
+    /// lower resolution or source never replaces the file, whatever the
+    /// profile prefers or no longer accepts, so a 2160p file is never
+    /// replaced by a 1080p release on a 1080p profile. At the same resolution
+    /// and source, WEB-DL and WEBRip being one, only a higher custom score or
+    /// a proper or repack replaces it: a language or codec preference alone
+    /// does not.
+    pub fn is_quality_upgrade(
+        &self,
+        candidate: &Assessment,
+        current: &Assessment,
+        candidate_title: &str,
+        current_title: &str,
+    ) -> bool {
+        if !self.is_upgrade(candidate, current, candidate_title, current_title) {
+            return false;
+        }
+        // Resolution, then source; an unknown resolution ranks lowest.
+        let quality = |assessment: &Assessment| {
+            let attributes = &assessment.attributes;
+            (
+                attributes.resolution.unwrap_or(0),
+                source_quality(attributes.source.as_deref()),
+            )
+        };
+        let rest = |a: &Assessment| (a.rank.custom_score, a.rank.revision);
+        let (offered, kept) = (quality(candidate), quality(current));
+        offered > kept || (offered == kept && rest(candidate) > rest(current))
+    }
+
     fn assess_title(
         &self,
         release_title: &str,
@@ -1478,6 +1509,18 @@ fn resolution_marker(token: &str, issues: &mut Vec<String>) -> Option<u32> {
         None
     }
 }
+/// A source's place on the quality scale every profile shares, from 1 up:
+/// WEB-DL and WEBRip are one quality, and an unknown source ranks 0.
+fn source_quality(source: Option<&str>) -> usize {
+    let source = if source == Some("webrip") {
+        Some("web-dl")
+    } else {
+        source
+    };
+    source
+        .and_then(|source| SOURCES.iter().position(|known| *known == source))
+        .map_or(0, |rank| rank + 1)
+}
 fn source_marker(token: &str, next: &str) -> Option<&'static str> {
     match token {
         "cam" | "camrip" | "hdcam" | "telesync" | "ts" => Some("cam"),
@@ -2164,6 +2207,35 @@ mod tests {
                 .revision,
             2
         );
+    }
+
+    #[test]
+    fn an_adopted_file_gives_way_only_to_a_better_quality() {
+        let p = parse_profile(
+            r#"{"resolutions":[1080],"cutoff_resolution":1080,"sources":["bluray","web-dl","webrip","hdtv"],"cutoff_source":"bluray","codecs":["h264","h265"],"allow_unknown_codec":true}"#,
+        );
+        let expect = |candidate: &str, current: &str, usual: bool, quality: bool| {
+            let offered = p.assess(candidate, "F");
+            let kept = p.assess(current, "F");
+            assert_eq!(p.is_upgrade(&offered, &kept, candidate, current), usual);
+            assert_eq!(
+                p.is_quality_upgrade(&offered, &kept, candidate, current),
+                quality,
+                "{candidate} over {current}"
+            );
+        };
+        // A file the profile no longer accepts is not worse for that.
+        expect("F 1080p BluRay", "F 2160p BluRay", true, false);
+        expect("F 1080p BluRay", "F 1080p Remux", true, false);
+        // A codec preference alone replaces nothing, nor does WEB-DL a
+        // WEBRip: both are one quality.
+        expect("F 1080p WEBDL x264", "F 1080p WEBDL x265", true, false);
+        expect("F 1080p WEBDL", "F 1080p WEBRip", true, false);
+        // A better source does, and so does a proper of the same group.
+        expect("F 1080p BluRay", "F 1080p WEBDL", true, true);
+        expect("F 1080p BluRay PROPER-G", "F 1080p BluRay-G", true, true);
+        // A lower quality never does.
+        expect("F 1080p WEBDL", "F 1080p BluRay", false, false);
     }
 
     #[test]

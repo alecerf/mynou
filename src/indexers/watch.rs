@@ -517,8 +517,12 @@ impl Engine {
                 let requesters = lock(&self.requester_store)?;
                 interest(&*requesters, job, &self.config)?
             };
-            let action = if progress.library {
+            // Most of a large library is not in a given feed: a title no
+            // entry names is passed over without a lock.
+            let action = if progress.library && crate::library::offered(job, &fresh) {
                 self.attach_upgrade(source, header.policy_revision, job, &fresh)?
+            } else if progress.library {
+                Attach::Changed
             } else if eligible {
                 let config = self.configuration_for(job)?;
                 match best(
@@ -678,42 +682,13 @@ impl Engine {
         {
             return Ok(Attach::Changed);
         }
-        let Some(recorded) = &current.release else {
-            return Ok(Attach::Changed);
-        };
         let config = self.configuration_for(&current)?;
-        let Ok((_, profile)) = config.selection.profile(&current.request.kind) else {
-            return Ok(Attach::Changed);
-        };
-        let baseline = profile.assess_with_runtime(
-            &recorded.title,
-            &current.request.title,
-            recorded.size_bytes,
-            Some(1),
-            current.request.runtime_minutes,
-            current.request.original_language.as_deref(),
-        );
-        let mut request = current.request.clone();
-        request.source_path = None;
-        request.source_url = None;
-        let Some(candidate) = fresh
-            .iter()
-            .filter(|entry| {
-                !integrations::refused(&current.rejected_releases, &entry.release.title)
-            })
-            .filter_map(|entry| integrations::assess_feed_entry(&config, &request, entry, source))
-            .filter(|candidate| {
-                profile.is_upgrade(
-                    &candidate.assessment,
-                    &baseline,
-                    &candidate.title,
-                    &recorded.title,
-                )
-            })
-            .reduce(|best, next| if next.beats(&best) { next } else { best })
+        let Some(candidate) = crate::library::upgrade_candidate(&config, &current, fresh, source)
         else {
             return Ok(Attach::Changed);
         };
+        let mut request = current.request.clone();
+        request.source_path = None;
         if current.acquisition_url.as_deref() == Some(candidate.url.as_str())
             || current.request.source_url.as_deref() == Some(candidate.url.as_str())
         {

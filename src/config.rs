@@ -96,6 +96,9 @@ pub struct Monitoring {
     pub enabled: bool,
     pub interval_secs: u64,
     pub max_checks: usize,
+    /// Each library title is also searched for once per interval. Off,
+    /// better versions come only from feeds and IRC announcements.
+    pub search: bool,
 }
 
 impl Default for Monitoring {
@@ -104,6 +107,7 @@ impl Default for Monitoring {
             enabled: false,
             interval_secs: 3600,
             max_checks: 32,
+            search: true,
         }
     }
 }
@@ -271,6 +275,7 @@ pub fn default_json() -> Value {
                 ("enabled", false.into()),
                 ("interval_secs", n(3600)),
                 ("max_checks", n(32)),
+                ("search", true.into()),
             ]),
         ),
         (
@@ -534,6 +539,7 @@ fn monitoring(value: &Value) -> Result<Monitoring> {
         enabled: boolean(section, "enabled", false)?,
         interval_secs,
         max_checks,
+        search: boolean(section, "search", true)?,
     })
 }
 

@@ -78,6 +78,7 @@ const SETTING_GROUPS = [
   ['library', 'Automation', 'What Mynou does on its own.', [
     ['monitoring.enabled', 'Look for better versions', 'check', { hint: 'Replaces a film or episode when a better release appears.' }],
     ['monitoring.interval_secs', 'Check every', 'number', { when: 'monitoring.enabled', scale: 60, unit: 'min', range: [60, 86_400] }],
+    ['monitoring.search', 'Search indexers for them', 'check', { when: 'monitoring.enabled', hint: 'Each title is searched once per check. Off, only feeds and IRC announces bring better versions.' }],
     ['series_packs.enabled', 'Prefer season packs', 'check'],
     ['updates.automatic', 'Update Mynou automatically', 'check', { hint: 'Checked once a day.' }],
   ]],

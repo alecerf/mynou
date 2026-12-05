@@ -7,6 +7,7 @@ use mynou::engine::{Engine, lock};
 use mynou::json::{self, Value};
 use mynou::net::HttpClient;
 use mynou::server::Api;
+use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -230,4 +231,259 @@ fn api_rejects_malformed_controls_without_modifying_state() {
             .unwrap(),
         original
     );
+}
+
+/// One entry of `POST /api/library/adopt`: the film the fixtures use, its
+/// file and the release that file came from.
+fn adoption(path: &Path, release_title: &str) -> Value {
+    let mut request = Value::object();
+    request.insert("kind", "movie");
+    request.insert("title", "Fixture Movie");
+    request.insert("year", 2024_u32);
+    request.insert("tmdb_id", 42_u32);
+    let mut entry = Value::object();
+    entry.insert("request", request);
+    entry.insert("path", path.to_str().unwrap());
+    entry.insert("release_title", release_title);
+    entry
+}
+
+fn adopt_body(entries: Vec<Value>, apply: bool) -> Value {
+    let mut body = object("entries", Value::Array(entries));
+    body.insert("apply", apply);
+    body
+}
+
+fn actions(report: &Value) -> Vec<String> {
+    report
+        .get("entries")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry.get("action").and_then(Value::as_str).unwrap().into())
+        .collect()
+}
+
+#[test]
+fn api_adopts_a_library_file_only_when_applied_and_never_touches_it() {
+    let directory = Directory::new();
+    let indexer = candidate_indexer();
+    let server = Server::open(&directory.0, &configuration(Some(&indexer), HD));
+    let folder = directory.0.join("library/movies/Fixture Movie (2024)");
+    fs::create_dir_all(&folder).unwrap();
+    let film = folder.join("Fixture Movie (2024).mp4");
+    fs::write(&film, include_bytes!("fixtures/demo.mp4")).unwrap();
+    let before = files(&directory.0);
+    let entries = vec![adoption(&film, BASELINE)];
+    let (status, preview) = server.call(
+        "POST",
+        "/api/library/adopt",
+        Some(TOKEN),
+        Some(&adopt_body(entries.clone(), false)),
+    );
+    assert_eq!(status, 200, "{}", json::stringify(&preview));
+    assert_eq!(actions(&preview), ["adoptable"]);
+    let entry = &preview.get("entries").unwrap().as_array().unwrap()[0];
+    assert_eq!(
+        entry.get("profile").and_then(Value::as_str),
+        Some("fixture")
+    );
+    assert_eq!(entry.get("cutoff_reached"), Some(&Value::Bool(false)));
+    assert_eq!(preview.get("adopted").and_then(Value::as_u64), Some(0));
+    assert_eq!(files(&directory.0), before);
+    let jobs = lock(&server.engine.store).unwrap().list().unwrap();
+    assert!(jobs.is_empty());
+
+    let (status, applied) = server.call(
+        "POST",
+        "/api/library/adopt",
+        Some(TOKEN),
+        Some(&adopt_body(entries.clone(), true)),
+    );
+    assert_eq!(status, 200, "{}", json::stringify(&applied));
+    assert_eq!(actions(&applied), ["adopted"]);
+    assert_eq!(applied.get("adopted").and_then(Value::as_u64), Some(1));
+    let id = applied.get("entries").unwrap().as_array().unwrap()[0]
+        .get("job_id")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+    let job = lock(&server.engine.store)
+        .unwrap()
+        .get(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.state, "ready");
+    assert_eq!(job.imports, [film.to_str().unwrap()]);
+    assert_eq!(job.release.as_ref().unwrap().title, BASELINE);
+    assert!(job.monitored);
+    assert_eq!(
+        fs::read(&film).unwrap(),
+        include_bytes!("fixtures/demo.mp4")
+    );
+
+    // Adopting the same file again changes nothing.
+    let (status, again) = server.call(
+        "POST",
+        "/api/library/adopt",
+        Some(TOKEN),
+        Some(&adopt_body(entries, true)),
+    );
+    assert_eq!(status, 200, "{}", json::stringify(&again));
+    assert_eq!(actions(&again), ["already_adopted"]);
+    assert_eq!(again.get("adopted").and_then(Value::as_u64), Some(0));
+    assert_eq!(lock(&server.engine.store).unwrap().list().unwrap().len(), 1);
+
+    let (_, library) = server.call("GET", "/api/library", Some(TOKEN), None);
+    let listed = &library.get("library").unwrap().as_array().unwrap()[0];
+    assert_eq!(listed.get("id").and_then(Value::as_str), Some(id.as_str()));
+    assert_eq!(listed.get("adopted"), Some(&Value::Bool(true)));
+    assert_eq!(listed.get("baseline_required"), Some(&Value::Bool(false)));
+    assert_redacted(&library);
+    assert_eq!(indexer.calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn api_refuses_to_adopt_what_an_upgrade_could_not_safely_replace() {
+    let directory = Directory::new();
+    let indexer = candidate_indexer();
+    let server = Server::open(&directory.0, &configuration(Some(&indexer), HD));
+    let movies = directory.0.join("library/movies");
+    let folder = movies.join("Fixture Movie (2024)");
+    let elsewhere = directory.0.join("elsewhere");
+    let season = directory.0.join("library/series/Fixture Show/Season 01");
+    for created in [&folder, &elsewhere, &season] {
+        fs::create_dir_all(created).unwrap();
+    }
+    let demo = include_bytes!("fixtures/demo.mp4");
+    let film = folder.join("Fixture Movie (2024).mp4");
+    let outside = elsewhere.join("Fixture Movie (2024).mp4");
+    let in_root = movies.join("Fixture Movie (2024).mp4");
+    let not_video = folder.join("Fixture Movie (2024).txt");
+    let invalid = folder.join("Fixture Movie (2024) invalid.mp4");
+    let double = season.join("Fixture Show - S01E01E02.mp4");
+    let single = season.join("Fixture Show - S01E03.mp4");
+    for (path, bytes) in [
+        (&film, &demo[..]),
+        (&outside, &demo[..]),
+        (&in_root, &demo[..]),
+        (&not_video, &demo[..]),
+        (&invalid, &b"not a video"[..]),
+        (&double, &demo[..]),
+        (&single, &demo[..]),
+    ] {
+        fs::write(path, bytes).unwrap();
+    }
+    let linked = directory.0.join("library/movies/Linked Movie (2024)");
+    std::os::unix::fs::symlink(&folder, &linked).unwrap();
+    let dotted = folder.join("../Fixture Movie (2024)/Fixture Movie (2024).mp4");
+    let episode = |path: &Path, number: u32, release_title: &str| {
+        let mut request = Value::object();
+        request.insert("kind", "episode");
+        request.insert("title", "Fixture Show");
+        request.insert("season", 1_u32);
+        request.insert("episode", number);
+        request.insert("tmdb_id", 7_u32);
+        let mut entry = Value::object();
+        entry.insert("request", request);
+        entry.insert("path", path.to_str().unwrap());
+        entry.insert("release_title", release_title);
+        entry
+    };
+    let before = files(&directory.0);
+    let refused = vec![
+        adoption(&outside, BASELINE),
+        adoption(&in_root, BASELINE),
+        adoption(&folder.join("Missing.mp4"), BASELINE),
+        adoption(&not_video, BASELINE),
+        adoption(&invalid, BASELINE),
+        adoption(&linked.join("Fixture Movie (2024).mp4"), BASELINE),
+        adoption(&dotted, BASELINE),
+        adoption(&film, "Another.Movie.2024.720p.WEB-DL.EN"),
+        adoption(&film, ""),
+        episode(&double, 1, "Fixture.Show.S01E01.720p.WEB-DL.EN"),
+        episode(&single, 4, "Fixture.Show.S01E04.720p.WEB-DL.EN"),
+    ];
+    let count = refused.len();
+    let (status, report) = server.call(
+        "POST",
+        "/api/library/adopt",
+        Some(TOKEN),
+        Some(&adopt_body(refused, true)),
+    );
+    assert_eq!(status, 200, "{}", json::stringify(&report));
+    assert_eq!(actions(&report), vec!["refused"; count]);
+    for entry in report.get("entries").unwrap().as_array().unwrap() {
+        assert!(entry.get("reason").and_then(Value::as_str).is_some());
+        assert!(entry.get("job_id").is_none());
+    }
+    assert_eq!(report.get("adopted").and_then(Value::as_u64), Some(0));
+    // A file that names its one episode can be adopted.
+    let (status, report) = server.call(
+        "POST",
+        "/api/library/adopt",
+        Some(TOKEN),
+        Some(&adopt_body(
+            vec![episode(&single, 3, "Fixture.Show.S01E03.720p.WEB-DL.EN")],
+            false,
+        )),
+    );
+    assert_eq!(status, 200, "{}", json::stringify(&report));
+    assert_eq!(actions(&report), ["adoptable"]);
+
+    // Malformed calls are refused whole.
+    let mut with_source = adoption(&film, BASELINE);
+    with_source
+        .get_mut("request")
+        .unwrap()
+        .insert("source_path", film.to_str().unwrap());
+    let mut without_identity = adoption(&film, BASELINE);
+    let Value::Object(request) = without_identity.get_mut("request").unwrap() else {
+        panic!("request object")
+    };
+    request.remove("tmdb_id");
+    let mut unknown = adoption(&film, BASELINE);
+    unknown.insert("unexpected", true);
+    let mut unmonitored = adoption(&film, BASELINE);
+    unmonitored.insert("monitored", "false");
+    let mut series = adoption(&film, BASELINE);
+    series.get_mut("request").unwrap().insert("kind", "series");
+    let mut untitled = adoption(&film, BASELINE);
+    let Value::Object(fields) = &mut untitled else {
+        panic!("entry object")
+    };
+    fields.remove("release_title");
+    let too_many = vec![adoption(&film, BASELINE); 101];
+    for body in [
+        Value::object(),
+        object("entries", Value::Array(Vec::new())),
+        adopt_body(too_many, false),
+        object("entries", Value::Array(vec![Value::Null])),
+        adopt_body(vec![with_source], true),
+        adopt_body(vec![without_identity], true),
+        adopt_body(vec![unknown], true),
+        adopt_body(vec![unmonitored], true),
+        adopt_body(vec![series], true),
+        adopt_body(vec![untitled], true),
+        {
+            let mut body = adopt_body(vec![adoption(&film, BASELINE)], true);
+            body.insert("apply", "true");
+            body
+        },
+    ] {
+        let (status, error) = server.call("POST", "/api/library/adopt", Some(TOKEN), Some(&body));
+        assert_eq!(
+            status,
+            400,
+            "Accepted {} => {}",
+            json::stringify(&body),
+            json::stringify(&error)
+        );
+        assert!(error.get("error").and_then(Value::as_str).is_some());
+    }
+    assert_eq!(files(&directory.0), before);
+    let jobs = lock(&server.engine.store).unwrap().list().unwrap();
+    assert!(jobs.is_empty());
+    assert_eq!(indexer.calls.load(Ordering::Relaxed), 0);
 }
