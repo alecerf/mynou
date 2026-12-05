@@ -267,7 +267,7 @@ impl Protocol {
                 if self.joined
                     && m.params.len() == 2
                     && m.params[0].eq_ignore_ascii_case(&self.source.channel)
-                    && m.prefix.as_deref() == Some(self.source.sender.as_str()) =>
+                    && m.prefix.as_deref().is_some_and(|p| self.source.sent_by(p)) =>
             {
                 Ok(self
                     .source
@@ -285,10 +285,10 @@ impl Protocol {
             _ => Ok(Event::Ignore),
         }
     }
-    /// Another prefix with the configured sender's nickname.
+    /// Another user or host behind the nickname of a configured announcer.
     fn namesake(&self, prefix: &str) -> bool {
-        let nick = |p: &str| p.split_once('!').map(|(n, _)| n.to_ascii_lowercase());
-        prefix != self.source.sender && nick(prefix) == nick(&self.source.sender)
+        let nick = |p: &str| p.split('!').next().map(str::to_ascii_lowercase);
+        !self.source.sent_by(prefix) && self.source.senders().any(|s| nick(s) == nick(prefix))
     }
     fn own_sender(&self, m: &Message) -> bool {
         m.prefix

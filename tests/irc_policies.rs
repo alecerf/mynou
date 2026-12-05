@@ -50,7 +50,7 @@ fn irc_is_opt_in_strict_bounded_and_requires_verified_remote_transport() {
     }
     for (key, val) in [
         ("password", Value::from("secret")),
-        ("sender", Value::from("announce")),
+        ("sender", Value::from("announce!bot")),
         ("nickname", Value::from("bad nick")),
         ("channel", Value::from("#bad channel")),
         ("password_env", Value::from("lowercase")),
