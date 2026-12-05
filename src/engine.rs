@@ -750,6 +750,58 @@ impl Engine {
         self.transfer(id)
     }
 
+    /// Adds a torrent over files that may already be in `folder` of the
+    /// download folder, as `Client::add` describes. It belongs to no request.
+    /// This returns before the torrent is checked.
+    pub fn add_transfer(&self, metadata: &[u8], folder: &str, paused: bool) -> Result<Value> {
+        if self.read_only {
+            return Err("Read-only preview cannot add a transfer".into());
+        }
+        let status = self.seeding_client()?.add(metadata, folder, paused)?;
+        let mut value = Value::object();
+        value.insert("id", status.id);
+        value.insert("paused", paused);
+        value.insert("message", status.message);
+        Ok(value)
+    }
+
+    /// Checks a transfer's files again from the first piece.
+    pub fn recheck_transfer(&self, id: &str) -> Result<Value> {
+        self.native_client()?.recheck(id)?;
+        self.transfer(id)
+    }
+
+    /// Pauses, resumes or checks again many transfers. Each one that cannot
+    /// change is reported with its error; the others still change.
+    pub fn control_transfers(&self, action: &str, ids: &[String]) -> Result<Value> {
+        if !matches!(action, "pause" | "resume" | "recheck") {
+            return Err("action must be pause, resume or recheck".into());
+        }
+        let client = self.native_client()?;
+        let mut changed = 0_u32;
+        let mut failed = Vec::new();
+        for id in ids {
+            let result = match action {
+                "pause" => client.pause(id),
+                "resume" => client.resume(id).map(drop),
+                _ => client.recheck(id).map(drop),
+            };
+            match result {
+                Ok(()) => changed += 1,
+                Err(error) => {
+                    let mut row = Value::object();
+                    row.insert("id", id.as_str());
+                    row.insert("error", error);
+                    failed.push(row);
+                }
+            }
+        }
+        let mut value = Value::object();
+        value.insert("changed", changed);
+        value.insert("failed", Value::Array(failed));
+        Ok(value)
+    }
+
     pub fn set_transfer_priority(&self, id: &str, priority: i32) -> Result<Value> {
         self.native_client()?.set_priority(id, priority)?;
         self.transfer(id)

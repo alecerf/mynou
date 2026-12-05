@@ -1,9 +1,8 @@
 //! A generation owns its peer workers, exclusive piece claims, and verified writes.
 
 use super::{
-    DownloadConfig, Jobs, Meta, PolicyRuntime, Source, TransferCounters, discovery, mkdir_private,
-    persist_meta, transport::Network, update, verified_piece_bytes, verify_existing, wire,
-    write_piece,
+    DownloadConfig, Jobs, Meta, PolicyRuntime, Source, TransferCounters, discovery, persist_meta,
+    transport::Network, update, verified_piece_bytes, verify_existing, wire, write_piece,
 };
 use crate::Result;
 use std::{
@@ -839,12 +838,14 @@ pub(super) fn download(
             &mut addresses,
         )?,
     };
-    let base = config.data_dir.join(id);
+    let (base, own) = with_generation(jobs, stop, id, |job| {
+        Ok((super::job_base(config, job), job.check.folder.is_none()))
+    })?;
     let selected = with_generation(jobs, stop, id, |job| {
         super::selection::SelectionPlan::new(&meta, &job.control.file_selection)
     })?;
     let fresh = with_generation(jobs, stop, id, |_| {
-        mkdir_private(&base)?;
+        super::prepare_base(&base, own)?;
         super::prepare_selected_files(&meta, &base, stop, Some(&selected.storage))
     })?;
     let mut have = verify_existing(&meta, &base, stop, &fresh);
@@ -1298,6 +1299,9 @@ pub(super) fn download(
             (!full).then_some(selected.storage.as_slice()),
         )?;
         persist_meta(config, id, &meta)?;
+        if full {
+            super::check::record_complete(config, id, &meta, &base);
+        }
         job.meta = Some(Arc::new(meta.clone()));
         job.source.v1 = meta.v1;
         job.source.v2 = meta.v2;

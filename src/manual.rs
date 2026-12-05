@@ -531,13 +531,23 @@ fn release_name(metadata: &TorrentMetadata) -> Option<String> {
 }
 
 fn decode_base64(text: &str) -> Result<Vec<u8>> {
+    decode_torrent(
+        text,
+        MAX_TORRENT,
+        "The .torrent file is empty or larger than 768 KiB",
+    )
+}
+
+/// A .torrent file sent in Base64, of at most `limit` bytes; `too_large`
+/// says why a larger one is refused.
+pub(crate) fn decode_torrent(text: &str, limit: usize, too_large: &str) -> Result<Vec<u8>> {
     let text = text.trim();
     let text = text
         .strip_suffix("==")
         .or_else(|| text.strip_suffix('='))
         .unwrap_or(text);
-    if text.is_empty() || text.len() > MAX_TORRENT.div_ceil(3) * 4 {
-        return Err("The .torrent file is empty or larger than 768 KiB".into());
+    if text.is_empty() || text.len() > limit.div_ceil(3) * 4 {
+        return Err(too_large.into());
     }
     let mut bytes = Vec::with_capacity(text.len() / 4 * 3 + 2);
     let mut buffer = 0_u32;
