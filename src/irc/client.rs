@@ -23,6 +23,9 @@ pub(crate) struct Health {
     received: u64,
     duplicates: u64,
     rejected: u64,
+    /// Releases announced in a category that is not followed, or while
+    /// downloads are off.
+    ignored: u64,
     last_received: u64,
     last_error: Option<String>,
     /// Why the last attempt failed, when known, until the next failure or join.
@@ -30,8 +33,25 @@ pub(crate) struct Health {
     retry_in_secs: u64,
     sasl_authenticated: bool,
     nickserv_authenticated: bool,
+    /// The last prefix that used the sender's nickname from another user or
+    /// host, so that a moved announcer can be configured again.
+    unexpected_sender: Option<String>,
 }
 impl Health {
+    /// Counts the outcome of a release announcement.
+    fn count(&mut self, outcome: &str) {
+        if matches!(outcome, "unmatched" | "rejected") {
+            self.rejected = self.rejected.saturating_add(1);
+            return;
+        }
+        self.received = self.received.saturating_add(1);
+        self.last_received = crate::store::now();
+        match outcome {
+            "duplicate" => self.duplicates = self.duplicates.saturating_add(1),
+            "ignored" => self.ignored = self.ignored.saturating_add(1),
+            _ => {}
+        }
+    }
     pub(crate) fn to_json(&self) -> Value {
         let mut v = Value::object();
         v.insert("phase", self.phase.clone());
@@ -42,6 +62,7 @@ impl Health {
             ("received", self.received),
             ("duplicates", self.duplicates),
             ("rejected", self.rejected),
+            ("ignored", self.ignored),
             ("last_received", self.last_received),
             ("retry_in_secs", self.retry_in_secs),
         ] {
@@ -54,6 +75,12 @@ impl Health {
         v.insert(
             "reason",
             self.reason.clone().map_or(Value::Null, Value::from),
+        );
+        v.insert(
+            "unexpected_sender",
+            self.unexpected_sender
+                .clone()
+                .map_or(Value::Null, Value::from),
         );
         v
     }
@@ -83,12 +110,14 @@ impl Runtime {
                             received: 0,
                             duplicates: 0,
                             rejected: 0,
+                            ignored: 0,
                             last_received: 0,
                             last_error: None,
                             reason: None,
                             retry_in_secs: 0,
                             sasl_authenticated: false,
                             nickserv_authenticated: false,
+                            unexpected_sender: None,
                         },
                     )
                 })
@@ -114,6 +143,10 @@ fn health(engine: &Engine, id: &str, phase: &str, error: Option<&str>, delay: u6
             h.reason = None;
         }
     }
+}
+/// Why a source failed, when its configuration explains it.
+fn explained(source: &Source, error: &str) -> Option<(&'static str, String)> {
+    super::invite::failure(source, error).or_else(|| super::release::failure(source, error))
 }
 pub(crate) fn start(engine: &Arc<Engine>, handles: &mut Vec<JoinHandle<()>>) {
     let sources = if let Ok(mut runtime) = engine.irc_runtime.lock() {
@@ -170,10 +203,7 @@ pub(crate) fn start(engine: &Arc<Engine>, handles: &mut Vec<JoinHandle<()>>) {
                 if engine.stopped.load(Ordering::Acquire) {
                     break;
                 }
-                let failure = result
-                    .as_ref()
-                    .err()
-                    .and_then(|e| super::invite::failure(&source, e));
+                let failure = result.as_ref().err().and_then(|e| explained(&source, e));
                 if failure.is_some() {
                     // Asking a bot again at once would only repeat its refusal.
                     delay = source.reconnect_max_secs;
@@ -404,6 +434,9 @@ fn send(stream: &mut Stream, line: &str) -> Result<()> {
 }
 fn connected(engine: &Arc<Engine>, source: &Source) -> Result<()> {
     source.protection.check(Some(&engine.source_network))?;
+    if let Some(release) = &source.announcement_release {
+        release.credential()?;
+    }
     let password = credential(&source.password_env)?;
     let key = credential(&source.join_key_env)?;
     let mut authentication = source
@@ -624,6 +657,17 @@ fn connected(engine: &Arc<Engine>, source: &Source) -> Result<()> {
                     ready = true;
                     timer = None;
                     health(engine, &source.id, "connected", None, 0);
+                }
+                Event::Stranger(prefix) => {
+                    if let Some(h) = lock(&engine.irc_runtime)?.health.get_mut(&source.id) {
+                        h.unexpected_sender = Some(prefix);
+                    }
+                }
+                Event::Announcement(body) if source.announcement_release.is_some() => {
+                    let outcome = engine.irc_announce_release(source, &body)?;
+                    if let Some(h) = lock(&engine.irc_runtime)?.health.get_mut(&source.id) {
+                        h.count(outcome);
+                    }
                 }
                 Event::Announcement(body) if source.announcement_lookup.is_some() => {
                     // Only an unverified candidate is kept; the lookup worker resolves it.

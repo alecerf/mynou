@@ -3811,7 +3811,7 @@ pub(crate) const MAX_FEED_ENTRIES: usize = 500;
 
 /// A GUID is the feed's own stable identity; without one the title and URL
 /// identify the entry.
-fn entry_identity(guid: Option<&str>, release: &Release) -> String {
+pub(crate) fn entry_identity(guid: Option<&str>, release: &Release) -> String {
     let mut hash = Sha256::new();
     let fields: Vec<&str> = match guid {
         Some(guid) => vec!["guid", guid],
