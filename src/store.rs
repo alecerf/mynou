@@ -897,6 +897,29 @@ pub(crate) fn try_lock_file(file: &File) -> std::result::Result<(), fs::TryLockE
 #[cfg(test)]
 pub(crate) static SPAWNING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// `Command::output` for a test that runs a child process: the child is
+/// spawned while holding [`SPAWNING`], then waited for without it.
+#[cfg(test)]
+pub(crate) trait GatedOutput {
+    fn gated_output(&mut self) -> std::io::Result<std::process::Output>;
+}
+#[cfg(test)]
+impl GatedOutput for std::process::Command {
+    fn gated_output(&mut self) -> std::io::Result<std::process::Output> {
+        use std::process::Stdio;
+        let child = {
+            let _spawning = SPAWNING
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?
+        };
+        child.wait_with_output()
+    }
+}
+
 /// A store without its index but with a file only an older Mynou wrote
 /// would otherwise open empty and hide that data; it is refused instead.
 pub(crate) fn refuse_older_format(directory: &Path, files: &[&str], label: &str) -> Result<()> {
