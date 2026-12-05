@@ -465,7 +465,7 @@ pub fn allowed_host(host: &str, listener: SocketAddr, allowed: &[String]) -> boo
         return !ip.is_unspecified()
             && (ip == listening || listening.is_unspecified() && local_address(ip));
     }
-    let name = name.strip_suffix('.').unwrap_or(name);
+    let name = name.trim_suffix('.');
     local_name().is_some_and(|local| name.eq_ignore_ascii_case(&format!("{local}.local")))
         || allowed
             .iter()
@@ -519,8 +519,7 @@ fn bonjour_name(plist: &str) -> Option<String> {
 pub fn check_allowed_host(name: &str) -> Result<String> {
     let name = name.trim().to_ascii_lowercase();
     let ip = name
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
+        .strip_circumfix('[', ']')
         .is_some_and(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok())
         || name.parse::<std::net::Ipv4Addr>().is_ok();
     let dns = !name.is_empty()

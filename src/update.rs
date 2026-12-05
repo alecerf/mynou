@@ -45,7 +45,7 @@ const RELEASE_KEY: [u8; 65] = [
 pub type Version = (u32, u32, u32);
 
 pub fn parse_version(text: &str) -> Option<Version> {
-    let mut parts = text.strip_prefix('v').unwrap_or(text).split('.');
+    let mut parts = text.trim_prefix('v').split('.');
     let mut next = || parts.next()?.parse().ok();
     let version = (next()?, next()?, next()?);
     parts.next().is_none().then_some(version)

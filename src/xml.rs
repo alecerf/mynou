@@ -224,7 +224,7 @@ pub(crate) fn parse_xml(text: &str) -> Result<Element> {
         return Err("XML: document is too large".into());
     }
     let mut parser = Xml {
-        input: text.strip_prefix('\u{feff}').unwrap_or(text),
+        input: text.trim_prefix('\u{feff}'),
         at: 0,
         nodes: 0,
     };

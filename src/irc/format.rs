@@ -105,8 +105,7 @@ impl Delimited {
     }
     pub(crate) fn decode(&self, line: &str) -> Result<Announcement> {
         let body = line
-            .strip_prefix(&self.prefix)
-            .and_then(|s| s.strip_suffix(&self.suffix))
+            .strip_circumfix(&self.prefix, &self.suffix)
             .ok_or("IRC: announcement literals do not match")?;
         let mut parts = body.split(&self.separator);
         let mut v = Value::object();
