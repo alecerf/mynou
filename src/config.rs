@@ -224,6 +224,7 @@ pub struct Config {
     pub downloads_enabled: bool,
     /// Bytes of missing small files (never video) a cross-seed may download.
     pub cross_seed_missing_bytes: u64,
+    pub cross_seed_folders: CrossSeedFolders,
     /// Bytes per second a check of a torrent's existing files reads at most;
     /// zero does not limit it.
     pub check_limit_bps: u64,
@@ -245,8 +246,27 @@ pub struct Config {
     pub irc: crate::irc::Settings,
 }
 
+/// Where cross-seed discovery places new cross-seeds, and the folders it
+/// scans for releases that no transfer holds. Each folder is relative to the
+/// download folder; none is set by default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CrossSeedFolders {
+    /// New cross-seeds are hard links of their source's files in this folder,
+    /// added as torrents over files on disk. `None` seeds them from the
+    /// source's own files, read-only.
+    pub folder: Option<String>,
+    /// Folders whose entries are searched for by name.
+    pub scan: Vec<String>,
+    /// How often those folders are listed again; `None` never lists them.
+    pub scan_interval_secs: Option<u64>,
+}
+
 /// What a cross-seed may download by default: 50 MB of extras.
 const CROSS_SEED_MISSING_BYTES: u64 = 50_000_000;
+/// Folders a cross-seed scan lists at most.
+const MAX_SCAN_FOLDERS: usize = 16;
+const SCAN_INTERVAL: &str =
+    "Configuration: cross_seed_scan_interval_secs must be null or from 3600 to 2592000";
 /// Free space kept by default on every disk Mynou writes media to: 100 MB,
 /// the default of Radarr and Sonarr.
 const MIN_FREE_BYTES: u64 = 100_000_000;
@@ -314,6 +334,9 @@ pub fn default_json() -> Value {
                 ("seed_ratio_milli", Value::Null),
                 ("seed_time_secs", Value::Null),
                 ("cross_seed_missing_bytes", n(CROSS_SEED_MISSING_BYTES)),
+                ("cross_seed_folder", Value::Null),
+                ("cross_seed_scan_folders", Value::Array(Vec::new())),
+                ("cross_seed_scan_interval_secs", Value::Null),
                 ("min_free_bytes", n(MIN_FREE_BYTES)),
                 ("check_limit_bps", n(0)),
             ]),
@@ -568,6 +591,67 @@ fn wanted(value: &Value) -> Result<Wanted> {
     })
 }
 
+/// A folder of the download folder, as plain names joined by `/`. It may not
+/// look like an info hash, which names Mynou's own transfer folders, nor hold
+/// or lie in any of `apart`: the library and Mynou's state.
+fn download_folder(data_dir: &Path, apart: &[&Path], key: &str, value: &Value) -> Result<String> {
+    let text = value.as_str().unwrap_or_default();
+    let parts: Vec<&str> = text.split('/').filter(|part| !part.is_empty()).collect();
+    let plain = |part: &&str| {
+        !matches!(*part, "." | "..") && part.len() <= 255 && !part.chars().any(char::is_control)
+    };
+    if text.starts_with('/') || text.len() > 1024 || parts.is_empty() || !parts.iter().all(plain) {
+        return Err(format!("Configuration: {key} must be a relative folder"));
+    }
+    let first = parts[0];
+    if matches!(first.len(), 40 | 64) && first.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!("Configuration: {key} looks like an info hash"));
+    }
+    let folder = parts.join("/");
+    let full = data_dir.join(&folder);
+    if apart
+        .iter()
+        .any(|other| full.starts_with(other) || other.starts_with(&full))
+    {
+        return Err(format!("Configuration: {key} overlaps library or state"));
+    }
+    Ok(folder)
+}
+
+/// The cross-seed folder and the scanned folders, all off by default.
+fn cross_seed_folders(d: &Value, data_dir: &Path, apart: &[&Path]) -> Result<CrossSeedFolders> {
+    let folder = |key: &str, value: &Value| download_folder(data_dir, apart, key, value);
+    let set = |key: &str| d.get(key).filter(|value| **value != Value::Null);
+    let placed = set("cross_seed_folder")
+        .map(|value| folder("cross_seed_folder", value))
+        .transpose()?;
+    let mut scan = Vec::new();
+    if let Some(value) = set("cross_seed_scan_folders") {
+        let entries = value
+            .as_array()
+            .ok_or("Configuration: cross_seed_scan_folders must be an array")?;
+        if entries.len() > MAX_SCAN_FOLDERS {
+            return Err("Configuration: at most 16 cross_seed_scan_folders".into());
+        }
+        for entry in entries {
+            let name = folder("cross_seed_scan_folders", entry)?;
+            if !scan.contains(&name) {
+                scan.push(name);
+            }
+        }
+    }
+    let scan_interval_secs = match set("cross_seed_scan_interval_secs").map(Value::as_u64) {
+        None => None,
+        Some(Some(secs @ 3_600..=2_592_000)) => Some(secs),
+        Some(_) => return Err(SCAN_INTERVAL.into()),
+    };
+    Ok(CrossSeedFolders {
+        folder: placed,
+        scan,
+        scan_interval_secs,
+    })
+}
+
 fn download_policy(downloads: &Value) -> Result<TransferPolicy> {
     let policy = Value::Object(
         [
@@ -779,6 +863,28 @@ pub fn from_json(v: &Value, base: &Path) -> Result<Config> {
             return Err("IRC: a release format needs a watched indexer with that id".into());
         }
     }
+    let movies_root = path(&base, text(library, "movies_root", "library/movies")?)?;
+    let series_root = path(&base, text(library, "series_root", "library/series")?)?;
+    let downloads = DownloadConfig {
+        data_dir: path(&base, text(d, "data_dir", "downloads")?)?,
+        state_dir: path(&base, text(d, "state_dir", "state/torrents")?)?,
+        listen_port: number(d, "listen_port", 6881, 65535)? as u16,
+        seed: boolean(d, "seed", true)?,
+        dht: boolean(d, "dht", true)?,
+        pex: boolean(d, "pex", true)?,
+        max_active,
+        max_seeding: number(d, "max_seeding", 0, u32::MAX as u64)? as usize,
+        max_peers,
+        min_free_bytes: number(d, "min_free_bytes", MIN_FREE_BYTES, MAX_FREE_BYTES)?,
+    };
+    let store = store_dir(&base);
+    let apart = [
+        movies_root.as_path(),
+        series_root.as_path(),
+        downloads.state_dir.as_path(),
+        store.as_path(),
+    ];
+    let cross_seed_folders = cross_seed_folders(d, &downloads.data_dir, &apart)?;
     Ok(Config {
         store_dir: store_dir(&base),
         data_dir: base.clone(),
@@ -788,20 +894,10 @@ pub fn from_json(v: &Value, base: &Path) -> Result<Config> {
         allowed_hosts,
         local_network_open,
         vpn,
-        movies_root: path(&base, text(library, "movies_root", "library/movies")?)?,
-        series_root: path(&base, text(library, "series_root", "library/series")?)?,
-        downloads: DownloadConfig {
-            data_dir: path(&base, text(d, "data_dir", "downloads")?)?,
-            state_dir: path(&base, text(d, "state_dir", "state/torrents")?)?,
-            listen_port: number(d, "listen_port", 6881, 65535)? as u16,
-            seed: boolean(d, "seed", true)?,
-            dht: boolean(d, "dht", true)?,
-            pex: boolean(d, "pex", true)?,
-            max_active,
-            max_seeding: number(d, "max_seeding", 0, u32::MAX as u64)? as usize,
-            max_peers,
-            min_free_bytes: number(d, "min_free_bytes", MIN_FREE_BYTES, MAX_FREE_BYTES)?,
-        },
+        movies_root,
+        series_root,
+        downloads,
+        cross_seed_folders,
         download_policy: download_policy(d)?,
         downloads_enabled: boolean(d, "enabled", true)?,
         cross_seed_missing_bytes: number(
