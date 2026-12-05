@@ -574,7 +574,7 @@ impl BlockHashes {
             self.block.update(now);
             self.fed += now.len();
             if self.fed.is_multiple_of(BLOCK) {
-                let block = std::mem::replace(&mut self.block, Sha256::new());
+                let block = std::mem::take(&mut self.block);
                 self.hashes.push(block.finalize());
             }
             data = rest;
