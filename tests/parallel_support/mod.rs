@@ -51,6 +51,7 @@ pub fn configuration(root: &Path, max_active: usize, max_peers: usize) -> Downlo
         max_active,
         max_seeding: 0,
         max_peers,
+        min_free_bytes: 0,
     }
 }
 

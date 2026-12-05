@@ -1416,6 +1416,7 @@ mod tests {
             max_active: active,
             max_seeding: 0,
             max_peers: 256,
+            min_free_bytes: 0,
         }
     }
 

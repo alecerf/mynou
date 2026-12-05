@@ -17,7 +17,7 @@
   <a href="https://github.com/alecerf/mynou/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/alecerf/mynou?label=release&color=blue"></a>
   <img alt="Platform: macOS on Apple Silicon" src="https://img.shields.io/badge/platform-macOS%20on%20Apple%20Silicon-lightgrey">
   <img alt="Zero dependencies" src="https://img.shields.io/badge/dependencies-0-brightgreen">
-  <img alt="Unsafe code only for the SHA instructions" src="https://img.shields.io/badge/unsafe-SHA%20instructions%20only-brightgreen">
+  <img alt="Unsafe code only for the SHA instructions and free disk space" src="https://img.shields.io/badge/unsafe-SHA%20instructions%20and%20disk%20space%20only-brightgreen">
   <a href="LICENSE.md"><img alt="License: do anything" src="https://img.shields.io/badge/license-do%20anything-blue"></a>
 </p>
 
@@ -99,14 +99,17 @@ then it is **not yet available**.
   sync.
 - **Nothing hidden underneath.** Safe Rust on the standard library only: zero
   Cargo dependencies, no external program at runtime, and `unsafe` code only
-  to call the processor's SHA instructions.
+  to call the processor's SHA instructions and to read a disk's free space,
+  which the standard library cannot tell.
 - **It explains itself.** A title's release list shows which release Mynou
   would pick and why every other one lost; you can also pick one yourself.
 - **Careful with your files.** Imports never overwrite a video or a subtitle,
   and never write outside your library folders. A file far shorter or longer
   than the title is refused before anything is written. An upgrade deletes the
   file it replaces only once the new one is in place (and in Plex), and
-  cancelling a request never deletes anything.
+  cancelling a request never deletes anything. Mynou keeps free space on its
+  disks, 100 MB by default as in Radarr and Sonarr: below it, downloads pause
+  and imports wait instead of failing.
 
 You bring the services: Plex, a TMDB account for series, and the indexers you
 want Mynou to search.

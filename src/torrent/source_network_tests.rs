@@ -256,6 +256,7 @@ fn transfer_admission_and_restart_keep_magnet_names_offline_and_use_custom_http(
         max_active: 1,
         max_seeding: 0,
         max_peers: 1,
+        min_free_bytes: 0,
     };
     let network = Arc::new(Fake::default());
     network
@@ -375,6 +376,7 @@ fn indexer_seed_policy_initializes_new_transfers_and_preserves_user_edits() {
         max_active: 1,
         max_seeding: 0,
         max_peers: 4,
+        min_free_bytes: 0,
     };
     let network: Arc<dyn transport::Network> = Arc::new(Fake::default());
     let defaults = TransferPolicy {

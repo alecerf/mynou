@@ -67,6 +67,9 @@ pub struct DownloadConfig {
     /// User peer limit per download; zero imposes none, leaving only the
     /// per-download memory budget.
     pub max_peers: usize,
+    /// Free space kept on the download folder's disk: below it, downloads
+    /// wait. Zero keeps no margin; a full disk still makes them wait.
+    pub min_free_bytes: u64,
 }
 impl DownloadConfig {
     /// Downloads that may run at once: the user limit, or all of them.
@@ -3124,6 +3127,42 @@ fn announce_seed_dht(network: &dyn transport::Network, task: DhtTask, port: u16,
     }
 }
 
+/// How often the download folder's free space is read.
+const ROOM_CHECK: Duration = Duration::from_secs(5);
+
+/// Why downloads wait for disk space, if they do: a payload write found the
+/// download folder's disk full a few minutes ago at most, or the disk has
+/// less free space than the setting keeps.
+fn download_room(config: &DownloadConfig, full_at: u64) -> Option<String> {
+    if full_at != 0 && crate::store::now() < full_at.saturating_add(crate::disk::RETRY_SECS) {
+        return Some(format!(
+            "{}: the download folder's disk is full",
+            crate::disk::WAITING
+        ));
+    }
+    if config.min_free_bytes == 0 {
+        return None;
+    }
+    crate::disk::short(
+        &config.data_dir,
+        0,
+        config.min_free_bytes,
+        "in the download folder",
+    )
+}
+
+/// A transfer that writes payload when it runs, and so waits for disk space:
+/// not complete, paused, failed, retiring or seed-only.
+fn waits_for_room(job: &Job) -> bool {
+    !job.status.ready
+        && !job.status.selected_ready
+        && !job.paused
+        && !job.control.user_paused
+        && !job.failed
+        && !job.retiring
+        && job.cross_seed.is_none()
+}
+
 fn manager_loop(
     config: DownloadConfig,
     jobs: Jobs,
@@ -3143,6 +3182,12 @@ fn manager_loop(
     let mut seed_cursor = None;
     let mut seed_rotation = Instant::now();
     let mut seed_scan = queue::SeedScan::default();
+    // When a payload write last found the disk full, and why downloads wait
+    // for room, read again every few seconds.
+    let full_at = Arc::new(AtomicU64::new(0));
+    let mut full_seen = 0;
+    let mut room_checked: Option<Instant> = None;
+    let mut short_of_room: Option<String> = None;
     while !stop.load(Ordering::Acquire) {
         if policy.network.generation().is_err() {
             // Keep controls and verified data available for a new protected
@@ -3354,6 +3399,27 @@ fn manager_loop(
                 }
             }
         }
+        // A write that just found the disk full holds downloads at once.
+        let full = full_at.load(Ordering::Acquire);
+        if full != full_seen || room_checked.is_none_or(|at| at.elapsed() >= ROOM_CHECK) {
+            full_seen = full;
+            room_checked = Some(Instant::now());
+            short_of_room = download_room(&config, full);
+        }
+        if let Some(reason) = &short_of_room
+            && let Ok(mut map) = jobs.lock()
+        {
+            // Downloads stop for room: verified data and seeding stay, and
+            // they start again once there is room.
+            for job in map.values_mut().filter(|job| waits_for_room(job)) {
+                if job.running {
+                    job.cancel.store(true, Ordering::Release);
+                }
+                if job.status.message != *reason {
+                    job.status.message.clone_from(reason);
+                }
+            }
+        }
         if workers.len() < config.download_slots() {
             let selected = jobs.lock().ok().and_then(|mut jobs| {
                 let id = jobs
@@ -3367,6 +3433,7 @@ fn manager_loop(
                             && !j.paused
                             && !j.control.user_paused
                             && !j.failed
+                            && (short_of_room.is_none() || !waits_for_room(j))
                             && ((!j.status.ready && !j.status.selected_ready)
                                 || (j.needs_rehash && config.seed && !j.control.seed_limited))
                     })
@@ -3399,6 +3466,7 @@ fn manager_loop(
                 let js = jobs.clone();
                 let policy = policy.clone();
                 let started = id.clone();
+                let full = full_at.clone();
                 // With no limit on downloads, the system can refuse a thread:
                 // the download then waits for a later turn.
                 let spawned = thread::Builder::new().spawn(move || {
@@ -3409,7 +3477,12 @@ fn manager_loop(
                         && !st.load(Ordering::Acquire)
                         && Arc::ptr_eq(&job.cancel, &st)
                     {
-                        if policy.network.generation().is_ok() {
+                        if crate::disk::waits(&error) {
+                            // A full disk is not this transfer's fault: every
+                            // download waits for room, and resumes with it.
+                            full.store(crate::store::now(), Ordering::Release);
+                            job.status.message = error;
+                        } else if policy.network.generation().is_ok() {
                             job.failed = true;
                             job.status.message = error;
                         } else {
@@ -3995,7 +4068,7 @@ fn prepare_selected_files(
             return Err("Media file changed while it was prepared".into());
         }
         file.set_len(expected)
-            .map_err(|_| "Could not resize media file")?;
+            .map_err(|error| write_error(&error, "Could not resize media file"))?;
     }
     Ok(fresh)
 }
@@ -4062,6 +4135,15 @@ fn read_piece(meta: &Meta, base: &Path, index: usize) -> Result<Vec<u8>> {
     }
     Ok(data)
 }
+/// A failed payload write: on a full disk, the download waits for room
+/// instead of failing.
+fn write_error(error: &std::io::Error, otherwise: &str) -> String {
+    if crate::disk::full(error) {
+        crate::disk::full_message("of the download folder", error)
+    } else {
+        otherwise.into()
+    }
+}
 /// Writes a piece that `Peer::fetch_piece` has already checked against `meta`;
 /// hashing it again here would double the CPU cost of every download.
 fn write_piece(meta: &Meta, base: &Path, index: usize, data: &[u8]) -> Result<()> {
@@ -4088,7 +4170,7 @@ fn write_piece(meta: &Meta, base: &Path, index: usize, data: &[u8]) -> Result<()
             .map_err(|_| "Could not write media file")?;
         file.seek(SeekFrom::Start(a - f.offset))
             .and_then(|_| file.write_all(block))
-            .map_err(|_| "Could not write media file")?;
+            .map_err(|error| write_error(&error, "Could not write media file"))?;
     }
     Ok(())
 }
@@ -5218,7 +5300,25 @@ mod control_runtime_tests {
             max_active: 1,
             max_seeding: 0,
             max_peers: 4,
+            min_free_bytes: 0,
         }
+    }
+
+    #[test]
+    fn a_full_or_short_disk_holds_downloads_instead_of_failing_them() {
+        let context = "Could not write media file";
+        let full = write_error(&std::io::Error::from_raw_os_error(28), context);
+        assert!(crate::disk::waits(&full), "{full}");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(write_error(&denied, context), context);
+        let mut config = discovery_configuration();
+        config.data_dir = std::env::temp_dir();
+        let held = download_room(&config, crate::store::now()).unwrap();
+        assert!(crate::disk::waits(&held), "{held}");
+        assert!(download_room(&config, 0).is_none());
+        config.min_free_bytes = u64::MAX;
+        let short = download_room(&config, 0).unwrap();
+        assert!(short.contains("free in the download folder"), "{short}");
     }
 
     #[test]
@@ -5431,6 +5531,7 @@ mod control_runtime_tests {
             max_active: 1,
             max_seeding: 0,
             max_peers: 1,
+            min_free_bytes: 0,
         };
         const RETAINED: usize = 384;
         for n in 1..=RETAINED {
@@ -5523,6 +5624,7 @@ mod control_runtime_tests {
             max_active: 1,
             max_seeding: 0,
             max_peers: 1,
+            min_free_bytes: 0,
         };
         let denied: AdmissionGate = Arc::new(|_| Ok(false));
         let client = Client::open_with_policy_and_admission(
@@ -5677,6 +5779,7 @@ mod control_runtime_tests {
             max_active: 1,
             max_seeding: 0,
             max_peers: 1,
+            min_free_bytes: 0,
         };
         let mut handshake = vec![19];
         handshake.extend_from_slice(b"BitTorrent protocol");

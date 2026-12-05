@@ -143,6 +143,7 @@ fn config(root: &Path, seed: bool) -> DownloadConfig {
         max_active: 2,
         max_seeding: 0,
         max_peers: 4,
+        min_free_bytes: 0,
     }
 }
 fn ready(client: &Client, id: &str) -> DownloadStatus {
@@ -200,6 +201,60 @@ fn transfer(v1: bool, v2: bool) {
     let resumed = Client::open(config(&download_root, false)).expect("resume");
     let status = ready(&resumed, &id);
     assert_eq!(fs::read(&status.files[0]).expect("resumed data"), data);
+}
+#[test]
+fn a_download_short_of_disk_space_waits_then_completes_once_there_is_room() {
+    let scratch = Scratch::new();
+    let data: Vec<u8> = (0..BLOCK * 4 + 131)
+        .map(|n| ((n * 31 + 7) % 251) as u8)
+        .collect();
+    let (torrent, id) = fixture(&data, true, false);
+    let source = scratch.0.join("source.torrent");
+    fs::write(&source, &torrent).expect("torrent");
+    let seed_root = scratch.0.join("seeder");
+    let seeded = seed_root.join("downloads").join(&id);
+    fs::create_dir_all(&seeded).expect("seed dir");
+    fs::write(seeded.join("movie.bin"), &data).expect("seed");
+    let seeder = Client::open(config(&seed_root, true)).expect("seeder");
+    seeder
+        .ensure(source.to_str().expect("path"))
+        .expect("seed ensure");
+    ready(&seeder, &id);
+    let xt = format!("urn:btih:{id}");
+    let magnet = format!("magnet:?xt={xt}&x.pe=127.0.0.1:{}", seeder.listen_port());
+    let download_root = scratch.0.join("client");
+    // More free space to keep than any disk has: nothing may download.
+    let short = DownloadConfig {
+        min_free_bytes: u64::MAX,
+        ..config(&download_root, false)
+    };
+    let client = Client::open(short).expect("client");
+    client.ensure(&magnet).expect("magnet");
+    let start = Instant::now();
+    let status = loop {
+        let status = client.check(&id).expect("status");
+        if status.message.starts_with("Waiting for disk space") {
+            break status;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "Download does not wait for room: {}",
+            status.message
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.message.contains("free in the download folder"));
+    thread::sleep(Duration::from_millis(500));
+    let status = client.check(&id).expect("status");
+    assert!(!status.ready);
+    assert!(status.progress <= 0.0, "{}", status.progress);
+    assert!(status.message.starts_with("Waiting for disk space"));
+    drop(client);
+    // With room again, the same transfer completes.
+    let client = Client::open(config(&download_root, false)).expect("room");
+    client.ensure(&magnet).expect("magnet again");
+    let status = ready(&client, &id);
+    assert_eq!(fs::read(&status.files[0]).expect("data"), data);
 }
 #[test]
 fn v1_magnet_real_transfer_and_offline_resume() {

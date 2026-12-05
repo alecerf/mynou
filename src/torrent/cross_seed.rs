@@ -1297,6 +1297,7 @@ mod tests {
             max_active: 1,
             max_seeding: 0,
             max_peers: 1,
+            min_free_bytes: 0,
         };
         fs::create_dir_all(&config.state_dir).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

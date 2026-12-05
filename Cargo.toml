@@ -43,7 +43,8 @@ lto = "off"
 codegen-units = 16
 
 [lints.rust]
-# Denied everywhere; src/crypto/sha_arm.rs is the one allowed exception.
+# Denied everywhere; src/crypto/sha_arm.rs and src/disk.rs are the allowed
+# exceptions.
 unsafe_code = "deny"
 
 [lints.clippy]

@@ -45,6 +45,7 @@ const check = (input) => { const problem = input?._check?.(); if (problem) throw
 // units, `zero` is what an empty field means, and `range` is what the service
 // accepts, stored units, so a value out of it is told before saving.
 const MB = 1_000_000;
+const GB = 1_000_000_000;
 const SETTING_GROUPS = [
   ['library', 'Library', 'Where finished films and series are filed.', [
     ['library.movies_root', 'Movies folder', 'text', { folder: true, hint: 'A full path on the Mac running Mynou.' }],
@@ -53,6 +54,7 @@ const SETTING_GROUPS = [
   ['downloads', 'Downloads', 'How the built-in client fetches releases.', [
     ['downloads.enabled', 'Download torrents', 'check', { hint: 'Off: nothing downloads or seeds, and requests wait. Titles already in Plex are still found, for example while you move an existing library.' }],
     ['downloads.data_dir', 'Download folder', 'text', { folder: true, hint: 'A full path on the Mac running Mynou.' }],
+    ['downloads.min_free_bytes', 'Keep free on each disk', 'number', { scale: GB, unit: 'GB', zero: 'No minimum', hint: 'Below this much free space, downloads pause and films and episodes wait to be filed, on the download folder’s disk and on the library’s. Nothing fails: they go on by themselves once there is room again. With no minimum, they still wait when a disk is full.' }],
     ['downloads.max_active', 'Downloads at once', 'number', { zero: 'No limit', hint: 'Empty for no limit: every download runs at once.' }],
     ['downloads.max_peers', 'Peers per download', 'number', { zero: 'No limit', hint: 'More peers, faster downloads. Empty for no limit: as many as the swarm offers and memory allows.' }],
     ['downloads.download_limit_bps', 'Download speed limit', 'number', { scale: MB, unit: 'MB/s', zero: 'No limit' }],

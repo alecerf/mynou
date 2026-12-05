@@ -21,12 +21,13 @@ propose a change, describe it in an issue. Forking is always fine (see
 
 - **Rust 1.99.1.** `rust-toolchain.toml` pins it with Clippy and rustfmt, so
   rustup selects it for you.
-- **Standard library only.** Zero Cargo dependencies, no FFI and no external
-  program at runtime. CI fails if the dependency graph holds anything but
-  `mynou`.
+- **Standard library only.** Zero Cargo dependencies and no external program
+  at runtime. CI fails if the dependency graph holds anything but `mynou`. No
+  FFI either, except the one `fstatfs` call in `src/disk.rs`: the standard
+  library cannot read a disk's free space.
 - **`unsafe` only where the standard library offers no safe way**, such as
-  processor intrinsics. `unsafe_code` is denied in `Cargo.toml`; the one
-  module that needs it allows it explicitly.
+  processor intrinsics or that `fstatfs` call. `unsafe_code` is denied in
+  `Cargo.toml`; the two modules that need it allow it explicitly.
 - **macOS on Apple Silicon** is the only platform, and CI runs there.
 
 ## Check your change
