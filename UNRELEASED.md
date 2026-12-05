@@ -5,3 +5,7 @@ Cross-seed discovery now searches for every complete transfer Mynou seeds, inclu
 ## Added: IRC announcements with a release name and a download link
 
 An IRC source can now read announcements that name a release and link to it, through a declarative pattern and a download link template filled from saved secrets, and accept up to 4 announcers given as `nick!user@host` or a bare nickname; each release joins the feed watch of the indexer you name, so the same wanted titles, library upgrades and profiles decide, and nothing is downloaded while downloads are off.
+
+## Fixed: Watchlist requests for titles Mynou already fetches no longer show a conflict
+
+A friend's watchlist request for a film or episode that the operator's own request or a followed series already covers now follows that work, active and then ready, when it goes to the same library under the profile that governs the title, its own profile first.

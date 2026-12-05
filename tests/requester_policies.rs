@@ -176,7 +176,7 @@ fn conflicting_profiles_and_destinations_do_not_merge_unadmitted_demand() {
     assert_eq!(job(&engine, "alice").id, job(&engine, "bob").id);
 }
 #[test]
-fn uncaptured_operator_jobs_require_verified_ready_imports_and_compatible_quality() {
+fn operator_jobs_carry_demands_unless_their_ready_imports_left_the_destination() {
     for case in [
         "pending",
         "foreign",
@@ -282,13 +282,21 @@ fn uncaptured_operator_jobs_require_verified_ready_imports_and_compatible_qualit
         let journal = jobs_state::fingerprint(&cfg.store_dir);
         enable(&engine, "alice");
         engine.sync_requesters().unwrap();
-        let admitted = matches!(case, "valid" | "accepted_baseline");
-        let row = demand(&engine, "alice");
-        assert_eq!(
-            row.get("state").unwrap().as_str(),
-            Some(if admitted { "ready" } else { "conflict" }),
-            "{case}"
+        // The operator's work carries the demand while it fetches, and once
+        // ready whatever release it recorded, as long as its files are in
+        // place under the destination.
+        let admitted = !matches!(
+            case,
+            "foreign" | "missing" | "directory" | "parent" | "symlink_file" | "symlink_parent"
         );
+        let expected = match case {
+            "pending" => "active",
+            _ if admitted => "ready",
+            _ => "conflict",
+        };
+        let row = demand(&engine, "alice");
+        let state = row.get("state").and_then(Value::as_str);
+        assert_eq!(state, Some(expected), "{case}");
         assert_eq!(
             row.get("admitted_at") != Some(&Value::Null),
             admitted,

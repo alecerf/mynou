@@ -24,46 +24,42 @@ use std::{
 fn current_job(store: &mut Store, request: &Request) -> Result<Option<Job>> {
     store.current_media_job(&request.media_key())
 }
-fn compatible(config: &crate::config::Config, demand: &Demand, job: &Job) -> Result<bool> {
-    if let Some(p) = &job.requester {
-        return Ok(p.capture == demand.capture
-            && (job.state != "ready"
-                || crate::organizer::check_retained_imports(job, config).is_ok()));
-    }
-    // Uncaptured work cannot promise a frozen profile or destination after restart.
-    if job.state != "ready" || job.imports.is_empty() {
-        return Ok(false);
-    }
-    let capture = Capture::new(
-        config,
-        &Policy {
-            enabled: true,
-            ..Policy::initial(config)
-        },
-        &job.request.kind,
-    )?;
-    let root = Path::new(if job.request.kind == "movie" {
-        &capture.movies_root
+/// Whether the operator's own work fulfils a demand: a request the operator
+/// made or a followed series submitted, which carries no captured policy.
+/// That work is selected and imported under the current configuration, so
+/// this is checked again on every pass instead of being promised once. The
+/// demand needs the same library root and the profile the job is selected
+/// under, title binding first as `Engine::configuration_for` applies it.
+/// Once the work is ready, its recorded files must be in place under that
+/// root; ready work without recorded files is media Plex already has.
+fn operator_covers(
+    config: &crate::config::Config,
+    demand: &Demand,
+    job: &Job,
+    binding: Option<&str>,
+) -> bool {
+    let kind = demand.request.kind.as_str();
+    let capture = &demand.capture;
+    let (wanted, library) = if kind == "movie" {
+        (&capture.movies_root, &config.movies_root)
     } else {
-        &capture.series_root
-    });
-    Ok(capture == demand.capture
-        && crate::organizer::check_retained_imports(job, config).is_ok()
-        // Even a shared operator job must satisfy the new demand's destination.
-        && job.imports.iter().all(|file| {
-            let path = Path::new(file);
-            path != root && path.starts_with(root)
-        })
-        && job.release.as_ref().map_or_else(
-            || capture.profile == crate::selection::Profile::default(),
-            |r| {
-                r.profile == capture.profile_name
-                    && capture
-                        .profile
-                        .assess_with_runtime(&r.title, &job.request.title, r.size_bytes, Some(1), job.request.runtime_minutes, job.request.original_language.as_deref())
-                        .accepted
-            },
-        ))
+        (&capture.series_root, &config.series_root)
+    };
+    let root = Path::new(wanted);
+    // A bound title is selected under its binding whatever the demand
+    // captured, and a binding whose profile was removed fails both alike.
+    let profile = crate::profiles::resolve(config, kind, Some(capture), binding).ok();
+    let governing = crate::profiles::resolve(config, kind, None, binding).ok();
+    if root != library.as_path() || profile != governing {
+        return false;
+    }
+    // Even a shared operator file must lie under the demand's root.
+    job.state != "ready"
+        || (crate::organizer::check_retained_imports(job, config).is_ok()
+            && job.imports.iter().all(|file| {
+                let path = Path::new(file);
+                path != root && path.starts_with(root)
+            }))
 }
 pub(crate) fn interest(
     ledger: &impl LedgerRead,
@@ -194,6 +190,20 @@ impl Engine {
         }
         Ok(config)
     }
+    /// Whether `job`, the work that already holds or fetches a demand's
+    /// media, fulfils the demand, which then follows it. A friend's request
+    /// must carry the demand's very capture, its own provenance; the
+    /// operator's work is checked against the current configuration.
+    fn covers(&self, demand: &Demand, job: &Job) -> Result<bool> {
+        let Some(p) = &job.requester else {
+            let binding = self.title_binding(&job.request)?;
+            let covered = operator_covers(&self.config, demand, job, binding.as_deref());
+            return Ok(covered);
+        };
+        Ok(p.capture == demand.capture
+            && (job.state != "ready"
+                || crate::organizer::check_retained_imports(job, &self.config).is_ok()))
+    }
     pub fn requesters(&self) -> Result<Value> {
         let ledger = lock(&self.requester_store)?;
         let mut v = Value::object();
@@ -294,6 +304,10 @@ impl Engine {
                     let job = jobs
                         .get(d.job_id.as_deref().ok_or("Requester: missing job")?)?
                         .ok_or("Requester: acquisition is missing")?;
+                    // The operator's own work is never retried for a demand.
+                    if job.requester.is_none() {
+                        return Err("Requester: retry the operator's request itself".into());
+                    }
                     if !matches!(job.state.as_str(), "failed" | "cancelled" | "wanted") {
                         return Err("Requester: acquisition is not retryable".into());
                     }
@@ -453,10 +467,15 @@ impl Engine {
                     }
                 }
                 let existing = current_job(jobs, &demand.request)?;
+                // No acquisition is created beside the operator's own work, so
+                // it takes every demand it covers, whatever the others captured.
+                if existing.as_ref().is_some_and(|j| j.requester.is_none()) {
+                    conflict = false;
+                }
                 if conflict
                     || existing
                         .as_ref()
-                        .is_some_and(|job| !compatible(&self.config, &demand, job).unwrap_or(false))
+                        .is_some_and(|job| !self.covers(&demand, job).unwrap_or(false))
                 {
                     demand.state = "conflict".into();
                     demand.outcome = "conflict".into();
@@ -489,14 +508,17 @@ impl Engine {
         let mut linked = ledger.state.clone();
         for (mut demand, existing) in admitted {
             let job = if let Some(job) = existing {
-                if !compatible(&self.config, &demand, &job)? {
+                if !self.covers(&demand, &job)? {
                     return Err("Requester: reservation conflicts with queued acquisition".into());
                 }
                 // Only a retry reserves a demand already linked to its failed
                 // acquisition. Requeuing it here resumes a retry interrupted
                 // between its two writes. If requeuing fails, the demand stays
-                // reserved so that a later pass tries again.
-                if demand.job_id.as_deref() == Some(job.id.as_str())
+                // reserved so that a later pass tries again. A demand the
+                // operator's own work carries comes back here after a conflict:
+                // that work is never requeued for it.
+                if job.requester.is_some()
+                    && demand.job_id.as_deref() == Some(job.id.as_str())
                     && matches!(job.state.as_str(), "failed" | "cancelled" | "wanted")
                 {
                     match jobs.retry(&job.id) {
@@ -549,14 +571,17 @@ impl Engine {
                 let job = jobs
                     .get(id)?
                     .ok_or("Requester: recorded acquisition is missing")?;
-                let outcome = if job.state == "ready" {
-                    if compatible(&self.config, &demand, &job)? {
-                        "ready"
-                    } else {
-                        "conflict"
-                    }
+                // The operator's own work follows the current configuration and
+                // title binding, so the demands it carries are checked on every
+                // pass, not only once it is ready.
+                let outcome = if (job.state == "ready" || job.requester.is_none())
+                    && !self.covers(&demand, &job)?
+                {
+                    "conflict"
+                } else if job.state == "ready" {
+                    "ready"
                 } else {
-                    &job.state
+                    job.state.as_str()
                 };
                 if matches!(outcome, "ready" | "conflict") {
                     demand.state = outcome.into();
