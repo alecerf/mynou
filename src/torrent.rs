@@ -5649,7 +5649,7 @@ mod control_runtime_tests {
         meta.piece_length = 4 * CHUNK;
         meta.pieces = vec![Some(crate::crypto::sha1(&payload))];
         meta.v2_pieces = vec![None];
-        fs::write(root.join("file-0"), &first).unwrap();
+        fs::write(root.join("file-0"), first).unwrap();
         fs::write(root.join("file-2"), b"").unwrap();
         fs::write(root.join("file-3"), &last).unwrap();
         assert!(piece_on_disk(&meta, &root, 0));
@@ -5675,7 +5675,7 @@ mod control_runtime_tests {
         // A byte changed past the first read fails the piece.
         let mut changed = last.clone();
         changed[CHUNK + 1] ^= 1;
-        fs::write(root.join("file-3"), &changed).unwrap();
+        fs::write(root.join("file-3"), changed).unwrap();
         assert!(!piece_on_disk(&meta, &root, 0));
         let refused = Served::default().block(&meta, &root, 0, 0..BLOCK);
         assert_eq!(refused.unwrap_err(), "Seeding data has been modified");

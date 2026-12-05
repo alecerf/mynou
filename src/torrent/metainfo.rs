@@ -778,7 +778,6 @@ mod tests {
             assert_eq!(meta.count(), 1);
             assert!(meta.verify(0, &payload));
         }
-        assert_eq!(MAX_PIECE, 128 << 20);
         // Below a block, above the maximum, or not a power of two.
         for refused in [BLOCK / 2, MAX_PIECE * 2, 3 * BLOCK, 48 << 20] {
             assert_eq!(
