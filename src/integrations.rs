@@ -31,7 +31,8 @@ pub const NO_RELEASE: &str =
 pub const NO_INDEXER: &str = "Search: no indexer configured";
 pub const NO_INDEXER_ANSWER: &str = "Search: no indexer returned a usable response";
 /// The outcome of a requester account poll that ran out of time, before or
-/// during a Plex request.
+/// during a Plex request, or during a catalog request before it resolved any
+/// watchlist entry.
 pub(crate) const PLEX_POLL_DEADLINE: &str = "Plex account poll deadline reached";
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(3_600);
 const CATALOG_CACHE_BYTES: usize = 32 * 1024 * 1024;

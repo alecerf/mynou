@@ -849,6 +849,16 @@ impl Engine {
                         Progress::Continue(sweep),
                         progress,
                     )?;
+                    // A catalog request cut short by the account's own time
+                    // budget is not a failure: the next pass resumes at this
+                    // entry. Only a pass that resolved nothing says so.
+                    if Instant::now() >= deadline {
+                        return if progress.items > 0 {
+                            Ok(false)
+                        } else {
+                            Err(integrations::PLEX_POLL_DEADLINE.to_owned())
+                        };
+                    }
                     return Err(error);
                 }
             };
@@ -879,6 +889,7 @@ impl Engine {
             batch.extend(expanded);
             sweep.cursor = after;
             sweep.observe(&origin);
+            progress.items += 1;
         }
         let mut finished = false;
         let next = if page.complete && page.next.consistent {
@@ -1079,6 +1090,8 @@ struct SweepReport {
     requests: u64,
     rows: u64,
     commits: u64,
+    /// Watchlist entries resolved, whatever they expanded to.
+    items: u64,
     published: bool,
     restarted: bool,
 }
