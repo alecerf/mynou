@@ -523,7 +523,7 @@ in the [release notes](https://github.com/alecerf/mynou/releases).
 
 ## Build from source
 
-With Rust 1.99.1, which `rust-toolchain.toml` pins, and no network access:
+With Rust 1.100.1, which `rust-toolchain.toml` pins, and no network access:
 
 ```sh
 cargo build --release --offline --locked

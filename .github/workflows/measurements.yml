@@ -91,13 +91,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust 1.99.1
+      - name: Install Rust 1.100.1
         timeout-minutes: 5
-        run: rustup toolchain install 1.99.1 --profile minimal
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Compile the optimized library harness once
         id: compile
         timeout-minutes: 20
-        run: cargo +1.99.1 test --release --lib --no-run --offline --locked --message-format=json > "$RUNNER_TEMP/load-build.jsonl"
+        run: cargo +1.100.1 test --release --lib --no-run --offline --locked --message-format=json > "$RUNNER_TEMP/load-build.jsonl"
       - name: Resolve the library test executable
         id: harness
         run: |
