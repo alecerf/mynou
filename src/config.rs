@@ -768,9 +768,10 @@ pub fn from_json(v: &Value, base: &Path) -> Result<Config> {
         .iter()
         .filter_map(|s| s.announcement_release.as_ref())
     {
-        if !sources.iter().any(|s| {
-            s.options.id.as_deref() == Some(&release.indexer) && s.options.watch.enabled
-        }) {
+        if !sources
+            .iter()
+            .any(|s| s.options.id.as_deref() == Some(&release.indexer) && s.options.watch.enabled)
+        {
             return Err("IRC: a release format needs a watched indexer with that id".into());
         }
     }

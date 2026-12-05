@@ -555,7 +555,11 @@ mod tests {
         assert_eq!(seen.record.seen[2..], [id(5), id(6)]);
         // A later poll that lists them finds nothing new.
         let polled = [id(6), id(5), id(1)];
-        assert!(observe(&seen.record, &refs(&polled), 200, 10).fresh.is_empty());
+        assert!(
+            observe(&seen.record, &refs(&polled), 200, 10)
+                .fresh
+                .is_empty()
+        );
         assert!(announced(&base, &refs(&heard), 101 + STALE_SECS).is_none());
     }
 
