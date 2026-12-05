@@ -1,5 +1,5 @@
 use super::*;
-use crate::{crypto::x25519_public_key, net::HttpClient, netstack::IpConfig};
+use crate::{crypto::x25519_public_key, net::HttpClient, netstack::IpConfig, store::GatedOutput};
 use std::{
     collections::BTreeMap,
     net::{Ipv4Addr, SocketAddr, UdpSocket},
@@ -775,7 +775,7 @@ fn tunnel_http_ignores_environment_proxies() {
         .env("all_proxy", "http://127.0.0.1:9")
         .env_remove("NO_PROXY")
         .env_remove("no_proxy")
-        .output()
+        .gated_output()
         .unwrap();
     assert!(
         output.status.success(),

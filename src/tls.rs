@@ -1779,6 +1779,7 @@ pub(crate) mod tests {
     #[test]
     fn https_connector_authenticates_the_url_host_and_rejects_downgrades() {
         use crate::net::{HttpClient, HttpConnector, NetworkStream};
+        use crate::store::GatedOutput;
         use std::sync::{Arc, Mutex};
         const CHILD: &str = "MYNOU_HTTPS_CONNECTOR_FIXTURE";
         if std::env::var_os(CHILD).is_none() {
@@ -1794,7 +1795,7 @@ pub(crate) mod tests {
                     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                         .join("src/pki/fixtures/rsa-root.pem"),
                 )
-                .output()
+                .gated_output()
                 .unwrap();
             assert!(
                 output.status.success(),
