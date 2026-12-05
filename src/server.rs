@@ -559,7 +559,7 @@ fn connection(
     }
     match route(engine, &method, &path, &body) {
         Ok((status, value)) => respond(stream, status, value),
-        Err(e) => respond(stream, 400, error(&e)),
+        Err(e) => respond(stream, crate::exclusions::status(&e), error(&e)),
     }
 }
 const FOREIGN: &str = "Mynou answers only its own host names and pages; add this name to the allowed host names in Settings, Network";
@@ -1032,12 +1032,24 @@ pub(crate) fn route(
                 engine.title_profile_control(&crate::profiles::ControlRequest::from_json(&v)?)?,
             ))
         }
+        ("GET", path) if path == "/api/exclusions" || path.starts_with("/api/exclusions?") => {
+            let query = path.split_once('?').map_or("", |(_, query)| query);
+            let query = crate::exclusions::PageQuery::parse(query)?;
+            Ok((200, engine.exclusions(&query)?))
+        }
+        ("POST", "/api/exclusions/control") => {
+            let v = control_body(body, &["action", "items"], false)?;
+            let control = crate::exclusions::ControlRequest::from_json(&v)?;
+            Ok((200, engine.exclusion_control(&control)?))
+        }
         ("POST", "/api/jobs") => {
             let mut v = json::parse(
                 std::str::from_utf8(body).map_err(|_| "Request body is not valid UTF-8")?,
             )?;
             let profile = take(&mut v, "profile");
             let request = Request::from_json(&v)?;
+            // An excluded title is refused before anything is kept for it.
+            engine.refuse_excluded(&request)?;
             // The quality profile chosen when adding, kept before the first search.
             if let Some(profile) = profile {
                 let profile = profile.as_str().ok_or("profile must be a profile name")?;

@@ -673,6 +673,7 @@ impl Engine {
         // Series seasons searched for a pack in this pass.
         let mut seasons = std::collections::BTreeSet::new();
         let deadline = started + Duration::from_secs(90);
+        let excluded = self.exclusion_set()?;
         for job in eligible.into_iter().take(self.config.monitoring.max_checks) {
             if self.stopped.load(Ordering::Acquire) || started.elapsed() >= Duration::from_secs(90)
             {
@@ -689,6 +690,11 @@ impl Engine {
                 // Resource/durability failures must reach the caller, rather
                 // than pretending the record was changed by another operator.
                 store.record_monitor_check(&job.id, at)?;
+            }
+            // An excluded title keeps the file it has: it is not upgraded.
+            if excluded.job(&job).is_some() {
+                entries.push(entry(&job, "excluded"));
+                continue;
             }
             let media_key = job.request.media_key();
             if let Some(pending) = lock(&self.store)?.pending_for(&media_key)? {

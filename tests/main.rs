@@ -22,6 +22,7 @@ mod automation;
 mod cross_seed;
 mod cross_seed_discovery;
 mod episode_numbering;
+mod exclusions;
 mod feed_watching;
 mod http_connector;
 mod import_layout;

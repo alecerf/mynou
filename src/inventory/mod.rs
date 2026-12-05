@@ -470,6 +470,7 @@ pub(crate) fn store_name(directory: &std::path::Path) -> &'static str {
         "feeds" => "Feed storage",
         "transfers" => "Transfer storage",
         "profiles" => "Title profile storage",
+        "exclusions" => "Exclusion storage",
         _ => "Inventory storage",
     }
 }

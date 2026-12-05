@@ -115,6 +115,10 @@ pub struct Engine {
     pub(crate) packs_read: Mutex<crate::pack::Inspected>,
     /// Leaf lock: per-title profile bindings, read while other locks are held.
     pub(crate) title_profiles: Mutex<crate::profiles::TitleProfiles>,
+    /// Leaf lock: the titles Mynou never acquires, read while other locks are held.
+    pub(crate) exclusions: Mutex<crate::exclusions::Exclusions>,
+    /// One pass at a time brings the requests in line with the exclusions.
+    pub(crate) exclusion_sweep: Mutex<()>,
     pub(crate) read_only: bool,
     pub stopped: AtomicBool,
     pub last_sync_error: Mutex<Option<String>>,
@@ -333,6 +337,7 @@ impl Engine {
             crate::indexers::feed::FeedStore::open(&config.store_dir, &config, read_only)?;
         let series_store = crate::series::SeriesStore::open(&config.store_dir, read_only)?;
         let title_profiles = crate::profiles::TitleProfiles::open(&config.store_dir, read_only)?;
+        let exclusions = crate::exclusions::Exclusions::open(&config.store_dir, read_only)?;
         let cross_seed_store =
             crate::indexers::cross_seed::store::DiscoveryStore::open(&config.store_dir, read_only)?;
         let requester_store =
@@ -381,6 +386,8 @@ impl Engine {
             upgrade_lock: Mutex::new(()),
             packs_read: Mutex::new(crate::pack::Inspected::default()),
             title_profiles: Mutex::new(title_profiles),
+            exclusions: Mutex::new(exclusions),
+            exclusion_sweep: Mutex::new(()),
             read_only,
             stopped: AtomicBool::new(false),
             last_sync_error: Mutex::new(None),
@@ -416,6 +423,9 @@ impl Engine {
     }
 
     pub fn submit(&self, request: Request) -> Result<Vec<Job>> {
+        // An excluded title is refused before the catalog is asked, and an
+        // episode again once the catalog named it. Exclusion wins until lifted.
+        self.refuse_excluded(&request)?;
         if request.kind == "series" {
             let record = self.track_series(&request, false, false)?;
             let id = record
@@ -451,6 +461,9 @@ impl Engine {
             return Ok(jobs);
         }
         let requests = integrations::expand(&self.config, &request)?;
+        for request in &requests {
+            self.refuse_excluded(request)?;
+        }
         let jobs = {
             let mut store = lock(&self.store)?;
             requests
@@ -468,6 +481,7 @@ impl Engine {
         if self.read_only {
             return Err("Read-only preview cannot record a chosen release".into());
         }
+        self.refuse_excluded(request)?;
         let config = self.configuration_for_request(request)?;
         let (selected, _) = integrations::pick_release_before(
             &config,
@@ -543,7 +557,13 @@ impl Engine {
                 if request.kind == "series" {
                     self.track_series(&request, false, false)?;
                 } else {
-                    self.submit(request)?;
+                    // An excluded title stays on the watchlist and is not requested.
+                    match self.submit(request) {
+                        Err(error) if crate::exclusions::refused(&error) => {}
+                        other => {
+                            other?;
+                        }
+                    }
                 }
             }
             // Nothing is removed without requester accounts, so a changed
@@ -597,6 +617,12 @@ impl Engine {
     }
 
     pub fn retry(&self, id: &str) -> Result<Job> {
+        // Exclusion wins: lifting it queues again what it cancelled.
+        let job = lock(&self.store)?.get(id)?.ok_or("Unknown job")?;
+        let excluded = self.exclusion_set()?.job(&job).cloned();
+        if let Some(exclusion) = excluded {
+            return Err(crate::exclusions::refusal(&exclusion));
+        }
         self.requester_retry_allowed(id)?;
         let mut store = lock(&self.store)?;
         store.get(id)?.ok_or("Unknown job")?;
@@ -1093,6 +1119,7 @@ impl Engine {
                 while !engine.stopped.load(Ordering::Acquire) {
                     engine.refresh_stats();
                     engine.maintain_manual_torrents();
+                    engine.settle_exclusions_if_needed();
                     engine.wait(60_000);
                 }
             }));
@@ -1678,6 +1705,12 @@ impl Engine {
             if job.files.len() != 1 || Path::new(&job.files[0]) != expected {
                 return Err("Mapped torrent file differs from the retained verified path".into());
             }
+        }
+        // An exclusion that arrived while this lease ran wins: nothing is
+        // imported, and the transfer stays as it is until it is lifted.
+        if self.excluded_job(job)? {
+            job.next_attempt_at = store::now().saturating_add(60);
+            return Ok(());
         }
         // Group ownership serializes claims. Organizer compares existing bytes and
         // publishes one destination, including recovery after a pre-journal crash.

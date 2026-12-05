@@ -485,6 +485,7 @@ impl Engine {
         source: &str,
         name: &str,
     ) -> Result<crate::store::Job> {
+        self.refuse_excluded(request)?;
         let config = self.configuration_for_request(request)?;
         let (profile, _) = config.selection.profile(&request.kind)?;
         let job = {

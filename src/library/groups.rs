@@ -276,6 +276,12 @@ impl Engine {
                     .into(),
             );
         }
+        // A replacement imports one file for every owner: none may be excluded.
+        if query.action != "baseline" {
+            for job in &initial {
+                self.refuse_excluded(&job.request)?;
+            }
+        }
         if !group_title_matches(&initial, &query.release_title) {
             return Err(
                 "Release title does not match the complete captured source range or season".into(),

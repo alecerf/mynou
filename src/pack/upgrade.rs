@@ -209,6 +209,8 @@ impl Engine {
             return Ok(None);
         }
         let mut parents = Vec::new();
+        // An excluded episode is not upgraded: its file stays as it is.
+        let excluded = self.exclusion_set()?;
         {
             let requesters = lock(&self.requester_store)?;
             let mut jobs = lock(&self.store)?;
@@ -218,6 +220,7 @@ impl Engine {
                     continue;
                 };
                 if job.state == "ready"
+                    && excluded.job(&job).is_none()
                     && job.request.kind == "episode"
                     && !job.imports.is_empty()
                     && job.release.is_some()

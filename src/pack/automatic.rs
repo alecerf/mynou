@@ -229,7 +229,15 @@ pub(super) fn season_size(record: &Record, season: u32) -> u32 {
         .count() as u32
 }
 
-pub(super) fn capture_scope(record: &Record, store: &mut Store, season: u32) -> Result<Scope> {
+/// The aired, missing episodes a season pack should bring. Excluded
+/// episodes are left out: a pack serves only the others, and the scope
+/// changes, discarding earlier previews, when an exclusion changes.
+pub(super) fn capture_scope(
+    record: &Record,
+    store: &mut Store,
+    season: u32,
+    excluded: &crate::exclusions::Set,
+) -> Result<Scope> {
     if season > 9999
         || !record
             .plan
@@ -266,7 +274,8 @@ pub(super) fn capture_scope(record: &Record, store: &mut Store, season: u32) -> 
     // Each candidate reads only its own media identity.
     let mut missing = Vec::with_capacity(episodes.len());
     for episode in episodes {
-        if !store.media_exists(&record.episode_request(&episode).media_key())? {
+        let request = record.episode_request(&episode);
+        if excluded.covering(&request).is_none() && !store.media_exists(&request.media_key())? {
             missing.push(episode);
         }
     }
@@ -510,7 +519,7 @@ impl Engine {
             let mut series = lock(&self.series_store)?;
             let record = series.get(id)?.ok_or("Unknown tracked series")?;
             let mut jobs = lock(&self.store)?;
-            capture_scope(&record, &mut jobs, season)?
+            capture_scope(&record, &mut jobs, season, &self.exclusion_set()?)?
         };
         if scope.episodes.is_empty() {
             return Ok(None);
@@ -572,7 +581,7 @@ impl Engine {
             let record = series.get(id)?.ok_or("Unknown tracked series")?;
             {
                 let mut jobs = lock(&self.store)?;
-                capture_scope(&record, &mut jobs, query.season)?
+                capture_scope(&record, &mut jobs, query.season, &self.exclusion_set()?)?
             }
         };
         if query.scope_id.as_ref().is_some_and(|id| id != &scope.id) {
@@ -719,7 +728,8 @@ impl Engine {
             let mut series = lock(&self.series_store)?;
             let current = series.get(id)?.ok_or("Unknown tracked series")?;
             let mut jobs = lock(&self.store)?;
-            if capture_scope(&current, &mut jobs, query.season)?.id != scope.id
+            let excluded = self.exclusion_set()?;
+            if capture_scope(&current, &mut jobs, query.season, &excluded)?.id != scope.id
                 || self.stopped.load(Ordering::Acquire)
                 || Instant::now() >= deadline
             {
