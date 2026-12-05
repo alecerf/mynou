@@ -1317,7 +1317,7 @@ fn tmdb_season(config: &Config, id: u64, season: u32, deadline: Instant) -> Resu
         .get("episodes")
         .and_then(Value::as_array)
         .ok_or("TMDB catalog: missing episodes")?;
-    Ok(items.clone())
+    Ok(items.to_vec())
 }
 
 /// The episodes of the `chosen` seasons as Plex's catalog lists them, in
