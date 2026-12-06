@@ -52,9 +52,10 @@ class SelectionTests(unittest.TestCase):
         installer = ci.select(["install.sh"])
         self.assertTrue(installer["tooling"])
         self.assertFalse(installer["tests"] or installer["build"])
-        package = ci.select([".github/scripts/publish-release.sh"])
-        self.assertTrue(package["tooling"] and package["build"])
-        self.assertFalse(package["tests"])
+        for path in (".github/scripts/publish-release.sh", ".github/scripts/codesign-release.sh"):
+            package = ci.select([path])
+            self.assertTrue(package["tooling"] and package["build"])
+            self.assertFalse(package["tests"])
 
     def test_selector_and_native_workflow_validate_themselves(self):
         for path in [*ci.CONTROL, ".github/workflows/ci.yml"]:
