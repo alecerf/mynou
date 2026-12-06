@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 
 const MAX_HEADER: usize = 65_536;
 const MAX_LINE: usize = 8_192;
+/// The parts of a response a read failure names.
+const HEAD: &str = "response head";
+const CHUNKS: &str = "chunked body";
+const PROXY: &str = "proxy response";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Url {
@@ -503,7 +507,7 @@ impl HttpClient {
             .write_all(head.as_bytes())
             .and_then(|()| transport.write_all(body))
             .and_then(|()| transport.flush())
-            .map_err(|_| "Unable to write HTTP request")?;
+            .map_err(|error| format!("Unable to write HTTP request: {}", io_cause(&error)))?;
         read_response(BufReader::new(transport), method == "HEAD", self.max_body)
     }
 }
@@ -628,12 +632,12 @@ fn connect_tunnel<R: Read + Write>(stream: &mut R, url: &Url) -> Result<()> {
         .map_err(|_| "Unable to write HTTP tunnel request")?;
     let mut reader = BufReader::new(stream);
     let mut budget = MAX_HEADER;
-    let line = read_line(&mut reader, &mut budget)?;
+    let line = read_line(&mut reader, &mut budget, PROXY)?;
     let mut fields = line.splitn(3, ' ');
     if !matches!(fields.next(), Some("HTTP/1.0" | "HTTP/1.1")) || fields.next() != Some("200") {
         return Err("Proxy rejected the HTTPS tunnel".into());
     }
-    let headers = read_headers(&mut reader, &mut budget)?;
+    let headers = read_headers(&mut reader, &mut budget, PROXY)?;
     if headers.contains_key("transfer-encoding")
         || headers
             .get("content-length")
@@ -741,35 +745,146 @@ fn validate_header(name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_line<R: BufRead>(reader: &mut R, budget: &mut usize) -> Result<String> {
+/// An I/O failure in a few words. Mynou's own streams (deadline, tunnel,
+/// TLS) explain themselves in fixed text; system errors are named by kind.
+fn io_cause(error: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    if let Some(inner) = error.get_ref() {
+        let text = inner.to_string();
+        return text.chars().filter(|c| !c.is_control()).take(80).collect();
+    }
+    match error.kind() {
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => "deadline exceeded",
+        ErrorKind::ConnectionReset => "connection reset",
+        ErrorKind::ConnectionAborted => "connection aborted",
+        ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe => "connection closed",
+        _ => "network error",
+    }
+    .into()
+}
+
+/// Which phase of a request a client message belongs to, first match wins.
+/// Read failures name their part of the response, so a TLS failure while
+/// reading the head counts as the head.
+const PHASES: &[(&str, &str)] = &[
+    ("chunk", "body"),
+    ("HTTP body", "body"),
+    ("response body", "body"),
+    ("trailer", "body"),
+    ("compression", "body"),
+    (HEAD, "headers"),
+    ("HTTP status", "headers"),
+    ("informational", "headers"),
+    ("Ambiguous HTTP framing", "headers"),
+    ("content length", "headers"),
+    ("transfer encoding", "headers"),
+    ("separator", "headers"),
+    ("Too many HTTP headers", "headers"),
+    ("Missing HTTP response", "headers"),
+    ("redirect", "headers"),
+    ("write HTTP request", "request"),
+    (PROXY, "connect"),
+    ("tunnel request", "connect"),
+    ("Proxy", "connect"),
+    ("TLS", "tls"),
+    ("request", "request"),
+    ("HTTP method", "request"),
+    ("Invalid HTTP header", "request"),
+    ("Reserved HTTP", "request"),
+    ("timeout is too large", "request"),
+    ("URL", "request"),
+];
+/// Why a request failed, first match wins.
+const CAUSES: &[(&str, &str)] = &[
+    ("TLS record is missing", "tls_truncated"),
+    ("deadline", "deadline"),
+    ("reset", "reset"),
+    ("closed", "closed"),
+    ("aborted", "aborted"),
+    ("Tunnel operation failed", "aborted"),
+    ("revoked", "revoked"),
+    ("queue is full", "busy"),
+    ("DNS", "dns"),
+    ("resolve", "dns"),
+    ("establish", "unreachable"),
+    ("alert", "tls_alert"),
+    ("certificate", "tls_certificate"),
+    ("trust", "tls_certificate"),
+    ("TLS", "tls"),
+    ("too long", "too_large"),
+    ("too large", "too_large"),
+    ("exceed", "too_large"),
+    ("Too many", "too_large"),
+    ("compression", "compressed"),
+    ("roxy", "proxy"),
+    ("network error", "network"),
+];
+
+fn code_in(
+    message: &str,
+    table: &[(&str, &'static str)],
+    otherwise: &'static str,
+) -> &'static str {
+    table
+        .iter()
+        .find(|(needle, _)| message.contains(needle))
+        .map_or(otherwise, |&(_, code)| code)
+}
+
+/// The phase of a failed request (`connect`, `tls`, `request`, `headers` or
+/// `body`) and its cause, as fixed codes read from the client's message.
+/// Only the codes may be shown where the message may not.
+pub(crate) fn failure_codes(message: &str) -> (&'static str, &'static str) {
+    let phase = code_in(message, PHASES, "connect");
+    (phase, code_in(message, CAUSES, "invalid"))
+}
+
+fn incomplete(what: &str, error: &std::io::Error) -> String {
+    format!("Incomplete HTTP {what}: {}", io_cause(error))
+}
+
+/// One CRLF-terminated line of `part` of a response. Bytes that are not
+/// UTF-8, which header values may carry (obs-text), are replaced.
+fn read_line<R: BufRead>(reader: &mut R, budget: &mut usize, part: &str) -> Result<String> {
     let limit = MAX_LINE.min(*budget);
     let mut line = Vec::new();
     let read = reader
         .take((limit + 1) as u64)
         .read_until(b'\n', &mut line)
-        .map_err(|_| "Unable to read HTTP response or deadline exceeded")?;
-    if read == 0 || read > limit || !line.ends_with(b"\r\n") {
-        return Err("HTTP line is missing, too long or invalid".into());
+        .map_err(|error| format!("Unable to read HTTP {part}: {}", io_cause(&error)))?;
+    if read > limit && limit < MAX_LINE {
+        return Err(format!("HTTP {part} exceeds the limit"));
+    }
+    if read > limit {
+        return Err(format!("HTTP {part} line is too long"));
+    }
+    if !line.ends_with(b"\n") {
+        return Err(format!("HTTP connection closed during the {part}"));
+    }
+    if !line.ends_with(b"\r\n") {
+        return Err(format!("HTTP {part} line does not end with CRLF"));
     }
     *budget -= read;
     line.truncate(line.len() - 2);
-    String::from_utf8(line).map_err(|_| "HTTP header is not UTF-8".into())
+    Ok(String::from_utf8_lossy(&line).into_owned())
 }
 
 fn read_headers<R: BufRead>(
     reader: &mut R,
     budget: &mut usize,
+    part: &str,
 ) -> Result<BTreeMap<String, String>> {
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     for _ in 0..256 {
-        let line = read_line(reader, budget)?;
+        let line = read_line(reader, budget, part)?;
         if line.is_empty() {
             return Ok(headers);
         }
         let (name, value) = line
             .split_once(':')
             .ok_or("HTTP header is missing a separator")?;
-        validate_header(name, value)?;
+        let invalid = |_| format!("Invalid HTTP header in the {part}");
+        validate_header(name, value).map_err(invalid)?;
         let name = name.to_ascii_lowercase();
         let value = value.trim_matches([' ', '\t']);
         if let Some(existing) = headers.get_mut(&name) {
@@ -791,7 +906,7 @@ fn read_headers<R: BufRead>(
 fn read_response<R: BufRead>(mut reader: R, head_only: bool, max_body: usize) -> Result<Response> {
     let mut budget = MAX_HEADER;
     for interim in 0..=4 {
-        let line = read_line(&mut reader, &mut budget)?;
+        let line = read_line(&mut reader, &mut budget, HEAD)?;
         let mut fields = line.splitn(3, ' ');
         let version = fields.next().unwrap_or_default();
         let status_text = fields.next().unwrap_or_default();
@@ -805,7 +920,7 @@ fn read_response<R: BufRead>(mut reader: R, head_only: bool, max_body: usize) ->
         if !(100..=599).contains(&status) || status == 101 {
             return Err("Unsupported HTTP status".into());
         }
-        let headers = read_headers(&mut reader, &mut budget)?;
+        let headers = read_headers(&mut reader, &mut budget, HEAD)?;
         if status < 200 {
             if interim == 4 {
                 return Err("Too many informational HTTP responses".into());
@@ -835,14 +950,14 @@ fn read_response<R: BufRead>(mut reader: R, head_only: bool, max_body: usize) ->
             let mut body = vec![0; length];
             reader
                 .read_exact(&mut body)
-                .map_err(|_| "Incomplete HTTP body")?;
+                .map_err(|error| incomplete("body", &error))?;
             body
         } else {
             let mut body = Vec::new();
             reader
                 .take(max_body.saturating_add(1) as u64)
                 .read_to_end(&mut body)
-                .map_err(|_| "Incomplete HTTP body or deadline exceeded")?;
+                .map_err(|error| incomplete("body", &error))?;
             if body.len() > max_body {
                 return Err("HTTP response body exceeds the limit".into());
             }
@@ -864,16 +979,21 @@ fn read_response<R: BufRead>(mut reader: R, head_only: bool, max_body: usize) ->
 
 fn read_chunks<R: BufRead>(reader: &mut R, max_body: usize) -> Result<Vec<u8>> {
     let mut body = Vec::new();
-    let mut framing_budget = MAX_HEADER;
+    // Every chunk holds at least one byte, so framing grows with the body:
+    // a long body in many small chunks is as valid as one in a few.
+    let mut framing_budget = MAX_HEADER.saturating_add(max_body);
     for _ in 0..1_000_000 {
-        let line = read_line(reader, &mut framing_budget)?;
+        let line = read_line(reader, &mut framing_budget, CHUNKS)?;
         let size = line.split(';').next().unwrap_or_default();
+        // An extension may follow blanks (BWS) after the size.
+        let size = size.trim_end_matches([' ', '\t']);
         if size.is_empty() || size.len() > 16 || !size.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("Invalid HTTP chunk size".into());
         }
         let size = usize::from_str_radix(size, 16).map_err(|_| "HTTP chunk exceeds the limit")?;
         if size == 0 {
-            let trailers = read_headers(reader, &mut framing_budget)?;
+            let mut budget = framing_budget.min(MAX_HEADER);
+            let trailers = read_headers(reader, &mut budget, CHUNKS)?;
             if trailers.keys().any(|name| {
                 matches!(
                     name.as_str(),
@@ -895,11 +1015,11 @@ fn read_chunks<R: BufRead>(reader: &mut R, max_body: usize) -> Result<Vec<u8>> {
         body.resize(new_len, 0);
         reader
             .read_exact(&mut body[start..])
-            .map_err(|_| "Incomplete HTTP chunk")?;
+            .map_err(|error| incomplete("chunk", &error))?;
         let mut crlf = [0; 2];
         reader
             .read_exact(&mut crlf)
-            .map_err(|_| "Incomplete HTTP chunk")?;
+            .map_err(|error| incomplete("chunk", &error))?;
         if crlf != *b"\r\n" {
             return Err("Invalid HTTP chunk terminator".into());
         }
@@ -1023,6 +1143,142 @@ mod tests {
             b"abcde"
         );
         assert!(read_response(Cursor::new(wire), false, 4).is_err());
+    }
+
+    /// A response that fails at once with an I/O error of its own.
+    struct Failing(std::io::ErrorKind, Option<&'static str>);
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(match self.1 {
+                Some(text) => std::io::Error::new(self.0, text),
+                None => self.0.into(),
+            })
+        }
+    }
+
+    #[test]
+    fn read_failures_name_their_part_and_cause() {
+        let fail = |wire: &[u8]| read_response(Cursor::new(wire), false, 16).unwrap_err();
+        let head = "HTTP connection closed during the response head";
+        assert_eq!(fail(b""), head);
+        assert_eq!(fail(b"HTTP/1.1 200 OK\r\nContent-"), head);
+        let bare = b"HTTP/1.1 200 OK\nContent-Length: 1\n\na";
+        assert_eq!(fail(bare), "HTTP response head line does not end with CRLF");
+        let long = format!("HTTP/1.1 200 OK\r\nX: {}\r\n\r\n", "a".repeat(9000));
+        assert_eq!(fail(long.as_bytes()), "HTTP response head line is too long");
+        let short = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab";
+        assert_eq!(fail(short), "Incomplete HTTP body: connection closed");
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let cut = fail(format!("{chunked}5\r\nab").as_bytes());
+        assert_eq!(cut, "Incomplete HTTP chunk: connection closed");
+        let unended = format!("{chunked}5\r\nabcde\r\n");
+        assert_eq!(
+            fail(unended.as_bytes()),
+            "HTTP connection closed during the chunked body"
+        );
+        // The system's errors by kind, Mynou's own streams by their text.
+        let read = |kind, text| {
+            let reader = BufReader::new(Failing(kind, text));
+            read_response(reader, false, 16).unwrap_err()
+        };
+        let reset = read(std::io::ErrorKind::ConnectionReset, None);
+        assert_eq!(reset, "Unable to read HTTP response head: connection reset");
+        let tls = Some("TLS record authentication failed");
+        let tls = read(std::io::ErrorKind::InvalidData, tls);
+        assert_eq!(
+            tls,
+            "Unable to read HTTP response head: TLS record authentication failed"
+        );
+        let late = read(std::io::ErrorKind::TimedOut, None);
+        assert_eq!(late, "Unable to read HTTP response head: deadline exceeded");
+    }
+
+    #[test]
+    fn latin1_header_values_and_many_small_chunks_are_read() {
+        // Header values may hold bytes that are not UTF-8 (obs-text).
+        let wire = b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=\"caf\xe9.torrent\"\r\nContent-Length: 2\r\n\r\nok";
+        let response = read_response(Cursor::new(&wire[..]), false, 16).unwrap();
+        assert_eq!(response.body, b"ok");
+        let disposition = &response.headers["content-disposition"];
+        assert_eq!(disposition, "attachment; filename=\"caf\u{fffd}.torrent\"");
+        // 30,000 one-byte chunks: more framing than a header block holds.
+        let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..30_000 {
+            wire.extend_from_slice(b"1\r\na\r\n");
+        }
+        wire.extend_from_slice(b"2 ;blank=before\r\nbc\r\n0\r\n\r\n");
+        let response = read_response(Cursor::new(wire), false, 30_002).unwrap();
+        assert_eq!(response.body.len(), 30_002);
+        assert!(response.body.ends_with(b"abc"));
+    }
+
+    #[test]
+    fn failures_map_to_fixed_phase_and_cause_codes() {
+        for (message, phase, cause) in [
+            ("Unable to resolve DNS", "connect", "dns"),
+            (
+                "Unable to establish HTTP connection",
+                "connect",
+                "unreachable",
+            ),
+            ("HTTP deadline exceeded", "connect", "deadline"),
+            ("Tunnel operation deadline exceeded", "connect", "deadline"),
+            (
+                "Tunnel generation is unavailable or revoked",
+                "connect",
+                "revoked",
+            ),
+            ("Tunnel operation failed", "connect", "aborted"),
+            ("Proxy rejected the HTTPS tunnel", "connect", "proxy"),
+            ("Server rejected the TLS handshake", "tls", "tls"),
+            ("TLS alert from server", "tls", "tls_alert"),
+            ("Missing TLS server certificate", "tls", "tls_certificate"),
+            (
+                "TLS record is missing, incomplete or deadline exceeded",
+                "tls",
+                "tls_truncated",
+            ),
+            (
+                "Unable to write HTTP request: connection reset",
+                "request",
+                "reset",
+            ),
+            ("Invalid HTTP method", "request", "invalid"),
+            (
+                "Unable to read HTTP response head: deadline exceeded",
+                "headers",
+                "deadline",
+            ),
+            (
+                "HTTP connection closed during the response head",
+                "headers",
+                "closed",
+            ),
+            ("Invalid HTTP status", "headers", "invalid"),
+            (
+                "Invalid HTTP header in the response head",
+                "headers",
+                "invalid",
+            ),
+            ("Incomplete HTTP body: connection closed", "body", "closed"),
+            (
+                "Incomplete HTTP chunk: deadline exceeded",
+                "body",
+                "deadline",
+            ),
+            ("HTTP response body exceeds the limit", "body", "too_large"),
+            (
+                "HTTP compression is unsupported; request identity encoding",
+                "body",
+                "compressed",
+            ),
+        ] {
+            assert_eq!(failure_codes(message), (phase, cause), "{message}");
+        }
+        // A TLS failure while reading the head belongs to the head.
+        let tls = "TLS record is missing, incomplete or deadline exceeded";
+        let message = format!("Unable to read HTTP {HEAD}: {tls}");
+        assert_eq!(failure_codes(&message), ("headers", "tls_truncated"));
     }
 
     #[test]
