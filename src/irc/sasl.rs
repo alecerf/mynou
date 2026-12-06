@@ -290,7 +290,10 @@ impl Negotiation {
             // The numeric says which failure; the server's text may echo the
             // account, so it stays out.
             "901" | "902" | "904" | "905" | "906" | "907" if targeted => {
-                return Err(format!("IRC: required SASL authentication failed ({})", m.command));
+                return Err(format!(
+                    "IRC: required SASL authentication failed ({})",
+                    m.command
+                ));
             }
             "421"
                 if targeted
