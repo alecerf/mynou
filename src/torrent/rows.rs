@@ -1256,7 +1256,9 @@ mod tests {
         // A missing value goes last in both directions.
         for order in ["asc", "desc"] {
             assert_eq!(
-                ids(&query(&format!("sort=added&order={order}"))).last().unwrap(),
+                ids(&query(&format!("sort=added&order={order}")))
+                    .last()
+                    .unwrap(),
                 "Synthetic Charlie"
             );
             assert_eq!(
@@ -1340,7 +1342,10 @@ mod tests {
     #[test]
     fn tracker_hosts_never_carry_a_path_query_or_port() {
         for (url, host) in [
-            ("udp://Tracker.Example:6969/announce", Some("tracker.example")),
+            (
+                "udp://Tracker.Example:6969/announce",
+                Some("tracker.example"),
+            ),
             (
                 "https://user:secret@tracker.example/0123456789abcdef/announce?passkey=x",
                 Some("tracker.example"),
