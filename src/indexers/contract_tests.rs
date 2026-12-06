@@ -506,10 +506,12 @@ fn contract(alias: &str, family: Family) {
     );
     for (status, headers) in [(302, "Location: /elsewhere\r\n"), (404, ""), (500, "")] {
         f.reply(status, headers, Vec::new());
+        let before = f.requests();
         assert!(
             integrations::indexer_metainfo_before(source(&c), "/dl/7", deadline()).is_err(),
             "{alias} {status}"
         );
+        assert_eq!(f.requests(), before + 1, "{alias} {status}");
     }
     // A link on another origin is fetched without the source's credentials;
     // a request the source builds never leaves its origin.
@@ -571,6 +573,61 @@ fn every_direct_source_contract_holds_against_its_synthetic_fixture() {
     for (alias, family) in CONTRACTS {
         contract(alias, family);
     }
+}
+
+#[test]
+fn a_download_link_on_another_host_follows_its_redirects() {
+    let dir = Directory::new("redirects");
+    let f = Fixture::new();
+    let c = configuration("source-01", Family::Filter, &f.url, &dir);
+    let fetch = |url: &str| integrations::indexer_metainfo_before(source(&c), url, deadline());
+    let cause = || {
+        let failure = health(&c).get("last_failure").cloned().unwrap();
+        failure
+            .get("cause")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    // A link on another host goes out without the source's bearer token.
+    // That host moves it within itself, then to a third host.
+    let mirror = Fixture::new();
+    let files = Fixture::new();
+    let link = format!("{}/dl/1?key=link", mirror.url);
+    let moved = format!("Location: {}/torrent/1\r\n", files.url);
+    mirror.reply(302, "Location: file/1\r\n", Vec::new());
+    mirror.reply(307, &moved, Vec::new());
+    files.reply(200, "", b"d4:infod4:name1:xee".to_vec());
+    assert_eq!(fetch(&link).unwrap(), b"d4:infod4:name1:xee");
+    assert_eq!(mirror.requests(), 2);
+    assert!(mirror.last().starts_with("GET /dl/file/1 "));
+    let head = files.last().to_ascii_lowercase();
+    assert!(head.starts_with("get /torrent/1 "), "{head}");
+    assert!(!head.contains("authorization:"), "{head}");
+    assert_eq!(f.requests(), 0);
+    assert_eq!(
+        health(&c).get("last_status").and_then(Value::as_u64),
+        Some(200)
+    );
+
+    // A link that keeps moving is given up at the limit, named as such.
+    for _ in 0..6 {
+        mirror.reply(302, "Location: /dl/1\r\n", Vec::new());
+    }
+    let error = fetch(&link).unwrap_err();
+    assert_eq!(error, "Indexer: network request failed");
+    assert_eq!(mirror.requests(), 2 + 6);
+    assert_eq!(cause().as_deref(), Some("redirect_limit"));
+    // No answer was used: no status is reported for it.
+    assert_eq!(health(&c).get("last_status"), Some(&Value::Null));
+
+    // On the source's own origin, where its bearer token goes, a redirect,
+    // as to a login page, is refused at once and named as such.
+    f.reply(302, "Location: /login\r\n", Vec::new());
+    let error = fetch("/dl/2").unwrap_err();
+    assert_eq!(error, "Indexer: network request failed");
+    assert_eq!(f.requests(), 1);
+    assert_eq!(cause().as_deref(), Some("redirect_refused"));
+    no_secrets(&health(&c));
 }
 
 #[test]

@@ -754,23 +754,31 @@ fn fetch_before(
         }
         let timeout = remaining(deadline)?.min(Duration::from_secs(20));
         let started = Instant::now();
-        let response = source_client(source)?
+        let client = source_client(source)?
             .with_timeout(timeout)
-            .with_max_body(8 * 1024 * 1024)
-            .without_redirects()
-            .request("GET", url, &headers, &[])
-            .map_err(|error| {
-                crate::debug!("Indexer request failed ({}): {error}", source.name);
-                let (phase, cause) = net::failure_codes(&error);
-                state.last_failure = Some(Failure {
-                    phase,
-                    cause,
-                    after_ms: millis(started.elapsed()),
-                    timeout_ms: millis(timeout),
-                    at: crate::store::now(),
-                });
-                NETWORK_FAILED
-            })?;
+            .with_max_body(8 * 1024 * 1024);
+        // A link on another host is an ordinary download, sent without the
+        // source's credentials: like any client, it follows that host's
+        // redirects, still on the source's network and never from HTTPS to
+        // plain HTTP. On the source's own origin a request stays on its
+        // endpoint: a redirect there, such as to a login page, is refused.
+        let client = if scope == Scope::Link && !own {
+            client
+        } else {
+            client.without_redirects()
+        };
+        let response = client.request("GET", url, &headers, &[]).map_err(|error| {
+            crate::debug!("Indexer request failed ({}): {error}", source.name);
+            let (phase, cause) = net::failure_codes(&error);
+            state.last_failure = Some(Failure {
+                phase,
+                cause,
+                after_ms: millis(started.elapsed()),
+                timeout_ms: millis(timeout),
+                at: crate::store::now(),
+            });
+            NETWORK_FAILED
+        })?;
         remaining(deadline)?;
         state.last_status = Some(response.status);
         // A link elsewhere was sent without credentials: its 401 says
