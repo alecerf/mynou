@@ -511,12 +511,34 @@ fn contract(alias: &str, family: Family) {
             "{alias} {status}"
         );
     }
-    let before = f.requests();
-    assert!(
-        integrations::indexer_metainfo_before(source(&c), "http://127.0.0.2:9/dl/8", deadline())
-            .is_err()
+    // A link on another origin is fetched without the source's credentials;
+    // a request the source builds never leaves its origin.
+    let other = Fixture::new();
+    other.reply(200, "", b"d4:infod4:name1:yee".to_vec());
+    let link = format!("{}/dl/8?key=link", other.url);
+    let body = integrations::indexer_metainfo_before(source(&c), &link, deadline()).unwrap();
+    assert_eq!(body, b"d4:infod4:name1:yee", "{alias}");
+    let head = other.last().to_ascii_lowercase();
+    assert!(head.starts_with("get /dl/8?key=link "), "{alias}");
+    assert!(!head.contains("authorization:"), "{alias}");
+    assert!(!head.contains("cookie:"), "{alias}");
+    let before = (f.requests(), other.requests());
+    let error = super::fetch(source(&c), &link, "text/plain", deadline()).unwrap_err();
+    assert_eq!(
+        before,
+        (f.requests(), other.requests()),
+        "{alias}: foreign origin contacted"
     );
-    assert_eq!(f.requests(), before, "{alias}: foreign origin contacted");
+    let moved = "Indexer: request origin changed from 127.0.0.1 port ";
+    assert!(error.starts_with(moved), "{error}");
+    assert!(!error.contains("/dl/"), "{error}");
+    assert!(!error.contains("key="), "{error}");
+    let row = health(&c);
+    assert_eq!(
+        row.get("last_error").and_then(Value::as_str),
+        Some("origin_rejected"),
+        "{alias}"
+    );
 
     // Denial never falls back to an anonymous request and leaks nothing.
     f.reply(401, "", Vec::new());
@@ -549,4 +571,37 @@ fn every_direct_source_contract_holds_against_its_synthetic_fixture() {
     for (alias, family) in CONTRACTS {
         contract(alias, family);
     }
+}
+
+#[test]
+fn links_may_leave_the_source_origin_but_never_for_plain_http() {
+    use super::{Scope, reachable};
+    let url = |s: &str| crate::net::parse_url(s).unwrap();
+    let home = url("https://api.example/api");
+    let elsewhere = url("https://www.example/download/7?passkey=secret");
+    assert!(reachable(&home, &elsewhere, Scope::Link).is_ok());
+    let error = reachable(&home, &elsewhere, Scope::Source).unwrap_err();
+    assert_eq!(
+        error,
+        "Indexer: request origin changed from api.example to www.example"
+    );
+    let plain = url("http://www.example/download/7?passkey=secret");
+    let error = reachable(&home, &plain, Scope::Link).unwrap_err();
+    assert_eq!(
+        error,
+        "Indexer: download link on www.example uses HTTP while api.example uses HTTPS"
+    );
+    // A port or a scheme alone is another origin too.
+    let port = url("https://api.example:8443/api");
+    let error = reachable(&home, &port, Scope::Source).unwrap_err();
+    assert_eq!(
+        error,
+        "Indexer: request origin changed from api.example to api.example port 8443"
+    );
+    let scheme = url("http://api.example/api");
+    let error = reachable(&home, &scheme, Scope::Source).unwrap_err();
+    assert_eq!(error, "Indexer: request scheme changed on api.example");
+    // A plain HTTP source may link to HTTPS.
+    assert!(reachable(&scheme, &elsewhere, Scope::Link).is_ok());
+    assert!(reachable(&home, &home, Scope::Source).is_ok());
 }
