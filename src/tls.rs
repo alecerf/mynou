@@ -2698,19 +2698,19 @@ pub(crate) mod tests {
             (
                 Fault::Silent,
                 "localhost",
-                Some("HTTP deadline exceeded while reading the response"),
+                Some("Unable to read HTTP response head: deadline exceeded"),
                 silent,
             ),
             (
                 Fault::Hangup,
                 "localhost",
-                Some("HTTP response: Server closed the TLS connection without close_notify"),
+                Some("response head: Server closed the TLS connection without close_notify"),
                 silent,
             ),
             (
                 Fault::CloseNotify,
                 "localhost",
-                Some("Server closed the connection before the end of the HTTP response"),
+                Some("HTTP connection closed during the response head"),
                 silent,
             ),
         ] {
