@@ -1206,6 +1206,16 @@ pub(crate) fn route(
                     engine.feeds_retained(path.split_once('?').map_or("", |(_, query)| query))?,
                 ));
             }
+            if method == "GET" && (path == "/api/activity" || path.starts_with("/api/activity?")) {
+                let query = path.split_once('?').map_or("", |(_, query)| query);
+                let query = crate::activity::Query::parse(query)?;
+                return Ok((200, engine.activity(&query)?));
+            }
+            if method == "GET" && path.starts_with("/api/activity/timeline?") {
+                let query = path.split_once('?').map_or("", |(_, query)| query);
+                let subject = crate::activity::Subject::parse(query)?;
+                return Ok((200, engine.activity_timeline(&subject)?));
+            }
             for (route, library) in [("/api/jobs", false), ("/api/library", true)] {
                 if method == "GET" && (path == route || path.starts_with(&format!("{route}?"))) {
                     let query = crate::store::JobQuery::parse(

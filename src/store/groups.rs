@@ -609,6 +609,8 @@ impl Db<'_> {
                 searched_at: 0,
                 replacement: false,
                 availability: None,
+                origin: None,
+                search: None,
                 id: random_id()?,
                 key: request.canonical_key(),
                 request,

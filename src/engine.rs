@@ -1,4 +1,5 @@
 //! Durable orchestration. Locks never cover imports or Plex requests.
+mod activity;
 #[cfg(test)]
 mod import_tests;
 mod readings;
@@ -129,6 +130,9 @@ pub struct Engine {
     /// When the watchlist was last read whole without an error; 0 before.
     pub(crate) last_sync_at: AtomicU64,
     stats: Mutex<stats::Cache>,
+    /// What the activity page lists, read from the store at most every few
+    /// seconds while it is open. The store is read with it held.
+    activity: Mutex<activity::Cache>,
     /// Leaf lock: the counters status last read from each store.
     readings: Mutex<readings::Readings>,
     /// Leaf lock: what the requests of each transfer say of it, read lately.
@@ -459,6 +463,7 @@ impl Engine {
             last_sync_error: Mutex::new(None),
             last_sync_at: AtomicU64::new(0),
             stats: Mutex::new(stats::Cache::default()),
+            activity: Mutex::new(activity::Cache::default()),
             readings: Mutex::new(readings),
             transfer_labels: Mutex::new(rows::Labels::default()),
             last_upgrade_error: Mutex::new(None),
@@ -493,6 +498,16 @@ impl Engine {
     }
 
     pub fn submit(&self, request: Request) -> Result<Vec<Job>> {
+        self.submit_from(request, crate::activity::Origin::new("manual"))
+    }
+
+    /// Records a request with who or what asked for it: the owner, or the
+    /// watchlist of the connected Plex account.
+    pub fn submit_from(
+        &self,
+        request: Request,
+        origin: crate::activity::Origin,
+    ) -> Result<Vec<Job>> {
         // An excluded title is refused before the catalog is asked, and an
         // episode again once the catalog named it. Exclusion wins until lifted.
         self.refuse_excluded(&request)?;
@@ -538,7 +553,7 @@ impl Engine {
             let mut store = lock(&self.store)?;
             requests
                 .into_iter()
-                .map(|r| store.submit(r))
+                .map(|r| store.submit_from(r, origin.clone()))
                 .collect::<Result<Vec<_>>>()?
         };
         self.requester_operator_interest(&jobs)?;
@@ -628,7 +643,7 @@ impl Engine {
                     self.track_series(&request, false, false)?;
                 } else {
                     // An excluded title stays on the watchlist and is not requested.
-                    match self.submit(request) {
+                    match self.submit_from(request, crate::activity::Origin::new("watchlist")) {
                         Err(error) if crate::exclusions::refused(&error) => {}
                         other => {
                             other?;
@@ -1642,11 +1657,16 @@ impl Engine {
                         None => {
                             // Kept on the job, which is saved whatever the search finds.
                             integrations::learn_original_language(&config, &mut job.request);
-                            let selected = integrations::select_release_refusing(
+                            let (selected, search) = integrations::select_release_reporting(
                                 &config,
                                 &job.request,
                                 &job.rejected_releases,
-                            )?;
+                            );
+                            // What it found is kept, the job saved whatever happens.
+                            if search.is_some() {
+                                job.search = search;
+                            }
+                            let selected = selected?;
                             (
                                 selected.url,
                                 Some(RecordedRelease {

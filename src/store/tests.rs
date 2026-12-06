@@ -127,6 +127,8 @@ fn raw_job(number: u64, created_at: u64) -> Job {
         searched_at: 0,
         replacement: false,
         availability: None,
+        origin: None,
+        search: None,
     }
 }
 
@@ -3466,4 +3468,76 @@ fn a_chosen_release_creates_or_replaces_a_request_but_never_an_active_or_importe
     let mut store = Store::open(&directory.0).unwrap();
     assert_eq!(store.get(&replaced.id).unwrap().unwrap(), replaced);
     assert_eq!(store.get(&job.id).unwrap().unwrap(), job);
+}
+
+fn story_release(title: &str) -> RecordedRelease {
+    RecordedRelease {
+        title: title.into(),
+        profile: "hd".into(),
+        source_id: Some("synthetic-indexer".into()),
+        size_bytes: None,
+    }
+}
+
+#[test]
+fn a_job_keeps_its_origin_and_a_folded_story() {
+    use crate::activity::{FEED_RELEASE, Origin, SearchSummary};
+    let directory = Directory::new();
+    let mut store = Store::open(&directory.0).unwrap();
+    let series = Origin::new("series");
+    let mut job = store
+        .submit_from(request("Synthetic story"), series.clone())
+        .unwrap();
+    assert_eq!(job.origin, Some(series.clone()));
+    // A request asked again keeps who asked first.
+    let again = store.submit_from(request("Synthetic story"), Origin::new("manual"));
+    assert_eq!(again.unwrap().origin, Some(series));
+    // Two searches that found nothing fold into one step; the leases and
+    // requeues between them tell nothing.
+    for _ in 0..2 {
+        job.state = "wanted".into();
+        job.last_error = Some(crate::integrations::NO_RELEASE.into());
+        job.search = Some(SearchSummary {
+            at: now(),
+            found: 3,
+            ..SearchSummary::default()
+        });
+        store.update(job.clone()).unwrap();
+        job = store.get(&job.id).unwrap().unwrap();
+        job.state = "queued".into();
+        store.update(job.clone()).unwrap();
+        job = store.get(&job.id).unwrap().unwrap();
+    }
+    job.last_error = None;
+    job.release = Some(story_release("Synthetic.Story.2026.1080p"));
+    job.acquisition_url = Some(format!("magnet:?xt=urn:btih:{}", "ab".repeat(20)));
+    store.update_as(job.clone(), FEED_RELEASE).unwrap();
+    let story = store.story(&job.id).unwrap().unwrap();
+    let steps: Vec<_> = story.iter().map(|step| step.step.as_str()).collect();
+    assert_eq!(steps, ["requested", "searched", "grabbed"]);
+    assert_eq!(story[0].via.as_deref(), Some("series"));
+    assert_eq!((story[1].count, story[1].found), (2, Some(3)));
+    assert_eq!(story[2].via.as_deref(), Some("feed"));
+    // Who asked never changes.
+    let mut changed = store.get(&job.id).unwrap().unwrap();
+    changed.origin = Some(Origin::new("manual"));
+    assert_eq!(
+        store.update(changed).unwrap_err(),
+        "job identity is immutable"
+    );
+    drop(store);
+    let mut store = Store::open(&directory.0).unwrap();
+    assert_eq!(store.story(&job.id).unwrap().unwrap(), story);
+    // A job from before stories has none.
+    assert_eq!(store.story(&format!("{:032x}", 7)).unwrap(), None);
+    // A release chosen by hand is a manual request, grabbed at once.
+    let url = format!("magnet:?xt=urn:btih:{}", "cd".repeat(20));
+    let release = story_release("Synthetic.Choice.2026.1080p");
+    let chosen = store.grab(request("Synthetic choice"), url, release);
+    let chosen = chosen.unwrap();
+    assert_eq!(chosen.origin, Some(Origin::new("manual")));
+    let story = store.story(&chosen.id).unwrap().unwrap();
+    let steps: Vec<_> = story.iter().map(|step| step.step.as_str()).collect();
+    assert_eq!(steps, ["requested", "grabbed"]);
+    assert_eq!(story[1].via.as_deref(), Some("manual"));
 }

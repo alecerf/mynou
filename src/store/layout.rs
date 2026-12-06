@@ -65,6 +65,8 @@ pub(super) const T_PENDING_CHILD: u8 = 0x46;
 pub(super) const T_JOB_DUE: u8 = 0x47;
 /// Wanted requests by the time of their next search, then identifier.
 pub(super) const T_WANTED: u8 = 0x48;
+/// Each job's story: the milestones of the activity page, one record per job.
+pub(super) const T_STORY: u8 = 0x49;
 
 pub(super) const FORMAT_KEY: Key = single(T_META, 0);
 pub(super) const COUNTS_KEY: Key = single(T_META, 1);
@@ -189,6 +191,9 @@ pub(super) fn wait_key(wake: u64, created: u64, id: &[u8; 16]) -> Key {
 }
 pub(super) fn wanted_key(next_search: u64, id: &[u8; 16]) -> Key {
     key(&[&[T_WANTED], &next_search.to_be_bytes(), id])
+}
+pub(super) fn story_key(id: &[u8; 16]) -> Key {
+    key(&[&[T_STORY], id])
 }
 pub(super) fn group_key(group: &[u8; 16], episode: u32) -> Key {
     key(&[&[T_GROUP], group, &episode.to_be_bytes()])
