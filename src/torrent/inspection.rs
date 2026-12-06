@@ -120,6 +120,7 @@ pub fn inspect_metadata(
                     meta: None,
                     port,
                     pex: false,
+                    client_name: super::identity::MYNOU,
                     v2_wire: source.v1.is_none(),
                     counters: counters.clone(),
                     download_gate: gate.clone(),
@@ -140,6 +141,7 @@ pub fn inspect_metadata(
             let request = discovery::TrackerRequest {
                 hash: &wire_hash,
                 peer_id: &peer_id,
+                user_agent: None,
                 port,
                 left: 1,
                 uploaded: 0,

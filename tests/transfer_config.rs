@@ -1,7 +1,7 @@
 //! Transfer policy settings are strict, bounded and absent in older configurations.
 use mynou::config;
 use mynou::json::{self, Value};
-use mynou::torrent::TransferPolicy;
+use mynou::torrent::{ClientIdentity, TransferPolicy};
 use std::path::Path;
 
 const FIELDS: &[&str] = &[
@@ -268,5 +268,53 @@ fn cross_seed_folders_are_off_by_default_and_stay_out_of_the_library() {
     ] {
         let value = configured("cross_seed_scan_interval_secs", wrong);
         assert!(folders(&value).is_err());
+    }
+}
+
+fn identities(value: &Value) -> Result<Vec<ClientIdentity>, String> {
+    config::from_json(value, Path::new(".")).map(|loaded| loaded.client_identities)
+}
+
+/// `downloads.client_identities` with one entry for `trackers`, the user
+/// agent `ExampleClient/1.0` and `fields`.
+fn identity_list(trackers: &str, fields: &str) -> Value {
+    let agent = r#""user_agent": "ExampleClient/1.0""#;
+    document(&format!(r#"[{{"trackers": [{trackers}], {agent}, {fields}}}]"#))
+}
+
+#[test]
+fn client_identities_are_none_by_default_and_checked_strictly() {
+    let value = config::default_json();
+    let listed = value.get("downloads").unwrap().get("client_identities");
+    assert_eq!(listed, Some(&Value::Array(Vec::new())));
+    assert_eq!(identities(&value), Ok(Vec::new()));
+    // Settings saved before client identities existed have none.
+    let mut legacy = config::default_json();
+    let Value::Object(fields) = legacy.get_mut("downloads").unwrap() else {
+        panic!("downloads object");
+    };
+    fields.remove("client_identities");
+    assert_eq!(identities(&legacy), Ok(Vec::new()));
+    let prefix = r#""peer_id_prefix": "-XX1234-""#;
+    let list = identity_list(r#""Tracker.Example""#, prefix);
+    let listed = identities(&configured("client_identities", list)).unwrap();
+    let expected = ClientIdentity {
+        trackers: vec!["tracker.example".into()],
+        user_agent: "ExampleClient/1.0".into(),
+        peer_id_prefix: "-XX1234-".into(),
+        client_name: None,
+    };
+    assert_eq!(listed, [expected]);
+    let host = r#""tracker.example""#;
+    for wrong in [
+        Value::from("tracker.example"),
+        identity_list(host, r#""client_name": null"#),
+        identity_list(r#""https://tracker.example/announce""#, prefix),
+        identity_list(host, r#""peer_id_prefix": "-XX1234567890-""#),
+        identity_list(host, r#""peer_id_prefix": "-XX 1234-""#),
+    ] {
+        let value = configured("client_identities", wrong);
+        let error = identities(&value).unwrap_err();
+        assert!(error.contains("downloads.client_identities"), "{error}");
     }
 }

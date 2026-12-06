@@ -347,6 +347,7 @@ impl Engine {
             ClientMode {
                 fetch: self.config.downloads_enabled,
                 check_limit_bps: self.config.check_limit_bps,
+                identities: self.config.client_identities.clone(),
             },
         )?;
         let mut sweep = lock(&self.transfer_sweep)?;
