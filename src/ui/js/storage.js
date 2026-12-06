@@ -4,6 +4,7 @@ import { act, openDetail, skeleton, toast } from './components.js';
 import { link } from './link.js';
 import { views, itemsOf, titleOf, transferSizes, jobsLoaded } from './store.js';
 import { openRemove } from './transfers.js';
+import { requestHref } from './titles.js';
 
 // Storage: what Mynou keeps on disk that the owner may no longer need. An
 // upgrade deletes the version it replaces; what is left goes only when asked here.
@@ -69,7 +70,7 @@ function openDeleteEarlier(entry) {
 function row(kind) {
   return h('li', { class: 'row' },
     h('span', { class: 'row-state', dataset: { tone: '' } }, icon(kind === 'earlier' ? 'library' : 'down')),
-    h('div', { class: 'open' }, h('div', { class: 'title' }), h('div', { class: 'sub' })),
+    h(kind === 'earlier' ? 'a' : 'div', { class: 'open' }, h('div', { class: 'title' }), h('div', { class: 'sub' })),
     h('div', { class: 'buttons' },
       h('span', { class: 'badge' }),
       h('button', { type: 'button', class: 'icon-button danger', dataset: { act: 'delete' } }, icon('trash'))));
@@ -121,6 +122,9 @@ views.storage = {
       earlierList.querySelector('.empty')?.remove();
       reconcile(earlierList, earlier, (e) => e.id, () => row('earlier'), (el, entry) => {
         const files = itemsOf(entry.earlier_files);
+        const href = requestHref(entry.request);
+        if (href) $('.open', el).href = href;
+        else $('.open', el).removeAttribute('href');
         $('.title', el).textContent = mediaLabel(entry.request);
         $('.sub', el).textContent = [files.map((file) => fileName(file.path)).join(', '),
           entry.replaced_by_release && `replaced by ${entry.replaced_by_release}`].filter(Boolean).join(' · ');
