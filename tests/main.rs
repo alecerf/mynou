@@ -21,6 +21,7 @@ mod automatic_packs;
 mod automation;
 mod cross_seed;
 mod cross_seed_discovery;
+mod damaged_files;
 mod episode_numbering;
 mod exclusions;
 mod feed_watching;

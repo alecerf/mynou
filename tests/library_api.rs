@@ -413,7 +413,11 @@ fn api_refuses_to_adopt_what_an_upgrade_could_not_safely_replace() {
         Some(&adopt_body(refused, true)),
     );
     assert_eq!(status, 200, "{}", json::stringify(&report));
-    assert_eq!(actions(&report), vec!["refused"; count]);
+    // A file that is no video at all is refused as damaged: its container
+    // cannot be read.
+    let mut expected = vec!["refused"; count];
+    expected[4] = "damaged";
+    assert_eq!(actions(&report), expected);
     for entry in report.get("entries").unwrap().as_array().unwrap() {
         assert!(entry.get("reason").and_then(Value::as_str).is_some());
         assert!(entry.get("job_id").is_none());
