@@ -3046,6 +3046,7 @@ fn select_announce_with(
         } else {
             total.saturating_sub(job.counters.verified.load(Ordering::Relaxed))
         };
+        let fetches = check::fetches(job, fetch);
         for (url, state) in &mut job.announcements {
             if state.in_flight || now < state.retry_after {
                 continue;
@@ -3069,7 +3070,7 @@ fn select_announce_with(
                 || job.check.held
                 || job.check.checking
                 || (job.check.folder.is_some() && !job.check.checked)
-                || (!check::fetches(job, fetch) && !job.status.ready);
+                || (!fetches && !job.status.ready);
             let event = if inactive {
                 if state.started && !state.stopped {
                     Some(discovery::TrackerEvent::Stopped)
