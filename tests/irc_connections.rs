@@ -401,7 +401,9 @@ fn a_quiet_joined_connection_pings_the_server_before_its_idle_timeout() {
         let mut stream = accept(&listener);
         registration(&mut stream, false);
         // A quiet channel, and a server that sends no PING of its own.
-        stream.set_read_timeout(Some(Duration::from_secs(25))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(25)))
+            .unwrap();
         let joined = Instant::now();
         assert_eq!(line(&mut stream), "PING :mynou");
         let waited = joined.elapsed();
