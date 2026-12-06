@@ -1350,6 +1350,21 @@ impl Engine {
             crate::wanted::unfulfilled(error).filter(|_| crate::wanted::searchable(&job))
         });
         if let Err(error) = &result
+            && organizer::import_waits(error)
+        {
+            // Another import held the library folder past the wait: no fault
+            // of this one. It keeps its verified download and its place, spends
+            // no attempt, and takes its turn a few seconds later.
+            if previous != job.state {
+                crate::info!(
+                    "{}: waits for another import to finish [job {}]",
+                    job.request.title,
+                    job.id
+                );
+            }
+            job.next_attempt_at = store::now().saturating_add(organizer::IMPORT_RETRY_SECS);
+            job.last_error = Some(error.clone());
+        } else if let Err(error) = &result
             && crate::disk::waits(error)
         {
             // A disk short of space is no fault of the request: it spends no
