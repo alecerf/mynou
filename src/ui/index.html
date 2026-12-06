@@ -33,6 +33,7 @@
   <link rel="modulepreload" href="/js/requests.js">
   <link rel="modulepreload" href="/js/storage.js">
   <link rel="modulepreload" href="/js/exclusions.js">
+  <link rel="modulepreload" href="/js/damaged.js">
   <link rel="modulepreload" href="/js/logs.js">
   <link rel="modulepreload" href="/js/releases.js">
   <link rel="modulepreload" href="/js/quality.js">
@@ -154,6 +155,7 @@
           <div class="heading-actions">
             <a class="secondary button-link" href="#storage"><svg class="icon" aria-hidden="true"><use href="#i-storage"></use></svg><span>Free up space</span></a>
             <a class="secondary button-link" href="#exclusions"><svg class="icon" aria-hidden="true"><use href="#i-block"></use></svg><span>Exclusions</span></a>
+            <a class="secondary button-link" href="#damaged"><svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg><span>Damaged files</span></a>
             <button type="button" id="check-upgrades" class="secondary"><svg class="icon" aria-hidden="true"><use href="#i-sync"></use></svg><span>Check for upgrades</span></button>
           </div>
         </header>
@@ -258,6 +260,24 @@
         <p id="exclusions-meta" class="collection-meta" role="status" hidden></p>
         <ol id="exclusions-items" class="activity-list" aria-labelledby="t-exclusions"></ol>
         <div class="actions"><button type="button" id="exclusions-more" hidden>Load more</button></div>
+      </section>
+
+      <section id="view-damaged" class="view compact" aria-labelledby="t-damaged" hidden>
+        <header class="page-heading">
+          <div>
+            <h1 id="t-damaged">Damaged files</h1>
+            <p class="intro">Files that lost their content, found by reading a few blocks of each one. A check changes nothing. A replacement downloads a new copy, and the old file is swapped out only once the new one is complete and verified.</p>
+          </div>
+          <div class="heading-actions">
+            <button type="button" id="damaged-start" class="secondary"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><span>Check the library</span></button>
+            <button type="button" id="damaged-resume" class="secondary" hidden><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>Resume the check</span></button>
+            <button type="button" id="damaged-cancel" class="secondary" hidden><svg class="icon" aria-hidden="true"><use href="#i-pause"></use></svg><span>Cancel the check</span></button>
+          </div>
+        </header>
+        <p id="damaged-meta" class="collection-meta" role="status" hidden></p>
+        <div id="damaged-findings"></div>
+        <div class="section-heading"><div><h2 id="t-replacements">Replacements</h2><p>The files you asked to replace, newest first. A failed or cancelled replacement leaves the old file as it is.</p></div><button type="button" id="damaged-stop" class="secondary"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg><span>Cancel them all</span></button></div>
+        <ol id="damaged-replacements" class="activity-list" aria-labelledby="t-replacements"></ol>
       </section>
 
       <section id="view-logs" class="view compact" aria-labelledby="t-logs" hidden>

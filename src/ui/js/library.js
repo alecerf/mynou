@@ -8,6 +8,7 @@ import { openReleases, episodeSearch } from './releases.js';
 import { openJob, libraryState } from './jobs.js';
 import { titleQuality } from './quality.js';
 import { covering, exclusionButton, titleExclusions } from './exclusions.js';
+import { replaceButton, startCheck } from './damaged.js';
 
 // Library: films, followed series and their episodes.
 
@@ -257,7 +258,10 @@ function openShow(show) {
   const side = h('div', {},
     sheetPoster(title, tone, artFor({ ...request, kind: 'series' }), Number(request.year) ? String(request.year) : ''),
     h('div', { class: 'sheet-sidebar-info' }, h('span', { class: 'chip', dataset: { tone: stateTone } }, icon(stateTone === 'bad' ? 'alert' : 'check'), stateText)));
-  const actions = h('div', { class: 'sheet-actions' }, h('button', { type: 'button', class: 'primary', onclick: () => tabs.show('episodes') }, icon('library'), 'Explore the episodes'));
+  const actions = h('div', { class: 'sheet-actions' }, h('button', { type: 'button', class: 'primary', onclick: () => tabs.show('episodes') }, icon('library'), 'Explore the episodes'),
+    // Damaged files of the series: a check finds them, a replacement swaps in new copies.
+    request.tmdb_id != null ? h('button', { type: 'button', class: 'secondary', onclick: (event) => act(event.currentTarget, () => startCheck({ kind: 'series', tmdb_id: Number(request.tmdb_id), title, ...(Number(request.year) ? { year: Number(request.year) } : {}) })) },
+      icon('search'), 'Check for damaged files') : null);
   openDetail({ title, tone, side, crumb: ['Your collection', 'Series'], eyebrow: 'Series' },
     h('p', { class: 'detail-sub' }, [Number(request.year) ? request.year : null, total ? `${owned} of ${total} episodes` : `${owned} ${owned === 1 ? 'episode' : 'episodes'}`].filter(Boolean).join(' · ')),
     series?.last_error ? h('p', { class: 'sheet-status', dataset: { tone: 'bad' } }, series.last_error) : null,
@@ -295,7 +299,10 @@ function openShow(show) {
     const picker = h('div', { class: 'segmented season-picker', role: 'group', 'aria-label': 'Season' });
     const seasonButton = h('span', { class: 'season-exclusion' });
     const placeSeasonButton = () => {
-      seasonButton.replaceChildren(tmdb == null ? '' : exclusionButton({ kind: 'season', tmdb_id: tmdb, season: shown, title, year: request.year }, rows, refresh));
+      const season = { kind: 'season', tmdb_id: Number(tmdb), season: shown, title, ...(Number(request.year) ? { year: Number(request.year) } : {}) };
+      seasonButton.replaceChildren(...(tmdb == null ? [] : [
+        replaceButton(season, 'Replace damaged files', { what: `the damaged files of ${shown ? `season ${shown}` : 'the specials'}` }),
+        exclusionButton({ kind: 'season', tmdb_id: tmdb, season: shown, title, year: request.year }, rows, refresh)]));
     };
     const panels = [...seasons].map(([number, list]) => {
       const have = list.filter((e) => imported.has(episodeCode(e))).length;

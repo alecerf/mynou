@@ -42,6 +42,7 @@ macro_rules! modules {
 const MODULES: &[(&str, &str)] = modules![
     "cat",
     "components",
+    "damaged",
     "dashboard",
     "dom",
     "exclusions",
