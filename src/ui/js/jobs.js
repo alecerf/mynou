@@ -197,7 +197,7 @@ function releaseLine(item, view) {
     // A release a feed announced names its indexer once, in its origin.
     release.indexer && !(item.origin?.kind === 'feed' && item.origin.name === release.indexer) ? release.indexer : null,
     view === 'progress' ? release.profile : null,
-    view === 'progress' && item.search ? `best of ${item.search.accepted} that fit` : null,
+    view === 'progress' && Number(item.search?.accepted) > 1 ? `best of ${item.search.accepted} that fit` : null,
   ].filter(Boolean);
   return h('span', { class: 'activity-release', title: release.title },
     before.length && traits.length ? h('span', { class: 'activity-upgrade' }, quality(before), icon('next'), quality(traits))
