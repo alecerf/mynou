@@ -68,11 +68,14 @@ views.dashboard = {
     } else {
       stats.querySelector('.empty')?.remove();
       const plex = data.get('stats')?.data?.plex;
+      // While a long operation holds a store, its figures are the last ones read.
+      const stale = new Set(status.stale_fields ?? []);
       const cards = [['Films in Plex', plex?.films], ['Series in Plex', plex?.series], ['Episodes in Plex', plex?.episodes],
-        ['Fetched by Mynou', status.library], ['In progress', status.active], ['Series followed', status.monitored_series]];
+        ['Fetched by Mynou', status.library, 'library'], ['In progress', status.active, 'active'],
+        ['Series followed', status.monitored_series, 'monitored_series']];
       reconcile(stats, cards, (c) => c[0],
         () => h('div', { class: 'stat' }, h('dt'), h('dd')),
-        (el, [name, value]) => {
+        (el, [name, value, field]) => {
           const dd = $('dd', el);
           const text = value === undefined || value === null ? '–' : Number(value).toLocaleString();
           // A figure counts up the first time it is shown; one that moves later rises into place.
@@ -80,11 +83,16 @@ views.dashboard = {
           dd.dataset.value = text;
           if (shown === undefined) Motion.count(dd, Number(value ?? NaN), text);
           else if (shown !== text) { Motion.settle(dd, text); Motion.tick(dd); }
+          dd.toggleAttribute('data-stale', stale.has(field));
+          dd.title = stale.has(field) ? 'Updating…' : '';
           $('dt', el).textContent = name;
         });
-      const active = Number(status.active) || 0;
-      $('#now-count').textContent = active ? `${active} on ${active === 1 ? 'its' : 'their'} way` : 'All quiet';
-      $('#now-count').dataset.tone = active ? 'accent' : '';
+      // Not read yet since Mynou started: the line keeps what it said.
+      if (Number.isFinite(status.active)) {
+        const active = status.active;
+        $('#now-count').textContent = active ? `${active} on ${active === 1 ? 'its' : 'their'} way` : 'All quiet';
+        $('#now-count').dataset.tone = active ? 'accent' : '';
+      }
       const alerts = [status.maintenance_error && `Maintenance: ${status.maintenance_error}`,
         status.last_sync_error && `Plex watchlist: ${plexError(status.last_sync_error)}`, status.earlier_kept, ...sourceProblems(), status.stopped && 'The service is stopping.'].filter(Boolean);
       const paused = status.downloads_enabled === false && h('p', { class: 'notice', role: 'status' },

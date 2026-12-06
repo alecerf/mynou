@@ -332,6 +332,15 @@ with `source_id` and `text` shows what a line gives. `GET /api/irc` counts what
 each source received, ignored and rejected, and `unexpected_sender` shows the
 last prefix that used an announcer's nickname from another user or host.
 Download links and their secrets are never shown or logged.
+
+`GET /api/irc` also says how each source acquires: its `acquisition` is
+`feed_watch` for such a source, `rules` for one that grab or request rules
+route, and `none` while it acquires nothing, such as while downloads are off.
+`automatic_acquisition` is true when any source acquires, `release_acquisition`
+when one does through the feed watch, and `rule_routing` when rules route
+announcements. Without rules, the routing scan stays off: in `GET /api/status`,
+`inventory.irc` says `disabled` with a `reason`, and `feed_watch_sources`
+counts the sources that acquire through the feed watch instead.
 </details>
 
 <details>
@@ -657,6 +666,31 @@ report, goes to `logs/output.log`; Mynou moves it into the log at start and
 every minute, then empties it. A service installed by an earlier version is
 switched over at its next start. The fixed-code journal in
 `.mynou-service/events.log` stays as it was.
+</details>
+
+<details>
+<summary><strong>Status shows an earlier figure, or a queue that looks late</strong></summary>
+
+`GET /api/status` never waits for a store that a long operation holds, such as
+an adoption or an exclusion pass. Its counters (`jobs`, `active`, `ready`,
+`library`, `monitored_series`, `maintenance_error`, `torrents`,
+`downloaded_bytes` and `uploaded_bytes`) then keep their last reading:
+`stale` is true, `stale_fields` names them and `stale_read_at` says when they
+were read. They are null only if the store has been busy since Mynou started.
+The overview dims such a figure until it is read again. The store's other
+readings say `busy`.
+
+Each unit of `inventory` is a queue that a scan works through. `due` counts
+its waiting work, `oldest_due_age_secs` says how long the oldest has waited,
+and `last_completed_pass_age_secs` how long ago the scan last went through it.
+To tell whether a scan is late, compare that last age with
+`freshness_checkpoint_secs`, the most time between two recorded passes. A
+transfer stays due until it completes, even while it downloads, is checked or
+waits for peers: a transfer whose swarm has no seeder makes the oldest due age
+of `transfers` grow while its scan keeps up. A unit that is off says
+`disabled`, and its `reason` says why. `library` is the search for better
+versions of the films and episodes in the library: it runs only with
+`monitoring.enabled`, `monitoring.search` and downloads on.
 </details>
 
 <details>

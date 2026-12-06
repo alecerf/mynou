@@ -2860,6 +2860,11 @@ impl Client {
         };
         aggregate(&jobs, &mut index).map(Some)
     }
+    /// Holds the transfer index, as a long operation does.
+    #[cfg(test)]
+    pub(crate) fn hold_index(&self) -> impl Sized {
+        self.index.lock().unwrap()
+    }
     pub fn transfer_stats(&self, id: &str) -> Result<(u64, u64)> {
         let jobs = self
             .jobs
