@@ -279,6 +279,28 @@ fn server_text_is_printable_bounded_and_never_holds_a_secret() {
 }
 
 #[test]
+fn a_nickname_the_server_changes_is_followed() {
+    // A service renames this client once the invite bot has its request.
+    let mut p = protocol(&invited("irc://127.0.0.1:1", 10));
+    assert_eq!(event(&mut p, ":server 001 mynou :Welcome"), Event::Invite);
+    let renamed = "the server changed this client's nickname from mynou to owner";
+    assert_eq!(event(&mut p, ":mynou!u@h NICK :owner"), Event::Note(renamed.into()));
+    // Another user's change, or this one again, is not news.
+    assert_eq!(event(&mut p, ":other!u@h NICK :mynou"), Event::Ignore);
+    assert_eq!(event(&mut p, ":owner!u@h NICK :OWNER"), Event::Ignore);
+    // The invitation, the join and its answer name the new nickname.
+    let invite = ":Bot!bot@fixture INVITE owner :#announces";
+    assert_eq!(event(&mut p, invite), Event::Join);
+    assert_eq!(event(&mut p, ":owner!u@h JOIN :#announces"), Event::Joined);
+    // A server that renames the client before welcoming it.
+    let mut p = protocol(&value("irc://127.0.0.1:1"));
+    let guest = "the server changed this client's nickname from mynou to guest";
+    assert_eq!(event(&mut p, ":mynou!u@h NICK :guest"), Event::Note(guest.into()));
+    assert_eq!(event(&mut p, ":server 001 guest :Welcome"), Event::Join);
+    assert_eq!(event(&mut p, ":server 366 guest #announces :End"), Event::Joined);
+}
+
+#[test]
 fn a_shortened_nickname_is_followed_and_unknown_join_answers_are_reported() {
     let v = value("irc://127.0.0.1:1");
     // A server with a shorter NICKLEN keeps the start of the nickname.
