@@ -58,17 +58,41 @@ const MAX_ENTRY_FILES: usize = 10_000;
 const PASS_INTERVAL: Duration = Duration::from_secs(60);
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
 const FAILURE_RETRY: Duration = Duration::from_secs(300);
+/// How long a query a source refused is not sent to it again: the same
+/// request would be refused the same way.
+const REFUSED_RETRY: Duration = Duration::from_secs(86_400);
+/// Search failures that refuse one query while the source still answers.
+const REFUSED_SEARCHES: &[&str] = &["response_rejected", "parse_rejected"];
 const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "avi", "m4v", "ts", "m2ts", "wmv", "mov"];
 
 /// Volatile schedule and last report; the durable state is in the store.
 #[derive(Default)]
 pub(crate) struct Runtime {
     next_feed: BTreeMap<String, Instant>,
+    /// When a source whose last search failed may search again.
+    next_search: BTreeMap<String, Instant>,
+    /// Until when each source's refused queries, by key, are not sent again.
+    refusals: BTreeMap<(String, String), Instant>,
     next_scan: Option<Instant>,
     /// The scanned folders' entries that no transfer held when listed.
     scanned: Vec<Scanned>,
     last_pass_at: Option<u64>,
     last_report: Option<Value>,
+}
+impl Runtime {
+    /// Whether `indexer` refused the query of `key` too recently to be asked
+    /// again.
+    fn refuses(&self, indexer: &str, key: &str, now: Instant) -> bool {
+        let key = (indexer.to_owned(), key.to_owned());
+        self.refusals.get(&key).is_some_and(|until| *until > now)
+    }
+
+    /// Keeps the query of `key`, which `indexer` refused, from it for a while.
+    fn refuse(&mut self, indexer: &str, key: &str, now: Instant) {
+        self.refusals.retain(|_, until| *until > now);
+        let key = (indexer.to_owned(), key.to_owned());
+        self.refusals.insert(key, now + REFUSED_RETRY);
+    }
 }
 
 /// An entry of a scanned folder: a file or a folder named like a release.
@@ -123,6 +147,7 @@ pub struct Run {
     /// Evaluate and report without registering or remembering anything.
     pub dry_run: bool,
     /// Ignore the feed schedule and search cooldowns (rate limits still apply).
+    /// A query a source refused is still not sent to it again.
     pub force: bool,
     pub indexer: Option<String>,
     /// Search only for this completed transfer.
@@ -776,11 +801,28 @@ impl Engine {
                 runtime.next_feed.insert(indexer.clone(), now + wait);
             }
         }
-        let search = if settings.search && feed != "stopped" {
-            cx.trigger = "completion";
-            self.cross_seed_searches(&mut cx, catalog, &mut batch, &mut tally)
-        } else {
+        // After a failed search the source rests, as after a failed feed
+        // read, instead of being asked again on every pass.
+        let search_due = run.force
+            || lock(&self.cross_seed_runtime)
+                .ok()
+                .and_then(|runtime| runtime.next_search.get(&indexer).copied())
+                .is_none_or(|at| at <= now);
+        let search = if !settings.search || feed == "stopped" {
             "disabled"
+        } else if !search_due {
+            "not_due"
+        } else {
+            cx.trigger = "completion";
+            let search = self.cross_seed_searches(&mut cx, catalog, &mut batch, &mut tally);
+            if !run.dry_run
+                && !matches!(search, "ok" | "pending")
+                && let Ok(mut runtime) = lock(&self.cross_seed_runtime)
+            {
+                let until = Instant::now() + FAILURE_RETRY;
+                runtime.next_search.insert(indexer.clone(), until);
+            }
+            search
         };
         tally.fetched = cx.fetches as u32;
         let recorded: Vec<Value> = batch.outcomes.iter().map(Outcome::to_json).collect();
@@ -1029,13 +1071,27 @@ impl Engine {
         cx.searches += 1;
         cx.last_request = Some(Instant::now());
         tally.searches += 1;
-        integrations::offers_before(cx.source, Some(query), Instant::now() + REQUEST_BUDGET)
-            .map(Some)
+        let deadline = Instant::now() + REQUEST_BUDGET;
+        let offers = integrations::offers_before(cx.source, Some(query), deadline);
+        // A refused query is set aside: sent again, it would be refused
+        // again, and the queries after it would never be sent.
+        if let Err(code) = &offers
+            && REFUSED_SEARCHES.contains(code)
+            && !cx.run.dry_run
+            && let Ok(mut runtime) = lock(&self.cross_seed_runtime)
+        {
+            runtime.refuse(&cx.indexer, key, Instant::now());
+        }
+        offers.map(Some)
     }
 
     /// Whether this source searches the key now: never searched, last
-    /// searched longer ago than its search interval, or a forced pass.
+    /// searched longer ago than its search interval, or a forced pass; but
+    /// not a query the source refused lately.
     fn search_due(&self, cx: &Context, key: &str, now: u64) -> Result<bool> {
+        if lock(&self.cross_seed_runtime)?.refuses(&cx.indexer, key, Instant::now()) {
+            return Ok(false);
+        }
         if cx.run.force {
             return Ok(true);
         }

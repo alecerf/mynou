@@ -12,7 +12,7 @@ use mynou::{
     server::Api,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
     net::TcpListener,
@@ -37,6 +37,8 @@ struct Indexer {
     search: Arc<Mutex<String>>,
     /// Search answers for one exact (encoded) query, before `search`.
     queries: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Exact (encoded) queries answered with 400 Bad Request.
+    rejected: Arc<Mutex<BTreeSet<String>>>,
     files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     lines: Arc<Mutex<Vec<String>>>,
     failing: Arc<AtomicBool>,
@@ -51,14 +53,16 @@ impl Indexer {
         let feed = Arc::new(Mutex::new(rss(&[])));
         let search = Arc::new(Mutex::new(rss(&[])));
         let queries = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
+        let rejected = Arc::new(Mutex::new(BTreeSet::<String>::new()));
         let files = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
         let lines = Arc::new(Mutex::new(Vec::new()));
         let failing = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
-        let (f, s, q, d, l, e, x) = (
+        let (f, s, q, r, d, l, e, x) = (
             feed.clone(),
             search.clone(),
             queries.clone(),
+            rejected.clone(),
             files.clone(),
             lines.clone(),
             failing.clone(),
@@ -93,6 +97,7 @@ impl Indexer {
                     .to_owned();
                 l.lock().unwrap().push(line.clone());
                 let target = line.split(' ').nth(1).unwrap_or_default();
+                let mut refused = false;
                 let (kind, body) = if let Some(name) = target.strip_prefix("/dl/") {
                     match d.lock().unwrap().get(name) {
                         Some(bytes) => ("application/x-bittorrent", Some(bytes.clone())),
@@ -103,6 +108,7 @@ impl Indexer {
                         .split(['?', '&'])
                         .find_map(|pair| pair.strip_prefix("q="))
                         .unwrap_or_default();
+                    refused = r.lock().unwrap().contains(text);
                     let body = q.lock().unwrap().get(text).cloned();
                     (
                         "application/rss+xml",
@@ -119,6 +125,7 @@ impl Indexer {
                 };
                 let (status, body) = match body {
                     _ if e.load(Ordering::Acquire) => (503, Vec::new()),
+                    _ if refused => (400, Vec::new()),
                     Some(body) => (200, body),
                     None => (404, Vec::new()),
                 };
@@ -135,6 +142,7 @@ impl Indexer {
             feed,
             search,
             queries,
+            rejected,
             files,
             lines,
             failing,
@@ -152,6 +160,16 @@ impl Indexer {
     }
     fn requests(&self) -> usize {
         self.lines.lock().unwrap().len()
+    }
+    /// Searches sent for this exact (encoded) query.
+    fn searched(&self, query: &str) -> usize {
+        let wanted = format!("q={query}");
+        self.lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.split(['?', '&', ' ']).any(|part| part == wanted))
+            .count()
     }
     fn publish(&self, key: &str, metadata: &[u8]) {
         self.files
@@ -245,6 +263,12 @@ fn transfer(engine: &Engine, id: &str) -> Option<Value> {
 }
 fn flag(value: &Value, key: &str) -> bool {
     value.get(key) == Some(&Value::Bool(true))
+}
+fn status<'a>(report: &'a Value, key: &str) -> &'a str {
+    report.get("indexers").and_then(Value::as_array).unwrap()[0]
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("missing {key} in {}", json::stringify(report)))
 }
 fn number(report: &Value, key: &str) -> u64 {
     report.get("indexers").and_then(Value::as_array).unwrap()[0]
@@ -654,6 +678,40 @@ fn an_unavailable_indexer_leaves_entries_pending_until_it_recovers() {
         json::stringify(&recovered)
     );
     wait(|| transfer(&engine, &good_id).is_some_and(|t| flag(&t, "ready")));
+}
+
+#[test]
+fn a_refused_search_rests_the_indexer_and_is_not_sent_again() {
+    let indexer = Indexer::open();
+    let f = fixture(&indexer);
+    // The source refuses the query of the release's name, not its title's.
+    let (name, title) = ("Show%20S01E01%201080p%20WEB-GRP", "Show%20S01E01");
+    indexer.rejected.lock().unwrap().insert(name.into());
+    let engine = open(&f);
+    let first = engine.cross_seed_discover(&Run::default()).unwrap();
+    assert_eq!(status(&first, "search"), "response_rejected");
+    assert_eq!(indexer.searched(name), 1);
+    // The next pass leaves the source alone rather than asking again.
+    let before = indexer.requests();
+    let second = engine.cross_seed_discover(&Run::default()).unwrap();
+    assert_eq!(status(&second, "search"), "not_due");
+    assert_eq!(indexer.requests(), before);
+    // Even a forced pass does not send the refused query again: the one
+    // after it, the title's, goes ahead.
+    let forced = engine
+        .cross_seed_discover(&Run {
+            force: true,
+            ..Run::default()
+        })
+        .unwrap();
+    assert_eq!(
+        status(&forced, "search"),
+        "ok",
+        "{}",
+        json::stringify(&forced)
+    );
+    assert_eq!(indexer.searched(name), 1);
+    assert_eq!(indexer.searched(title), 1);
 }
 
 #[test]
