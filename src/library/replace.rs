@@ -483,7 +483,7 @@ impl Engine {
                     && !job
                         .imports
                         .iter()
-                        .any(|import| Path::new(import) == target.path)
+                        .any(|import| names_file(Path::new(import), &target.path))
             });
             if let Some(job) = other {
                 if single.is_some() {
@@ -920,7 +920,7 @@ impl Engine {
             let holds = job
                 .imports
                 .iter()
-                .any(|import| Path::new(import) == target.path);
+                .any(|import| names_file(Path::new(import), &target.path));
             if !holds || job.shared_file.is_some() || !store.is_library_tip(&job.id)? {
                 return Err("The library keeps another file for this title".into());
             }
@@ -1185,6 +1185,25 @@ fn page(query: &str) -> Result<(u64, usize)> {
     Ok((after, limit))
 }
 
+/// Whether a path the library recorded names the file found on disk. Two
+/// paths can differ in their bytes and still name one file: a volume that
+/// ignores Unicode normalization finds a name written with a decomposed
+/// accent under its composed form, and a hard link is a second name.
+fn names_file(recorded: &Path, found: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if recorded == found {
+        return true;
+    }
+    let recorded = std::fs::symlink_metadata(recorded);
+    let found = std::fs::symlink_metadata(found);
+    match (recorded, found) {
+        (Ok(recorded), Ok(found)) => {
+            recorded.is_file() && recorded.dev() == found.dev() && recorded.ino() == found.ino()
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1220,6 +1239,25 @@ mod tests {
         assert!(parse(r#"{"kind":"season","tmdb_id":42,"season":1,"path":"/x.mkv"}"#).is_err());
         assert!(parse(r#"{"kind":"movie","tmdb_id":42,"other":1}"#).is_err());
         assert!(parse(r#"{"kind":"trailer","tmdb_id":42}"#).is_err());
+    }
+
+    #[test]
+    fn a_recorded_path_names_the_same_file_under_another_name() {
+        let name = format!("mynou-replace-names-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let kept = folder.join("kept.bin");
+        let linked = folder.join("linked.bin");
+        let other = folder.join("other.bin");
+        std::fs::write(&kept, b"kept").unwrap();
+        std::fs::write(&other, b"kept").unwrap();
+        std::fs::hard_link(&kept, &linked).unwrap();
+        assert!(names_file(&kept, &kept));
+        assert!(names_file(&kept, &linked));
+        assert!(!names_file(&kept, &other));
+        assert!(!names_file(&kept, &folder.join("missing.bin")));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
