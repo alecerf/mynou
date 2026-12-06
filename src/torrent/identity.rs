@@ -257,6 +257,8 @@ impl Identities {
         }
     }
 
+    /// Mynou's own identity, which every transfer has without an entry.
+    #[cfg(test)]
     pub fn own(&self) -> &Arc<Identity> {
         &self.own
     }
