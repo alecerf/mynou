@@ -386,3 +386,47 @@ fn a_malformed_delimited_announcement_is_rejected_without_losing_the_connection(
         }
     }
 }
+
+#[test]
+fn a_quiet_joined_connection_pings_the_server_before_its_idle_timeout() {
+    let dir = Directory::new();
+    let (listener, url) = listener();
+    let mut v = value(&url);
+    let Value::Array(s) = v.get_mut("irc").unwrap().get_mut("sources").unwrap() else {
+        panic!()
+    };
+    s[0].insert("idle_timeout_secs", 30_u32);
+    let cfg = config::from_json(&v, &dir.0).unwrap();
+    let peer = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        registration(&mut stream, false);
+        // A quiet channel, and a server that sends no PING of its own.
+        stream.set_read_timeout(Some(Duration::from_secs(25))).unwrap();
+        let joined = Instant::now();
+        assert_eq!(line(&mut stream), "PING :mynou");
+        let waited = joined.elapsed();
+        assert!(waited >= Duration::from_secs(13), "{waited:?}");
+        send(&mut stream, ":server PONG server :mynou");
+        // The PONG is input: the next quiet half asks again, past the idle
+        // timeout counted from the join.
+        assert_eq!(line(&mut stream), "PING :mynou");
+        let waited = joined.elapsed();
+        assert!(waited >= Duration::from_secs(28), "{waited:?}");
+        send(&mut stream, ":server PONG server :mynou");
+        stream
+    });
+    let engine = Engine::open(cfg).unwrap();
+    let workers = engine.start();
+    let stream = peer.join().unwrap();
+    let sources = engine.irc_sources().unwrap();
+    let health = sources.get("sources").unwrap().as_array().unwrap()[0]
+        .get("health")
+        .unwrap()
+        .clone();
+    assert_eq!(health.get("phase").unwrap().as_str(), Some("connected"));
+    // Shutdown still interrupts the quiet wait.
+    let start = Instant::now();
+    drop(workers);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    drop(stream);
+}
