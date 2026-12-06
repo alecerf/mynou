@@ -772,6 +772,9 @@ fn connected(engine: &Arc<Engine>, source: &Source, attempt: &mut Attempt) -> Re
             let at = last_input + Duration::from_secs(source.idle_timeout_secs / 2);
             match wire.wait(at) {
                 Ok(false) => {
+                    // The last read's deadline may have passed: give the
+                    // write time of its own.
+                    stream.deadline(Instant::now() + Duration::from_secs(10));
                     send(&mut stream, KEEPALIVE)?;
                     pinged = true;
                     continue;
