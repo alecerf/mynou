@@ -251,6 +251,7 @@ fn torrent_http_tracker_and_redirected_remote_metadata_use_virtual_dns_and_http(
     let request = discovery::TrackerRequest {
         hash: &[7; 20],
         peer_id: &[8; 20],
+        user_agent: None,
         port: 6881,
         left: 1,
         uploaded: 0,
@@ -291,6 +292,7 @@ fn real_udp_tracker_and_dht_get_peers_and_announce_stay_inside_the_tunnel() {
     let request = discovery::TrackerRequest {
         hash: &[7; 20],
         peer_id: &[8; 20],
+        user_agent: None,
         port: 6881,
         left: 1,
         uploaded: 0,
@@ -362,6 +364,7 @@ fn https_torrent_tracker_authenticates_the_host_over_the_native_tunnel() {
     let request = discovery::TrackerRequest {
         hash: &[7; 20],
         peer_id: &[8; 20],
+        user_agent: None,
         port: 6881,
         left: 1,
         uploaded: 0,

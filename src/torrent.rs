@@ -9,6 +9,8 @@ mod cross_seed;
 mod dht_node;
 #[path = "torrent/discovery.rs"]
 mod discovery;
+#[path = "torrent/identity.rs"]
+mod identity;
 #[path = "torrent/index.rs"]
 mod index;
 #[path = "torrent/inspection.rs"]
@@ -37,6 +39,7 @@ pub use cross_seed::{
     CandidateLayout, CrossSeedRequest, MAX_CROSS_SEED_METADATA, ReuseSource, candidate_layout,
     downloadable_extra,
 };
+pub use identity::ClientIdentity;
 pub use inspection::{MetadataFile, TorrentMetadata, inspect_metadata};
 pub use link::{LINK_OTHER_DISK, LINK_TAKEN};
 pub use selection::{FileSelection, SelectionUpdate};
@@ -257,8 +260,19 @@ struct Job {
     saved_control: Vec<u8>,
     check: check::State,
 }
+impl Job {
+    /// What transfer `id` shows its trackers and peers.
+    fn identity(&self, id: &str, identities: &identity::Identities) -> Arc<identity::Identity> {
+        identities.of(id, tracker_urls(&self.source, self.meta.as_deref()))
+    }
+}
+/// Every tracker of a transfer: its source's and its metadata's.
+fn tracker_urls<'a>(source: &'a Source, meta: Option<&'a Meta>) -> impl Iterator<Item = &'a str> {
+    let listed = meta.into_iter().flat_map(|meta| &meta.trackers);
+    source.trackers.iter().chain(listed).map(String::as_str)
+}
 /// How a client runs, besides its download settings.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ClientMode {
     /// False opens a seed-only client: complete transfers seed and files are
     /// checked, but no piece is requested and no metadata is fetched.
@@ -266,12 +280,16 @@ pub struct ClientMode {
     /// Bytes per second a check of existing files reads at most; zero does
     /// not limit it.
     pub check_limit_bps: u64,
+    /// The identities shown to chosen trackers and their torrents' peers
+    /// instead of Mynou's own, from `downloads.client_identities`.
+    pub identities: Vec<ClientIdentity>,
 }
 impl Default for ClientMode {
     fn default() -> Self {
         Self {
             fetch: true,
             check_limit_bps: 0,
+            identities: Vec::new(),
         }
     }
 }
@@ -283,6 +301,8 @@ struct PolicyRuntime {
     /// Every outbound peer, tracker and DHT exchange of the client.
     network: Arc<dyn transport::Network>,
     mode: ClientMode,
+    /// What each transfer shows its trackers and peers.
+    identities: identity::Identities,
 }
 pub(crate) fn add_payload(counter: &AtomicU64, bytes: u64) {
     let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -767,25 +787,22 @@ fn persisted_pause(config: &DownloadConfig, id: &str) -> Result<bool> {
         Err(_) => Err("Could not inspect persisted pause marker".into()),
     }
 }
-/// This client's peer ID: its prefix and a random part kept in the state
-/// directory, so that after a restart it announces as the same peer. With a
-/// new ID at each start, private trackers would list the old one until it
-/// timed out, and some refuse an account seen from too many places at once.
-fn peer_id(state_dir: &Path) -> Result<[u8; 20]> {
+/// The random part of this client's peer IDs, kept in the state directory so
+/// that after a restart it announces as the same peer. With a new ID at each
+/// start, private trackers would list the old one until it timed out, and
+/// some refuse an account seen from too many places at once. Mynou's own
+/// peer ID and those of `downloads.client_identities` all come from it.
+fn peer_random(state_dir: &Path) -> Result<[u8; 12]> {
     let path = state_dir.join("peer-id");
-    let mut id = [0; 20];
-    id[..8].copy_from_slice(b"-MY0600-");
     if let Some(kept) = kept_peer_id(&path) {
-        id[8..].copy_from_slice(&kept);
-        return Ok(id);
+        return Ok(kept);
     }
     let random = crate::crypto::random_bytes::<12>()?;
-    id[8..].copy_from_slice(&random);
     // Best effort: without the file, the next start picks a new ID, as before.
     if let Err(error) = atomic_write(&path, &random) {
         crate::debug!("Could not keep the peer ID: {error}");
     }
-    Ok(id)
+    Ok(random)
 }
 /// The random part of the peer ID kept by an earlier start, if it is sound.
 fn kept_peer_id(path: &Path) -> Option<[u8; 12]> {
@@ -1932,6 +1949,7 @@ impl Client {
         mode: ClientMode,
     ) -> Result<Self> {
         policy.validate()?;
+        ClientIdentity::validate_all(&mode.identities)?;
         let download = Arc::new(RateGate::new(policy.download_limit_bps)?);
         let upload = Arc::new(RateGate::new(policy.upload_limit_bps)?);
         mkdir_private(&config.state_dir)?;
@@ -1942,7 +1960,8 @@ impl Client {
         let map = BTreeMap::new();
         let jobs = Arc::new(Mutex::new(map));
         let stop = Arc::new(AtomicBool::new(false));
-        let id = peer_id(&config.state_dir)?;
+        let random = peer_random(&config.state_dir)?;
+        let identities = identity::Identities::new(&mode.identities, &random);
         // The same port over UDP, for uTP and the DHT node. Best effort:
         // without it peers use TCP only and lookups stay read-only.
         let hub = network
@@ -1974,6 +1993,7 @@ impl Client {
             policy,
             network,
             mode,
+            identities,
         });
         let manager = {
             let admission = admission.clone();
@@ -1983,7 +2003,7 @@ impl Client {
             let cfg = config.clone();
             {
                 let policy = policy.clone();
-                thread::spawn(move || manager_loop(cfg, jobs, stop, id, policy, index, admission))
+                thread::spawn(move || manager_loop(cfg, jobs, stop, policy, index, admission))
             }
         };
         let listener = {
@@ -1995,7 +2015,7 @@ impl Client {
             {
                 let policy = policy.clone();
                 thread::spawn(move || {
-                    listen_loop(listener, cfg, jobs, stop, id, policy, (index, admission))
+                    listen_loop(listener, cfg, jobs, stop, policy, (index, admission))
                 })
             }
         };
@@ -2428,7 +2448,7 @@ impl Client {
         job.cancel.store(true, Ordering::Release);
         job.status.message = "Removing".into();
         persist_control(&self.config, job)?;
-        Ok(self.transfer_json(job))
+        Ok(self.transfer_json(id, job))
     }
     /// Resume using the cached, authenticated identity; never reload a source URL.
     pub fn resume(&self, id: &str) -> Result<DownloadStatus> {
@@ -2660,9 +2680,9 @@ impl Client {
             .map_err(|_| "BitTorrent state lock is poisoned")?;
         self.load(&mut jobs, id)?;
         let job = jobs.get(id).ok_or("Unknown download")?;
-        Ok(self.transfer_json(job))
+        Ok(self.transfer_json(id, job))
     }
-    fn transfer_json(&self, job: &Job) -> crate::json::Value {
+    fn transfer_json(&self, id: &str, job: &Job) -> crate::json::Value {
         let mut value = transfer_value(
             job,
             0,
@@ -2671,6 +2691,12 @@ impl Client {
             &self.policy.seed_queue,
         );
         transfer_details(job, &self.config, &mut value);
+        // Which identity its trackers and peers see: never what it sends.
+        let identities = &self.policy.identities;
+        value.insert(
+            "client_identity",
+            identities.report(&job.identity(id, identities)),
+        );
         value
     }
     pub fn transfers(&self) -> Result<crate::json::Value> {
@@ -3171,13 +3197,16 @@ fn announce(
     network: &dyn transport::Network,
     task: AnnounceTask,
     port: u16,
-    peer_id: [u8; 20],
+    identities: &identity::Identities,
     jobs: &Jobs,
 ) {
-    let reuse = jobs
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&task.id).and_then(|job| job.cross_seed.clone()));
+    // A transfer announces as it greets its peers, to each of its trackers.
+    let Some((reuse, identity)) = jobs.lock().ok().and_then(|map| {
+        let job = map.get(&task.id)?;
+        Some((job.cross_seed.clone(), job.identity(&task.id, identities)))
+    }) else {
+        return;
+    };
     let _admission = match reuse
         .as_ref()
         .map(|reuse| reuse.activity.lock())
@@ -3210,7 +3239,8 @@ fn announce(
     }
     let request = discovery::TrackerRequest {
         hash: &task.hash,
-        peer_id: &peer_id,
+        peer_id: &identity.peer_id,
+        user_agent: identity.user_agent.as_deref(),
         port,
         left: task.left,
         downloaded: task.downloaded,
@@ -3462,7 +3492,6 @@ fn manager_loop(
     config: DownloadConfig,
     jobs: Jobs,
     stop: Arc<AtomicBool>,
-    peer_id: [u8; 20],
     policy: Arc<PolicyRuntime>,
     index: Arc<Mutex<index::TransferIndex>>,
     admission: Option<AdmissionGate>,
@@ -3807,7 +3836,7 @@ fn manager_loop(
                 // With no limit on downloads, the system can refuse a thread:
                 // the download then waits for a later turn.
                 let spawned = thread::Builder::new().spawn(move || {
-                    if let Err(error) = download(&cfg, &js, &st, &id, &peer_id, &policy)
+                    if let Err(error) = download(&cfg, &js, &st, &id, &policy)
                         && let Ok(mut jobs) = js.lock()
                         && let Some(job) = jobs.get_mut(&id)
                         && !job.paused
@@ -3880,10 +3909,15 @@ fn manager_loop(
             dht_turn = !dht_turn;
             let jobs = jobs.clone();
             let port = config.listen_port;
-            let network = policy.network.clone();
-            announcements.push(thread::spawn(move || match task {
-                DiscoveryTask::Tracker(task) => announce(&*network, task, port, peer_id, &jobs),
-                DiscoveryTask::Dht(task) => announce_seed_dht(&*network, task, port, &jobs),
+            let policy = policy.clone();
+            announcements.push(thread::spawn(move || {
+                let network = &*policy.network;
+                match task {
+                    DiscoveryTask::Tracker(task) => {
+                        announce(network, task, port, &policy.identities, &jobs)
+                    }
+                    DiscoveryTask::Dht(task) => announce_seed_dht(network, task, port, &jobs),
+                }
             }));
         }
         let flush = if let Ok(mut map) = jobs.lock() {
@@ -4026,18 +4060,19 @@ fn download(
     jobs: &Jobs,
     stop: &AtomicBool,
     id: &str,
-    peer_id: &[u8; 20],
     policy: &PolicyRuntime,
 ) -> Result<()> {
-    let (seed_only, checking, kept) = {
+    let (seed_only, checking, kept, identity) = {
         let jobs = jobs
             .lock()
             .map_err(|_| "BitTorrent state lock is poisoned")?;
         let job = jobs.get(id).ok_or("Download no longer exists")?;
+        let identity = job.identity(id, &policy.identities);
         (
             job.cross_seed.is_some(),
             job.check.checking,
             job.check.seed_only,
+            identity,
         )
     };
     // A check reads local files only.
@@ -4050,7 +4085,7 @@ fn download(
     }
     policy.network.publication()?;
     if seed_only {
-        return cross_seed::verify((config, jobs, stop, id), peer_id, policy);
+        return cross_seed::verify((config, jobs, stop, id), &identity, policy);
     }
     let full = jobs
         .lock()
@@ -4061,9 +4096,9 @@ fn download(
         .file_selection
         == FileSelection::All;
     if config.max_peers == 1 && full {
-        download_sequential(config, jobs, stop, id, peer_id, policy)
+        download_sequential(config, jobs, stop, id, &identity, policy)
     } else {
-        parallel::download(config, jobs, stop, id, peer_id, policy)
+        parallel::download(config, jobs, stop, id, &identity, policy)
     }
 }
 
@@ -4072,7 +4107,7 @@ fn download_sequential(
     jobs: &Jobs,
     stop: &AtomicBool,
     id: &str,
-    peer_id: &[u8; 20],
+    identity: &identity::Identity,
     policy: &PolicyRuntime,
 ) -> Result<()> {
     let (mut source, mut meta, counters, base, own) = {
@@ -4194,11 +4229,12 @@ fn download_sequential(
             let mut peer = match wire::Peer::connect(
                 address,
                 &hash,
-                peer_id,
+                &identity.peer_id,
                 wire::PeerSettings {
                     meta: meta.as_ref(),
                     port: config.listen_port,
                     pex: config.pex,
+                    client_name: &identity.client_name,
                     v2_wire,
                     counters: counters.clone(),
                     download_gate: policy.download.clone(),
@@ -4256,10 +4292,12 @@ fn download_sequential(
                         )?;
                         drop(publication);
                         if peer.extensions {
+                            let port = config.listen_port;
+                            let name = &identity.client_name;
                             wire::write_message(
                                 &mut *peer.stream,
                                 20,
-                                &wire::extended_handshake(Some(&m), config.listen_port, config.pex),
+                                &wire::extended_handshake(Some(&m), port, config.pex, name),
                                 Some(stop),
                             )?;
                         }
@@ -4863,7 +4901,6 @@ fn listen_loop(
     config: DownloadConfig,
     jobs: Jobs,
     stop: Arc<AtomicBool>,
-    peer_id: [u8; 20],
     policy: Arc<PolicyRuntime>,
     catalog: (Arc<Mutex<index::TransferIndex>>, Option<AdmissionGate>),
 ) {
@@ -4893,7 +4930,6 @@ fn listen_loop(
                         &cfg,
                         &js,
                         &st,
-                        &peer_id,
                         &policy,
                         (&index, admission.as_ref()),
                     );
@@ -4988,7 +5024,6 @@ fn serve_peer(
     config: &DownloadConfig,
     jobs: &Jobs,
     stop: &AtomicBool,
-    peer_id: &[u8; 20],
     policy: &PolicyRuntime,
     catalog: (&Arc<Mutex<index::TransferIndex>>, Option<&AdmissionGate>),
 ) -> Result<()> {
@@ -5123,13 +5158,20 @@ fn serve_peer(
         }
     }
     let v2_wire = meta.v1 != Some(hash);
+    // The peer meets the transfer as its trackers do.
+    let identity = jobs
+        .lock()
+        .map_err(|_| "BitTorrent state lock is poisoned")?
+        .get(&torrent_id)
+        .ok_or("Unknown incoming torrent")?
+        .identity(&torrent_id, &policy.identities);
     let mut response = [0; 68];
     response[0] = 19;
     response[1..20].copy_from_slice(b"BitTorrent protocol");
     response[25] = 0x10;
     response[27] = 0;
     response[28..48].copy_from_slice(&hash);
-    response[48..].copy_from_slice(peer_id);
+    response[48..].copy_from_slice(&identity.peer_id);
     wire::write_all_deadline(
         &mut stream,
         &response,
@@ -5138,10 +5180,11 @@ fn serve_peer(
     )?;
     let extensions = incoming[25] & 0x10 != 0;
     if extensions {
+        let name = &identity.client_name;
         wire::write_message(
             &mut stream,
             20,
-            &wire::extended_handshake(Some(&meta), config.listen_port, config.pex),
+            &wire::extended_handshake(Some(&meta), config.listen_port, config.pex, name),
             Some(&cancel),
         )?;
     }
@@ -5938,7 +5981,7 @@ mod control_runtime_tests {
                 state.retry_after = state.next;
             }
             let task = select_announce(&config, &jobs, &mut None).unwrap();
-            announce(&transport::Direct, task, 6881, [0; 20], &jobs);
+            announce(&transport::Direct, task, 6881, &mynou(), &jobs);
             let map = jobs.lock().unwrap();
             let mut value = crate::json::Value::object();
             transfer_details(&map[&id], &config, &mut value);
@@ -6007,7 +6050,7 @@ mod control_runtime_tests {
                 state.retry_after = state.next;
             }
             let task = select_announce(&config, &jobs, &mut None).unwrap();
-            announce(&transport::Direct, task, 6881, [0; 20], &jobs);
+            announce(&transport::Direct, task, 6881, &mynou(), &jobs);
             let map = jobs.lock().unwrap();
             let state = &map[&id].announcements[&url];
             let wait = state.next.saturating_duration_since(Instant::now());
@@ -6041,6 +6084,21 @@ mod control_runtime_tests {
         assert_eq!(announce_retry(9, Some(secs(7200))), secs(7200));
     }
 
+    /// Mynou's own identity, as a client without client identities has it.
+    fn mynou() -> identity::Identities {
+        identity::Identities::new(&[], &[0; 12])
+    }
+
+    /// An entry of `downloads.client_identities` for `trackers`.
+    fn example_identity(trackers: &[&str]) -> ClientIdentity {
+        ClientIdentity {
+            trackers: trackers.iter().map(|name| (*name).to_owned()).collect(),
+            user_agent: "ExampleClient/1.0".into(),
+            peer_id_prefix: "-XX1234-".into(),
+            client_name: None,
+        }
+    }
+
     #[test]
     fn the_peer_id_survives_a_restart() {
         use std::os::unix::fs::PermissionsExt;
@@ -6049,18 +6107,152 @@ mod control_runtime_tests {
             hex(&crate::crypto::random_bytes::<8>().unwrap())
         ));
         mkdir_private(&dir).unwrap();
-        let first = peer_id(&dir).unwrap();
+        let settings = [example_identity(&["tracker.example"])];
+        // Mynou's own peer ID and the client identity's, as a start makes them.
+        let ids = |dir: &Path| {
+            let identities = identity::Identities::new(&settings, &peer_random(dir).unwrap());
+            let entry = identities.of("ab", ["https://tracker.example/announce"]);
+            (identities.own().peer_id, entry.peer_id)
+        };
+        let (first, entry) = ids(&dir);
         assert!(first.starts_with(b"-MY0600-"));
-        assert_eq!(peer_id(&dir).unwrap(), first);
+        assert!(entry.starts_with(b"-XX1234-"));
+        assert_eq!(ids(&dir), (first, entry));
         let metadata = fs::metadata(dir.join("peer-id")).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-        // A damaged record is replaced, and the new ID kept in turn.
+        // A damaged record is replaced, and the new IDs kept in turn.
         fs::write(dir.join("peer-id"), b"short").unwrap();
-        let second = peer_id(&dir).unwrap();
+        let (second, other) = ids(&dir);
         assert_ne!(second, first);
+        assert_ne!(other, entry);
         assert!(second.starts_with(b"-MY0600-"));
-        assert_eq!(peer_id(&dir).unwrap(), second);
+        assert!(other.starts_with(b"-XX1234-"));
+        assert_eq!(ids(&dir), (second, other));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The head of one HTTP request to `server`, answered with an empty
+    /// peer list.
+    fn tracker_request(server: &std::net::TcpListener) -> String {
+        use std::io::{Read as _, Write as _};
+        let (mut stream, _) = server.accept().unwrap();
+        crate::net::blocking(&stream).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let body = b"d8:intervali1800e5:peers0:e";
+        let length = body.len();
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n").unwrap();
+        stream.write_all(b"Connection: close\r\n\r\n").unwrap();
+        stream.write_all(body).unwrap();
+        String::from_utf8(head).unwrap()
+    }
+
+    #[test]
+    fn a_transfer_with_a_chosen_tracker_announces_with_its_client_identity() {
+        let config = discovery_configuration();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/announce", server.local_addr().unwrap());
+        let worker = thread::spawn(move || [tracker_request(&server), tracker_request(&server)]);
+        // One transfer also lists a tracker of the client identity, which
+        // is never asked here: all of its announces use that identity.
+        let other = "http://tracker.example/announce";
+        let mut chosen = discovery_job(7, 0);
+        chosen.source.trackers = vec![url.clone(), other.into()];
+        let later = Instant::now() + Duration::from_secs(3600);
+        let waiting = AnnounceState {
+            next: later,
+            retry_after: later,
+            ..AnnounceState::default()
+        };
+        let fresh = AnnounceState::default;
+        chosen.announcements.insert(other.into(), waiting);
+        chosen.announcements.insert(url.clone(), fresh());
+        let mut plain = discovery_job(8, 0);
+        plain.source.trackers = vec![url.clone()];
+        plain.announcements.insert(url.clone(), fresh());
+        let ids = [chosen.status.id.clone(), plain.status.id.clone()];
+        let jobs: Jobs = Arc::new(Mutex::new(BTreeMap::from([
+            (ids[0].clone(), chosen),
+            (ids[1].clone(), plain),
+        ])));
+        let settings = [example_identity(&["example"])];
+        let identities = identity::Identities::new(&settings, &[5; 12]);
+        for id in &ids {
+            let task = select_announce(&config, &jobs, &mut None).unwrap();
+            assert_eq!((&task.id, &task.url), (id, &url));
+            announce(&transport::Direct, task, 6881, &identities, &jobs);
+        }
+        let [chosen, plain] = worker.join().unwrap();
+        let peer_id = |head: &str| {
+            let query = head.split_whitespace().nth(1).unwrap();
+            let id = query.split("peer_id=").nth(1).unwrap();
+            url_decode(id.split('&').next().unwrap()).unwrap()
+        };
+        let agent = "\r\nUser-Agent: ExampleClient/1.0\r\n";
+        assert!(chosen.contains(agent), "{chosen}");
+        assert!(!chosen.contains("Mynou"), "{chosen}");
+        assert!(peer_id(&chosen).starts_with("-XX1234-"));
+        assert_eq!(peer_id(&chosen).len(), 20);
+        let own = format!("\r\nUser-Agent: {}\r\n", identity::MYNOU);
+        assert!(plain.contains(&own), "{plain}");
+        assert!(peer_id(&plain).starts_with("-MY0600-"));
+        // The details say which client identity a transfer uses.
+        let map = jobs.lock().unwrap();
+        let report = |id: &str| identities.report(&map[id].identity(id, &identities));
+        let chosen = report(&ids[0]);
+        assert_eq!(chosen.get("index").and_then(|v| v.as_u64()), Some(0));
+        assert_eq!(report(&ids[1]), crate::json::Value::Null);
+    }
+
+    #[test]
+    fn a_udp_announce_carries_the_client_identitys_peer_id() {
+        let config = discovery_configuration();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let url = format!("udp://{}/announce", socket.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            let mut packet = [0; 1024];
+            let (length, from) = socket.recv_from(&mut packet).unwrap();
+            assert_eq!(length, 16);
+            let mut reply = [0; 16];
+            reply[4..8].copy_from_slice(&packet[12..16]);
+            reply[8..].copy_from_slice(&[3; 8]);
+            socket.send_to(&reply, from).unwrap();
+            let (length, from) = socket.recv_from(&mut packet).unwrap();
+            assert_eq!(length, 98);
+            let mut reply = [0; 20];
+            reply[..4].copy_from_slice(&1u32.to_be_bytes());
+            reply[4..8].copy_from_slice(&packet[12..16]);
+            reply[8..12].copy_from_slice(&1800u32.to_be_bytes());
+            socket.send_to(&reply, from).unwrap();
+            packet[36..56].to_vec()
+        });
+        let mut job = discovery_job(7, 0);
+        job.source.trackers = vec![url.clone()];
+        let state = AnnounceState::default();
+        job.announcements.insert(url.clone(), state);
+        let id = job.status.id.clone();
+        let jobs: Jobs = Arc::new(Mutex::new(BTreeMap::from([(id.clone(), job)])));
+        let settings = [example_identity(&["127.0.0.1"])];
+        let identities = identity::Identities::new(&settings, &[5; 12]);
+        let task = select_announce(&config, &jobs, &mut None).unwrap();
+        announce(&transport::Direct, task, 6881, &identities, &jobs);
+        let peer_id = worker.join().unwrap();
+        assert!(peer_id.starts_with(b"-XX1234-"));
+        assert_eq!(peer_id, identities.of(&id, [url.as_str()]).peer_id);
+        let map = jobs.lock().unwrap();
+        let state = &map[&id].announcements[&url];
+        assert_eq!(state.last_error, None);
+        assert_ne!(state.last_at, 0);
     }
 
     #[test]
@@ -6089,7 +6281,7 @@ mod control_runtime_tests {
         };
         let ask = |jobs: &Jobs, id: &str| {
             let task = select_announce(&config, jobs, &mut None).unwrap();
-            announce(&transport::Direct, task, 6881, [0; 20], jobs);
+            announce(&transport::Direct, task, 6881, &mynou(), jobs);
             let map = jobs.lock().unwrap();
             let state = &map[id].announcements[url];
             assert!(state.last_error.is_some());

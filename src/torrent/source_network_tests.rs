@@ -297,7 +297,7 @@ fn transfer_admission_and_restart_keep_magnet_names_offline_and_use_custom_http(
             &client.jobs,
             &cancel,
             &pending.id,
-            &[1; 20],
+            client.policy.identities.own(),
             &client.policy
         )
         .unwrap_err(),
@@ -309,7 +309,7 @@ fn transfer_admission_and_restart_keep_magnet_names_offline_and_use_custom_http(
             &client.jobs,
             &cancel,
             &pending.id,
-            &[1; 20],
+            client.policy.identities.own(),
             &client.policy
         )
         .unwrap_err(),

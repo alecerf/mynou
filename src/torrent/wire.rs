@@ -21,6 +21,8 @@ pub struct PeerSettings<'a> {
     pub meta: Option<&'a Meta>,
     pub port: u16,
     pub pex: bool,
+    /// What the extension handshake names this client (its `v`).
+    pub client_name: &'a str,
     pub v2_wire: bool,
     pub counters: Arc<super::TransferCounters>,
     pub download_gate: Arc<super::RateGate>,
@@ -577,7 +579,8 @@ fn read_body(
     read_exact_from(stream, &mut payload, stop, deadline, true)?;
     Ok((payload[0], payload[1..].to_vec()))
 }
-pub fn extended_handshake(meta: Option<&Meta>, port: u16, pex: bool) -> Vec<u8> {
+/// The extension handshake: `client` is the name it gives this side.
+pub fn extended_handshake(meta: Option<&Meta>, port: u16, pex: bool, client: &str) -> Vec<u8> {
     let mut extensions = BTreeMap::new();
     extensions.insert(b"ut_metadata".to_vec(), Value::Int(i64::from(EXT_METADATA)));
     if pex && meta.is_some_and(|m| !m.private) {
@@ -585,10 +588,7 @@ pub fn extended_handshake(meta: Option<&Meta>, port: u16, pex: bool) -> Vec<u8> 
     }
     let mut fields = BTreeMap::new();
     fields.insert(b"m".to_vec(), Value::Dict(extensions));
-    fields.insert(
-        b"v".to_vec(),
-        Value::Bytes(format!("Mynou/{}", env!("CARGO_PKG_VERSION")).into_bytes()),
-    );
+    fields.insert(b"v".to_vec(), Value::Bytes(client.as_bytes().to_vec()));
     fields.insert(b"reqq".to_vec(), Value::Int(PIPELINE as i64));
     fields.insert(b"p".to_vec(), Value::Int(i64::from(port)));
     if let Some(meta) = meta {
@@ -663,6 +663,7 @@ impl Peer {
             meta,
             port,
             pex,
+            client_name,
             v2_wire,
             counters,
             download_gate,
@@ -720,6 +721,7 @@ impl Peer {
             meta,
             port,
             pex,
+            client_name,
             v2_wire,
             counters,
             download_gate,
@@ -766,6 +768,7 @@ impl Peer {
             meta,
             port,
             pex,
+            client_name,
             v2_wire,
             counters,
             download_gate,
@@ -777,7 +780,7 @@ impl Peer {
             write_message_deadline(
                 &mut *stream,
                 20,
-                &extended_handshake(meta, port, pex),
+                &extended_handshake(meta, port, pex, client_name),
                 stop,
                 deadline,
             )?;
@@ -2081,7 +2084,7 @@ mod tests {
                 (1000, vec![0; 4]),
                 (
                     2000,
-                    frame(20, &extended_handshake(Some(&meta), 0, false)).unwrap(),
+                    frame(20, &extended_handshake(Some(&meta), 0, false, "Test/1.0")).unwrap(),
                 ),
                 (4000, vec![0; 4]),
                 (5000, vec![0; 4]),
@@ -2259,6 +2262,7 @@ mod tests {
             meta: None,
             port: 6881,
             pex: false,
+            client_name: "Test/1.0",
             v2_wire: false,
             counters: Arc::new(super::super::TransferCounters::default()),
             download_gate: Arc::new(super::super::RateGate::default()),
@@ -2414,6 +2418,7 @@ mod tests {
             meta: Some(&meta),
             port: 6881,
             pex: false,
+            client_name: "Test/1.0",
             v2_wire: false,
             counters: Arc::new(super::super::TransferCounters::default()),
             download_gate: Arc::new(super::super::RateGate::default()),
@@ -2430,6 +2435,42 @@ mod tests {
         assert_eq!(answer[28..48], [7; 20], "the hash the peer asked for");
         assert_eq!(answer[48..], [9; 20]);
         assert_eq!(read_message(&mut remote, None).expect("interest").0, 2);
+    }
+
+    #[test]
+    fn both_handshakes_carry_the_identity_they_are_given() {
+        let meta = three_piece_meta();
+        let (peer, mut remote) = peer_pair(None);
+        let inbound = Inbound {
+            stream: peer.stream,
+            address: remote.local_addr().expect("address"),
+            hash: [7; 20],
+            extensions: true,
+        };
+        let settings = PeerSettings {
+            meta: Some(&meta),
+            port: 6881,
+            pex: false,
+            client_name: "ExampleClient/1.0",
+            v2_wire: false,
+            counters: Arc::new(super::super::TransferCounters::default()),
+            download_gate: Arc::new(super::super::RateGate::default()),
+            local_download_gate: Arc::new(super::super::RateGate::default()),
+            network: &crate::torrent::transport::Direct,
+            serving: None,
+        };
+        let id = *b"-XX1234-abcdefABCDEF";
+        let stop = AtomicBool::new(false);
+        let peer = Peer::accept(inbound, &id, settings, &stop).expect("answered");
+        assert!(peer.extensions);
+        let mut answer = [0; 68];
+        std::io::Read::read_exact(&mut remote, &mut answer).expect("handshake");
+        assert_eq!(answer[48..], id);
+        let (kind, payload) = read_message(&mut remote, None).expect("extension handshake");
+        assert_eq!((kind, payload[0]), (20, 0));
+        let fields = crate::bencode::parse(&payload[1..]).expect("bencoded");
+        let name = fields.get(b"v").and_then(Value::as_bytes);
+        assert_eq!(name, Some(&b"ExampleClient/1.0"[..]));
     }
 
     #[test]
@@ -3146,6 +3187,7 @@ mod tests {
                 meta: None,
                 port: 6881,
                 pex: false,
+                client_name: "Test/1.0",
                 v2_wire: false,
                 counters: Arc::new(super::super::TransferCounters::default()),
                 download_gate: Arc::new(super::super::RateGate::default()),
@@ -3173,6 +3215,7 @@ mod tests {
                 meta: None,
                 port: 6881,
                 pex: false,
+                client_name: "Test/1.0",
                 v2_wire: false,
                 counters: Arc::new(super::super::TransferCounters::default()),
                 download_gate: Arc::new(super::super::RateGate::default()),
@@ -3243,6 +3286,7 @@ mod tests {
                     meta: Some(&meta),
                     port: 6882,
                     pex: true,
+                    client_name: "Test/1.0",
                     v2_wire: false,
                     counters: Arc::new(super::super::TransferCounters::default()),
                     download_gate: Arc::new(super::super::RateGate::default()),
@@ -3314,6 +3358,7 @@ mod tests {
                 meta: Some(&meta),
                 port: 6882,
                 pex: false,
+                client_name: "Test/1.0",
                 v2_wire: false,
                 counters: Arc::new(super::super::TransferCounters::default()),
                 download_gate: Arc::new(super::super::RateGate::default()),
