@@ -830,7 +830,7 @@ impl Engine {
             facts.insert(job.id.clone(), found.clone());
             let (kind, id) = row_identity(&job.request);
             let row = *keys.entry((kind, id)).or_insert_with_key(|(kind, id)| {
-                rows.push(Row::new(*kind, id.clone(), &job.request));
+                rows.push(Row::new(kind, id.clone(), &job.request));
                 rows.len() - 1
             });
             rows[row].versions.push(Version {
@@ -842,7 +842,7 @@ impl Engine {
         for record in records {
             let (kind, id) = row_identity(&record.plan.request);
             let row = *keys.entry((kind, id)).or_insert_with_key(|(kind, id)| {
-                rows.push(Row::new(*kind, id.clone(), &record.plan.request));
+                rows.push(Row::new(kind, id.clone(), &record.plan.request));
                 rows.len() - 1
             });
             rows[row].records.push(record);
