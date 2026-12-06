@@ -87,6 +87,144 @@ pub struct TrackerReply {
     /// Swarm counts the tracker reported, when it did.
     pub seeders: Option<u64>,
     pub leechers: Option<u64>,
+    /// The tracker's `warning message`, made safe by [`tracker_text`].
+    pub warning: Option<String>,
+}
+
+/// How a refusal from the tracker itself starts. Its reason, when the tracker
+/// gave one, follows after a colon.
+pub const ANNOUNCE_REFUSED: &str = "Tracker rejected announcement";
+pub const REQUEST_REFUSED: &str = "Tracker rejected request";
+pub const UDP_REFUSED: &str = "UDP tracker rejected announcement";
+
+/// Whether an announce error is the tracker's own refusal rather than a
+/// network failure: only the tracker's owner can act on it.
+pub fn refused(error: &str) -> bool {
+    [ANNOUNCE_REFUSED, REQUEST_REFUSED, UDP_REFUSED]
+        .iter()
+        .any(|prefix| error.starts_with(prefix))
+}
+
+fn with_reason(prefix: &str, reason: Option<String>) -> String {
+    match reason {
+        Some(reason) => format!("{prefix}: {reason}"),
+        None => prefix.to_owned(),
+    }
+}
+
+/// The most of a tracker's own text kept, in bytes.
+const TRACKER_TEXT: usize = 160;
+
+/// A tracker's own words (a `failure reason`, a `warning message`, a UDP
+/// error) made safe to show and log: printable, on one line, bounded, and
+/// without anything that could be a credential. Trackers sometimes quote the
+/// announce URL or the passkey, so a word that holds a URL, a query, a
+/// key-like run or a part of the announce URL is replaced. `None` when nothing
+/// printable is left.
+pub(crate) fn tracker_text(raw: &[u8], url: &str) -> Option<String> {
+    const MORE: &str = "...";
+    let secrets = url_secrets(url);
+    let text = String::from_utf8_lossy(raw);
+    let mut out = String::new();
+    for word in text.split(|c: char| c.is_whitespace() || c.is_control()) {
+        let word: String = word.chars().filter(|c| !invisible(*c)).collect();
+        if word.is_empty() {
+            continue;
+        }
+        let word = if sensitive(&word, &secrets) {
+            crate::logs::REDACTED
+        } else {
+            word.as_str()
+        };
+        let used = out.len() + usize::from(!out.is_empty());
+        if used + word.len() > TRACKER_TEXT {
+            // Cut an ordinary word at a character boundary; never a hidden one.
+            let room = TRACKER_TEXT.saturating_sub(used + MORE.len());
+            let end = word.floor_char_boundary(room);
+            if word != crate::logs::REDACTED && end > 0 {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&word[..end]);
+            }
+            out.push_str(MORE);
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The text of a tracker's `key`, made safe by [`tracker_text`].
+fn text_of(value: &Value, key: &[u8], url: &str) -> Option<String> {
+    tracker_text(value_bytes(field(value, key))?, url)
+}
+
+/// Format characters that print nothing but can reorder or hide text.
+const INVISIBLE: [(char, char); 8] = [
+    ('\u{ad}', '\u{ad}'),
+    ('\u{61c}', '\u{61c}'),
+    ('\u{180e}', '\u{180e}'),
+    ('\u{200b}', '\u{200f}'),
+    ('\u{202a}', '\u{202e}'),
+    ('\u{2060}', '\u{206f}'),
+    ('\u{feff}', '\u{feff}'),
+    ('\u{fff9}', '\u{fffb}'),
+];
+
+fn invisible(c: char) -> bool {
+    INVISIBLE.iter().any(|&(a, b)| (a..=b).contains(&c))
+}
+
+/// Parts of the announce URL that may be a credential: user information,
+/// path segments and query values that are not plain words like `announce`.
+fn url_secrets(url: &str) -> Vec<String> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let start = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, rest) = rest.split_at(start);
+    let user = authority.rsplit_once('@').map_or("", |(user, _)| user);
+    user.split(':')
+        .chain(rest.split(['/', '?', '&', '=', '#', ';', ':']))
+        .filter(|part| part.len() >= 6 && !plain(part))
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// A lower-case word such as `announce`, as opposed to a key.
+fn plain(part: &str) -> bool {
+    let word = |b: u8| b.is_ascii_lowercase() || b"._-".contains(&b);
+    part.bytes().all(word)
+}
+
+/// Whether a word of a tracker's text could carry a credential.
+fn sensitive(word: &str, secrets: &[String]) -> bool {
+    let lower = word.to_ascii_lowercase();
+    // A question mark ends a question; inside a word it starts a query.
+    let ending: &[char] = &['?', '!', '.', ',', ';', ':', ')', ']', '"', '\''];
+    let query = word.trim_end_matches(ending).contains('?');
+    lower.contains("://")
+        || lower.contains("magnet:")
+        || lower.contains("authorization:")
+        || word.contains('=')
+        || query
+        || word.split(|c: char| !key_char(c)).any(key_like)
+        || secrets.iter().any(|s| lower.contains(s.as_str()))
+}
+
+fn key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+/// A run long enough to be a passkey or token: letters and digits mixed, or a
+/// long hexadecimal string.
+fn key_like(run: &str) -> bool {
+    let digits = run.bytes().any(|b| b.is_ascii_digit());
+    let letters = run.bytes().any(|b| b.is_ascii_alphabetic());
+    let hex = run.bytes().all(|b| b.is_ascii_hexdigit());
+    (run.len() >= 16 && digits && letters) || (run.len() >= 32 && hex)
 }
 
 pub const DEFAULT_TRACKER_INTERVAL: Duration = Duration::from_secs(1800);
@@ -183,18 +321,26 @@ pub fn tracker_before(
         .with_max_body(1024 * 1024)
         .get(&query_url(url, request))?;
     if response.status != 200 {
-        return Err("Tracker rejected request".into());
+        // Some trackers explain a refusal in a bencoded body, as for a 200.
+        let reason = crate::bencode::parse(&response.body)
+            .ok()
+            .and_then(|value| text_of(&value, b"failure reason", url));
+        let refused = format!("{REQUEST_REFUSED} (HTTP {})", response.status);
+        return Err(with_reason(&refused, reason));
     }
     let value = crate::bencode::parse(&response.body)?;
-    parse_tracker_reply(&value)
+    parse_tracker_reply(&value, url)
 }
 
-fn parse_tracker_reply(value: &Value) -> Result<TrackerReply> {
+/// A tracker's reply; `url` is the announce URL, whose credentials its text
+/// must not repeat.
+fn parse_tracker_reply(value: &Value, url: &str) -> Result<TrackerReply> {
     if !matches!(value, Value::Dict(_)) {
         return Err("Tracker response must be a dictionary".into());
     }
     if field(value, b"failure reason").is_some() {
-        return Err("Tracker rejected announcement".into());
+        let reason = text_of(value, b"failure reason", url);
+        return Err(with_reason(ANNOUNCE_REFUSED, reason));
     }
     let seconds = |key: &[u8]| -> Result<Option<u64>> {
         match field(value, key) {
@@ -250,6 +396,7 @@ fn parse_tracker_reply(value: &Value) -> Result<TrackerReply> {
         interval,
         seeders: count(b"complete"),
         leechers: count(b"incomplete"),
+        warning: text_of(value, b"warning message", url),
     })
 }
 
@@ -262,6 +409,7 @@ fn udp_exchange(
     packet: &[u8],
     action: u32,
     tx: u32,
+    url: &str,
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     let mut buf = [0; 65_507];
@@ -283,7 +431,7 @@ fn udp_exchange(
             Ok((n, from)) if from == address && n >= 8 && buf[4..8] == tx.to_be_bytes() => {
                 if u32::from_be_bytes(buf[..4].try_into().map_err(|_| "Invalid UDP response")?) == 3
                 {
-                    return Err("UDP tracker rejected announcement".into());
+                    return Err(with_reason(UDP_REFUSED, tracker_text(&buf[8..n], url)));
                 }
                 if buf[..4] != action.to_be_bytes() {
                     return Err("Unexpected UDP tracker response".into());
@@ -314,12 +462,13 @@ fn udp_tracker(
         .next()
         .ok_or("Tracker has no address")?;
     let socket = network.datagram(address.is_ipv6())?;
-    udp_announce(&*socket, address, request, deadline)
+    udp_announce(&*socket, address, url, request, deadline)
 }
 
 fn udp_announce(
     socket: &dyn NetworkDatagram,
     address: SocketAddr,
+    url: &str,
     request: &TrackerRequest<'_>,
     deadline: Instant,
 ) -> Result<TrackerReply> {
@@ -328,7 +477,7 @@ fn udp_announce(
     connect.extend_from_slice(&0x41727101980u64.to_be_bytes());
     connect.extend_from_slice(&0u32.to_be_bytes());
     connect.extend_from_slice(&tx.to_be_bytes());
-    let response = udp_exchange(socket, address, &connect, 0, tx, deadline)?;
+    let response = udp_exchange(socket, address, &connect, 0, tx, url, deadline)?;
     if response.len() != 16 {
         return Err("Invalid UDP connection response".into());
     }
@@ -347,7 +496,7 @@ fn udp_announce(
     announce.extend_from_slice(&session_key(request).to_be_bytes());
     announce.extend_from_slice(&100i32.to_be_bytes());
     announce.extend_from_slice(&request.port.to_be_bytes());
-    let response = udp_exchange(socket, address, &announce, 1, tx, deadline)?;
+    let response = udp_exchange(socket, address, &announce, 1, tx, url, deadline)?;
     if response.len() < 20 {
         return Err("Truncated UDP announcement response".into());
     }
@@ -368,6 +517,7 @@ fn udp_announce(
         interval: bounded_interval(u64::from(interval)),
         leechers: count(12),
         seeders: count(16),
+        warning: None,
     })
 }
 
@@ -618,8 +768,9 @@ pub fn value_field<'a>(v: &'a Value, key: &[u8]) -> Option<&'a Value> {
 #[doc(hidden)]
 pub(crate) fn fuzz(data: &[u8]) {
     if let Ok(value) = crate::bencode::parse(data) {
-        let _ = parse_tracker_reply(&value);
+        let _ = parse_tracker_reply(&value, "https://tracker.invalid/0123abcd/a");
     }
+    let _ = tracker_text(data, "udp://tracker.invalid/0123abcd");
     let _ = decode_peers(data, false);
     let _ = decode_peers(data, true);
     let _ = pex_peers(data);
@@ -895,6 +1046,7 @@ mod tests {
         let reply = udp_announce(
             &socket,
             tracker,
+            "udp://tracker.example:6969/announce",
             &request(),
             Instant::now() + Duration::from_secs(5),
         )
@@ -911,12 +1063,14 @@ mod tests {
     fn udp_tracker_over_a_datagram_honours_its_deadline_and_silence() {
         let tracker: SocketAddr = "192.0.2.1:6969".parse().unwrap();
         let silent = Memory::new(Box::new(|_, _| Vec::new()));
-        let expired = udp_announce(&silent, tracker, &request(), Instant::now()).unwrap_err();
+        let url = "udp://tracker.example:6969/announce";
+        let expired = udp_announce(&silent, tracker, url, &request(), Instant::now()).unwrap_err();
         assert!(expired.to_string().contains("deadline exceeded"));
         assert!(silent.sent().is_empty());
         let unanswered = udp_announce(
             &silent,
             tracker,
+            url,
             &request(),
             Instant::now() + Duration::from_secs(5),
         )
@@ -1306,7 +1460,7 @@ mod tests {
 
     #[test]
     fn tracker_intervals_are_bounded_and_minimum_is_respected() {
-        let reply = |fields: &[(&[u8], Value)]| parse_tracker_reply(&dict(fields));
+        let reply = |fields: &[(&[u8], Value)]| parse_tracker_reply(&dict(fields), "");
         assert_eq!(reply(&[]).unwrap().interval, DEFAULT_TRACKER_INTERVAL);
         assert_eq!(
             reply(&[(b"interval", Value::Int(0))]).unwrap().interval,
@@ -1331,8 +1485,155 @@ mod tests {
         assert!(reply(&[(b"interval", Value::Bytes(b"30".to_vec()))]).is_err());
         assert!(reply(&[(b"min interval", Value::Int(-1))]).is_err());
         assert!(reply(&[(b"failure reason", Value::Bytes(b"private refusal".to_vec()))]).is_err());
-        assert!(parse_tracker_reply(&Value::Int(1)).is_err());
+        assert!(parse_tracker_reply(&Value::Int(1), "").is_err());
         assert!(reply(&[(b"peers", Value::Bytes(vec![0; 6 * 10_001]))]).is_err());
+    }
+
+    #[test]
+    fn a_tracker_refusal_keeps_its_reason_without_credentials() {
+        let url = "https://tracker.example/announce?passkey=a1b2c3d4e5f6";
+        let refusal = |reason: &[u8]| {
+            let value = dict(&[(b"failure reason", Value::Bytes(reason.to_vec()))]);
+            parse_tracker_reply(&value, url).unwrap_err()
+        };
+        let cases: [(&[u8], &str); 9] = [
+            (b"Unregistered torrent", "Unregistered torrent"),
+            (
+                b"Passkey a1b2c3d4e5f6 is not valid",
+                "Passkey [redacted] is not valid",
+            ),
+            (b"Passkey A1B2C3D4E5F6!", "Passkey [redacted]"),
+            (
+                b"Read https://tracker.example/rules?id=3 first",
+                "Read [redacted] first",
+            ),
+            (
+                b"Bad announce?passkey or key=x",
+                "Bad [redacted] or [redacted]",
+            ),
+            (
+                b"Torrent 0123456789abcdef0123456789abcdef unknown",
+                "Torrent [redacted] unknown",
+            ),
+            (b"Token AbCdEf123456GhIjKl", "Token [redacted]"),
+            (
+                b"Client\nnot\tallowed\x07 \xe2\x80\xaeyet?",
+                "Client not allowed yet?",
+            ),
+            (
+                b"Ratio too low (0.42), see the rules.",
+                "Ratio too low (0.42), see the rules.",
+            ),
+        ];
+        for (reason, shown) in cases {
+            let error = refusal(reason);
+            assert_eq!(error, format!("{ANNOUNCE_REFUSED}: {shown}"));
+            assert!(refused(&error));
+            // The status report and the log keep it whole.
+            assert_eq!(crate::integrations::report_text(&error, 256), error);
+        }
+        // Invalid UTF-8 is replaced, not refused.
+        assert_eq!(
+            refusal(b"Refus\xe9"),
+            format!("{ANNOUNCE_REFUSED}: Refus\u{fffd}")
+        );
+        // Nothing printable, or no text at all: the generic refusal.
+        assert_eq!(refusal(b" \x00\r\n\x1b "), ANNOUNCE_REFUSED);
+        let number = dict(&[(b"failure reason", Value::Int(4))]);
+        assert_eq!(
+            parse_tracker_reply(&number, url).unwrap_err(),
+            ANNOUNCE_REFUSED
+        );
+        // A long reason is cut at a character boundary.
+        let long = "é".repeat(30) + " " + &"unregistered ".repeat(40);
+        let error = refusal(long.as_bytes());
+        let prefix = format!("{ANNOUNCE_REFUSED}: ");
+        let shown = error.strip_prefix(&prefix).unwrap();
+        assert!(shown.len() <= TRACKER_TEXT, "{shown}");
+        assert!(shown.starts_with(&"é".repeat(30)));
+        assert!(shown.ends_with("..."));
+        let word = "é".repeat(200);
+        let shown = tracker_text(word.as_bytes(), url).unwrap();
+        assert!(shown.len() <= TRACKER_TEXT, "{shown}");
+        assert!(shown.ends_with("..."));
+        // A path passkey and URL credentials are never repeated either.
+        let path = "https://user:hunter22@tracker.example/0f1e2d3c4b5a/announce";
+        let shown = tracker_text(b"0F1E2D3C4B5A hunter22 announce", path);
+        assert_eq!(shown.as_deref(), Some("[redacted] [redacted] announce"));
+        assert!(!refused("Tracker deadline exceeded"));
+        assert!(!refused("Could not resolve tracker address"));
+    }
+
+    #[test]
+    fn a_tracker_warning_is_kept_safely_beside_a_working_reply() {
+        let url = "https://tracker.example/abcdef123456/announce";
+        let warning = Value::Bytes(b"Slow down abcdef123456\r\n".to_vec());
+        let warned = dict(&[
+            (b"interval", Value::Int(1800)),
+            (b"warning message", warning),
+        ]);
+        let reply = parse_tracker_reply(&warned, url).unwrap();
+        assert_eq!(reply.warning.as_deref(), Some("Slow down [redacted]"));
+        let quiet = dict(&[(b"interval", Value::Int(1800))]);
+        let reply = parse_tracker_reply(&quiet, url).unwrap();
+        assert!(reply.warning.is_none());
+    }
+
+    #[test]
+    fn a_udp_tracker_error_keeps_its_reason_without_credentials() {
+        let tracker: SocketAddr = "192.0.2.1:6969".parse().unwrap();
+        let url = "udp://tracker.example:6969/9f8e7d6c5b4a/announce";
+        let socket = Memory::new(Box::new(|packet, target| {
+            let mut reply = 3u32.to_be_bytes().to_vec();
+            reply.extend_from_slice(&packet[12..16]);
+            reply.extend_from_slice(b"Torrent not registered for 9f8e7d6c5b4a\0");
+            vec![(reply, target)]
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let error = udp_announce(&socket, tracker, url, &request(), deadline).unwrap_err();
+        let shown = "Torrent not registered for [redacted]";
+        assert_eq!(error, format!("{UDP_REFUSED}: {shown}"));
+        assert!(refused(&error));
+    }
+
+    #[test]
+    fn an_http_tracker_refusal_names_its_status_and_reason() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let reason = Value::Bytes(b"Client is not allowed".to_vec());
+        let refusal = dict(&[(b"failure reason", reason)]);
+        let replies = [
+            ("403 Forbidden", crate::bencode::encode(&refusal)),
+            ("502 Bad Gateway", b"<html>Bad gateway</html>".to_vec()),
+            ("200 OK", b"d14:failure reason12:Unregisterede".to_vec()),
+        ];
+        let worker = std::thread::spawn(move || {
+            for (status, body) in replies {
+                let (mut stream, _) = server.accept().unwrap();
+                crate::net::blocking(&stream).unwrap();
+                let timeout = Some(Duration::from_secs(5));
+                stream.set_read_timeout(timeout).unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                let length = body.len();
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {length}\r\n").unwrap();
+                stream.write_all(b"Connection: close\r\n\r\n").unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        let url = format!("http://{address}/announce?passkey=fixture0123");
+        let ask = || tracker(&Direct, &url, &request()).unwrap_err();
+        let forbidden = format!("{REQUEST_REFUSED} (HTTP 403): Client is not allowed");
+        assert_eq!(ask(), forbidden);
+        assert_eq!(ask(), format!("{REQUEST_REFUSED} (HTTP 502)"));
+        assert_eq!(ask(), format!("{ANNOUNCE_REFUSED}: Unregistered"));
+        worker.join().unwrap();
     }
 
     #[test]
