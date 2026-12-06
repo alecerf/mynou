@@ -278,12 +278,54 @@ pub fn query_url(url: &str, request: &TrackerRequest<'_>) -> String {
     query
 }
 
+/// Why an announcement failed, and the wait the tracker asked for before the
+/// next one, when it said.
+#[derive(Debug)]
+pub struct Refusal {
+    pub error: String,
+    pub retry: Option<Duration>,
+}
+impl From<String> for Refusal {
+    fn from(error: String) -> Self {
+        Self { error, retry: None }
+    }
+}
+impl From<&str> for Refusal {
+    fn from(error: &str) -> Self {
+        error.to_owned().into()
+    }
+}
+
+/// The wait a refusing tracker asked for: BEP 31's `retry in` (minutes, or
+/// `never`), else its `min interval` (seconds).
+fn retry_hint(value: &Value) -> Option<Duration> {
+    let seconds = match (field(value, b"retry in"), field(value, b"min interval")) {
+        (Some(Value::Int(minutes)), _) => u64::try_from(*minutes).ok()?.saturating_mul(60),
+        // As late as an interval may be.
+        (Some(Value::Bytes(word)), _) if word == b"never" => u64::MAX,
+        (_, Some(Value::Int(seconds))) => u64::try_from(*seconds).ok()?,
+        _ => return None,
+    };
+    Some(bounded_interval(seconds))
+}
+
+/// An HTTP `Retry-After` in seconds, as a busy tracker may send.
+fn retry_after(response: &crate::net::Response) -> Option<Duration> {
+    let seconds = response
+        .headers
+        .get("retry-after")?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(bounded_interval(seconds))
+}
+
 pub fn tracker(
     network: &dyn Network,
     url: &str,
     request: &TrackerRequest<'_>,
-) -> Result<TrackerReply> {
-    tracker_before(
+) -> std::result::Result<TrackerReply, Refusal> {
+    announce_before(
         network,
         url,
         request,
@@ -297,6 +339,15 @@ pub fn tracker_before(
     request: &TrackerRequest<'_>,
     deadline: Instant,
 ) -> Result<TrackerReply> {
+    announce_before(network, url, request, deadline).map_err(|refusal| refusal.error)
+}
+
+fn announce_before(
+    network: &dyn Network,
+    url: &str,
+    request: &TrackerRequest<'_>,
+    deadline: Instant,
+) -> std::result::Result<TrackerReply, Refusal> {
     if url.len() > 8192 || url.chars().any(char::is_control) {
         return Err("Tracker URL is too long or contains control characters".into());
     }
@@ -304,7 +355,7 @@ pub fn tracker_before(
         return Err("Tracker announcement cannot use port zero".into());
     }
     if url.starts_with("udp://") {
-        return udp_tracker(network, url, request, deadline);
+        return udp_tracker(network, url, request, deadline).map_err(Refusal::from);
     }
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("Unsupported tracker protocol".into());
@@ -322,14 +373,22 @@ pub fn tracker_before(
         .get(&query_url(url, request))?;
     if response.status != 200 {
         // Some trackers explain a refusal in a bencoded body, as for a 200.
-        let reason = crate::bencode::parse(&response.body)
-            .ok()
-            .and_then(|value| text_of(&value, b"failure reason", url));
+        let body = crate::bencode::parse(&response.body).ok();
+        let reason = body
+            .as_ref()
+            .and_then(|value| text_of(value, b"failure reason", url));
+        let retry = body
+            .as_ref()
+            .and_then(retry_hint)
+            .or_else(|| retry_after(&response));
         let refused = format!("{REQUEST_REFUSED} (HTTP {})", response.status);
-        return Err(with_reason(&refused, reason));
+        let error = with_reason(&refused, reason);
+        return Err(Refusal { error, retry });
     }
     let value = crate::bencode::parse(&response.body)?;
-    parse_tracker_reply(&value, url)
+    let retry = retry_hint(&value);
+    let reply = parse_tracker_reply(&value, url);
+    reply.map_err(|error| Refusal { error, retry })
 }
 
 /// A tracker's reply; `url` is the announce URL, whose credentials its text
@@ -1628,11 +1687,73 @@ mod tests {
             }
         });
         let url = format!("http://{address}/announce?passkey=fixture0123");
-        let ask = || tracker(&Direct, &url, &request()).unwrap_err();
+        let ask = || tracker(&Direct, &url, &request()).unwrap_err().error;
         let forbidden = format!("{REQUEST_REFUSED} (HTTP 403): Client is not allowed");
         assert_eq!(ask(), forbidden);
         assert_eq!(ask(), format!("{REQUEST_REFUSED} (HTTP 502)"));
         assert_eq!(ask(), format!("{ANNOUNCE_REFUSED}: Unregistered"));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_refusing_tracker_is_asked_again_when_it_said() {
+        let hint = |items: &[(&[u8], Value)]| retry_hint(&dict(items));
+        let minutes = |n: u64| Some(Duration::from_secs(n * 60));
+        assert_eq!(hint(&[(b"retry in", Value::Int(10))]), minutes(10));
+        let never = Value::Bytes(b"never".to_vec());
+        assert_eq!(hint(&[(b"retry in", never)]), minutes(24 * 60));
+        // BEP 31 wins over the interval; an interval alone is a wait too.
+        let retry = (b"retry in".as_slice(), Value::Int(2));
+        let interval = (b"min interval".as_slice(), Value::Int(900));
+        assert_eq!(hint(&[retry, interval]), minutes(2));
+        assert_eq!(hint(&[(b"min interval", Value::Int(900))]), minutes(15));
+        // Nonsense and silence ask for nothing; a tiny wait is bounded.
+        assert_eq!(hint(&[(b"retry in", Value::Int(-1))]), None);
+        assert_eq!(hint(&[]), None);
+        assert_eq!(
+            hint(&[(b"min interval", Value::Int(1))]),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn an_http_refusal_keeps_the_wait_the_tracker_asked_for() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let slow = b"d14:failure reason4:Slow12:min intervali300ee".to_vec();
+        let replies = [
+            ("429 Too Many Requests", "Retry-After: 120\r\n", Vec::new()),
+            ("200 OK", "", slow),
+        ];
+        let worker = std::thread::spawn(move || {
+            for (status, extra, body) in replies {
+                let (mut stream, _) = server.accept().unwrap();
+                crate::net::blocking(&stream).unwrap();
+                let timeout = Some(Duration::from_secs(5));
+                stream.set_read_timeout(timeout).unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                let length = body.len();
+                write!(stream, "HTTP/1.1 {status}\r\n{extra}").unwrap();
+                write!(stream, "Content-Length: {length}\r\n").unwrap();
+                stream.write_all(b"Connection: close\r\n\r\n").unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        let url = format!("http://{address}/announce");
+        let ask = || tracker(&Direct, &url, &request()).unwrap_err();
+        let busy = ask();
+        assert_eq!(busy.error, format!("{REQUEST_REFUSED} (HTTP 429)"));
+        assert_eq!(busy.retry, Some(Duration::from_secs(120)));
+        let slow = ask();
+        assert_eq!(slow.error, format!("{ANNOUNCE_REFUSED}: Slow"));
+        assert_eq!(slow.retry, Some(Duration::from_secs(300)));
         worker.join().unwrap();
     }
 
