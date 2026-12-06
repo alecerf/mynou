@@ -45,7 +45,8 @@ struct Summary {
     files: Vec<(String, u64)>,
     /// The host of the first tracker; none for a trackerless torrent.
     tracker: Option<String>,
-    trackers: usize,
+    /// How many trackers it names; unknown when its state was unreadable.
+    trackers: Option<usize>,
     folder: String,
     added_at: Option<u64>,
     /// Added to a folder to seed only what is there.
@@ -315,7 +316,7 @@ fn summary_of(config: &DownloadConfig, job: &Job) -> Summary {
         total: files.iter().map(|(_, length)| *length).sum(),
         files,
         tracker: tracker.and_then(tracker_name),
-        trackers: job.source.trackers.len(),
+        trackers: Some(job.source.trackers.len()),
         folder: payload_base(config, &job.status.id, job.check.folder.as_deref())
             .to_string_lossy()
             .into_owned(),
@@ -775,7 +776,7 @@ impl Client {
                         downloaded: stored.downloaded,
                         uploaded: stored.uploaded,
                         tracker: summary.tracker,
-                        tracker_status: if summary.trackers == 0 && summary.complete {
+                        tracker_status: if summary.trackers == Some(0) {
                             "none"
                         } else {
                             "idle"
