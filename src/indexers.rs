@@ -841,10 +841,9 @@ mod tests {
         let default = options("").unwrap();
         assert!(default.downloads && default.acquires());
         assert!(options(r#","downloads":true"#).unwrap().downloads);
-        let off = options(
-            r#","downloads":false,"watch":{"enabled":true},"cross_seed":{"enabled":true}"#,
-        )
-        .unwrap();
+        let off =
+            options(r#","downloads":false,"watch":{"enabled":true},"cross_seed":{"enabled":true}"#)
+                .unwrap();
         // Never asked for anything new, its feed included; still enabled,
         // so cross-seed discovery reads and searches it.
         assert!(!off.downloads && !off.acquires() && !off.watched());
