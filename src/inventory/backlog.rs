@@ -167,7 +167,9 @@ pub(crate) fn pass_ages(inventory: &mut Value, at: u64) {
         let age = last
             .as_str()
             .and_then(|last| last.parse::<u64>().ok())
-            .map_or(Value::Null, |last| at.saturating_sub(last).to_string().into());
+            .map_or(Value::Null, |last| {
+                at.saturating_sub(last).to_string().into()
+            });
         unit.insert("last_completed_pass_age_secs", age);
     }
 }

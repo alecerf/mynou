@@ -107,7 +107,8 @@ impl Stale {
         );
         value.insert(
             "stale_read_at",
-            self.read_at.map_or(Value::Null, |at| Value::Number(at as f64)),
+            self.read_at
+                .map_or(Value::Null, |at| Value::Number(at as f64)),
         );
     }
 }

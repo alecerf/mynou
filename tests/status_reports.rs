@@ -95,7 +95,9 @@ fn an_unfinished_transfer_stays_due_while_the_queue_scan_keeps_up() {
     let cfg = engine_config(&scratch.0);
     // A transfer whose swarm has no peer: it waits and never completes.
     let client = Client::open(cfg.downloads.clone()).unwrap();
-    client.ensure(&format!("magnet:?xt=urn:btih:{:040x}", 7)).unwrap();
+    client
+        .ensure(&format!("magnet:?xt=urn:btih:{:040x}", 7))
+        .unwrap();
     drop(client);
     let engine = Engine::open(cfg).unwrap();
     let transfers = || unit(&engine.status().unwrap(), "transfers").clone();
