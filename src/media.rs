@@ -2,6 +2,7 @@
 //! are skipped by seeking through the file; only metadata is read.
 mod avi;
 mod ebml;
+pub mod integrity;
 mod mp3;
 mod mp4;
 mod riff;
