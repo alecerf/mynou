@@ -279,8 +279,10 @@ impl Engine {
                 continue;
             }
             if !source.options.watched() {
-                // Resuming a paused source baselines it again.
+                // Resuming a paused source baselines it again, as does turning
+                // downloads back on: nothing listed meanwhile is taken.
                 let outcome = match lock(&self.feed_store)?.suspend(&id) {
+                    Ok(_) if !source.options.downloads => "downloads_off",
                     Ok(_) => "disabled",
                     Err(_) => "storage_failed",
                 };

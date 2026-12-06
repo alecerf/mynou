@@ -908,7 +908,7 @@ fn forget(
         })
     };
     for suffix in [
-        "control", "torrent", "source", "paused", "seed", "folder", "check", "hold",
+        "control", "torrent", "source", "paused", "seed", "folder", "check", "hold", "seedonly",
     ] {
         absent(fs::remove_file(
             config.state_dir.join(format!("{id}.{suffix}")),
@@ -1567,10 +1567,13 @@ fn load_job(config: &DownloadConfig, id: &str) -> Result<Job> {
             message: "Verifying persisted data".into(),
         };
         let hold = check::held(config, id)?;
+        // Only a torrent added to a folder can be kept seeding only.
+        let seed_only = folder.is_some() && check::seed_only(config, id)?;
         let check = check::State {
             folder,
             held: hold.is_some(),
             until_complete: hold == Some(true),
+            seed_only,
             ..check::State::default()
         };
         map.insert(
@@ -2458,6 +2461,8 @@ impl Client {
             job.cancel = Arc::new(AtomicBool::new(false));
             job.status.message = if job.status.ready {
                 "Download verified and available"
+            } else if job.check.seed_only {
+                check::SEED_ONLY_MISSING
             } else {
                 "Download resumed"
             }
@@ -3111,7 +3116,7 @@ fn select_announce_with(
                 || job.check.held
                 || job.check.checking
                 || (job.check.folder.is_some() && !job.check.checked)
-                || (!fetch && !job.status.ready);
+                || (!check::fetches(job, fetch) && !job.status.ready);
             let event = if inactive {
                 if state.started && !state.stopped {
                     Some(discovery::TrackerEvent::Stopped)
@@ -3752,6 +3757,8 @@ fn manager_loop(
                         if !runnable {
                             return false;
                         }
+                        // A torrent added to seed only never downloads.
+                        let fetch = check::fetches(j, fetch);
                         if check::due(j, fetch) {
                             return !checking;
                         }
@@ -4021,16 +4028,24 @@ fn download(
     peer_id: &[u8; 20],
     policy: &PolicyRuntime,
 ) -> Result<()> {
-    let (seed_only, checking) = {
+    let (seed_only, checking, kept) = {
         let jobs = jobs
             .lock()
             .map_err(|_| "BitTorrent state lock is poisoned")?;
         let job = jobs.get(id).ok_or("Download no longer exists")?;
-        (job.cross_seed.is_some(), job.check.checking)
+        (
+            job.cross_seed.is_some(),
+            job.check.checking,
+            job.check.seed_only,
+        )
     };
     // A check reads local files only.
     if checking {
         return check::run((config, jobs, stop, id), policy);
+    }
+    // A torrent added to seed only is never run to download.
+    if kept {
+        return Err(check::SEED_ONLY_MISSING.into());
     }
     policy.network.publication()?;
     if seed_only {
@@ -5061,7 +5076,7 @@ fn serve_peer(
                     || job.check.held
                     || job.check.checking
                     || (job.check.folder.is_some() && !job.check.checked)
-                    || (!policy.mode.fetch && !job.status.ready)
+                    || (!check::fetches(job, policy.mode.fetch) && !job.status.ready)
                     || job.cancel.load(Ordering::Acquire)
                 {
                     return None;

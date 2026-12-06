@@ -48,6 +48,9 @@ const REFUSED_DOWNLOADS: &[&str] = &["Indexer: invalid download", "Indexer: resp
 fn refused_download(error: &str) -> bool {
     REFUSED_DOWNLOADS.contains(&error) || error.starts_with(crate::indexers::LINK_REFUSED)
 }
+/// Why a candidate is skipped: it lacks a file, and its indexer is kept for
+/// seeding and cross-seeding only.
+const DOWNLOADS_OFF: &str = "downloads_off";
 /// Entries of one scanned folder listed at most.
 const MAX_SCANNED: usize = 10_000;
 /// Files of one scanned entry counted at most; a larger entry is left out.
@@ -427,6 +430,19 @@ pub(crate) fn map_files(
     }
     if missing > limit {
         return Err("too_much_missing");
+    }
+    Ok(mapping)
+}
+
+/// [`map_files`] for a source that never downloads: every file of the
+/// candidate must be one of the source's, so nothing is left to download.
+pub(crate) fn map_every_file(
+    source: &ReuseSource,
+    candidate: &CandidateLayout,
+) -> std::result::Result<Vec<Option<usize>>, &'static str> {
+    let mapping = map_files(source, candidate, u64::MAX)?;
+    if mapping.contains(&None) {
+        return Err(DOWNLOADS_OFF);
     }
     Ok(mapping)
 }
@@ -1151,11 +1167,13 @@ impl Engine {
             return Verdict::Unmatched;
         };
         // Hard links take every file from the source; a cross-seed reusing
-        // the source's files in place may download small extras.
+        // the source's files in place may download small extras, unless its
+        // indexer never downloads: then every file must be here already.
         let placed = self.config.cross_seed_folders.folder.as_deref();
+        let downloads = cx.source.options.downloads;
         let limit = match placed {
-            Some(_) => 0,
-            None => self.config.cross_seed_missing_bytes,
+            None if downloads => self.config.cross_seed_missing_bytes,
+            _ => 0,
         };
         let Ok(client) = self.native_client() else {
             return Verdict::SourceFailed;
@@ -1230,7 +1248,12 @@ impl Engine {
         }
         let mut reason = "layout_mismatch";
         for source in usable {
-            let mapping = match map_files(source, &layout, limit) {
+            let mapped = if downloads {
+                map_files(source, &layout, limit)
+            } else {
+                map_every_file(source, &layout)
+            };
+            let mapping = match mapped {
                 Ok(mapping) => mapping,
                 Err(why) => {
                     if why != "layout_mismatch" {
@@ -1250,7 +1273,9 @@ impl Engine {
             }
             if let Some(folder) = placed {
                 let ids = (Some(source.id.as_str()), Some(layout.id.as_str()));
-                return match client.link_cross_seed(&source.id, &metadata, &mapping, folder) {
+                let linked =
+                    client.link_cross_seed(&source.id, &metadata, &mapping, folder, !downloads);
+                return match linked {
                     Ok(_) => done("added", "check_queued", ids.0, ids.1),
                     Err(error) if error == LINK_OTHER_DISK => {
                         done("skipped", "other_disk", ids.0, ids.1)
@@ -1296,7 +1321,13 @@ impl Engine {
                 ),
             };
         }
-        done("rejected", reason, Some(&first.id), Some(&layout.id))
+        // A candidate its indexer cannot complete is not wrong: only skipped.
+        let result = if reason == DOWNLOADS_OFF {
+            "skipped"
+        } else {
+            "rejected"
+        };
+        done(result, reason, Some(&first.id), Some(&layout.id))
     }
 
     /// Downloads an offer's metainfo within the pass's budget: `Err(true)`
@@ -1361,7 +1392,8 @@ impl Engine {
         if cx.run.dry_run {
             return done("would_add", "files_in_place", id);
         }
-        match client.add_if_complete(&metadata, &entry.folder) {
+        let seed_only = !cx.source.options.downloads;
+        match client.add_if_complete(&metadata, &entry.folder, seed_only) {
             Ok(_) => done("added", "check_queued", id),
             Err(error) if error.contains("already in the client") => {
                 done("skipped", "already_present", id)
@@ -1380,6 +1412,7 @@ impl Engine {
             let mut v = Value::object();
             v.insert("id", id.clone());
             v.insert("active", source.options.effective_enabled());
+            v.insert("downloads", source.options.downloads);
             v.insert("feed", settings.feed);
             v.insert(
                 "interval_secs",

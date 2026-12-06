@@ -897,7 +897,10 @@ fn connected(engine: &Arc<Engine>, source: &Source, attempt: &mut Attempt) -> Re
                             if let Some(h) = runtime.health.get_mut(&source.id) {
                                 h.received = h.received.saturating_add(1);
                                 h.last_received = crate::store::now();
-                                if report.get("queued").and_then(Value::as_bool) != Some(true) {
+                                let flag = |key| report.get(key).and_then(Value::as_bool);
+                                if flag("ignored") == Some(true) {
+                                    h.ignored = h.ignored.saturating_add(1);
+                                } else if flag("queued") != Some(true) {
                                     h.duplicates = h.duplicates.saturating_add(1);
                                 }
                             }

@@ -403,11 +403,11 @@ pub(crate) fn enabled(config: &Config) -> bool {
     config.irc.sources.iter().any(|s| routes(config, s))
 }
 /// Whether rules route a source's announcements to downloads: an enabled grab
-/// or request rule names it, and it is enabled and can acquire.
+/// or request rule names it, and it is enabled, can acquire and its lookup
+/// indexer, if any, downloads.
 pub(crate) fn routes(config: &Config, source: &super::Source) -> bool {
     config.downloads_enabled
-        && source.enabled
-        && source.can_acquire()
+        && source.acquires(&config.sources)
         && config.irc.rules.iter().any(|r| {
             r.enabled && r.source == source.id && matches!(r.action.as_str(), "grab" | "request")
         })
@@ -503,7 +503,7 @@ pub(crate) fn selection_from_irc(
                 .irc
                 .sources
                 .iter()
-                .any(|source| source.id == rule.source && source.enabled && source.can_acquire())
+                .any(|source| source.id == rule.source && source.acquires(&config.sources))
             && selected_interest(config, rule, job, requesters)?
         {
             return Ok(true);
@@ -810,7 +810,7 @@ fn matched_rule<'a>(config: &'a Config, r: &Record, fingerprint: &str) -> Result
         return Err("IRC: claim is reviewed, stale, reserved or has conflicting rules".into());
     }
     let source = config.irc.source(&r.source_id)?;
-    if !source.enabled || source.binding() != r.binding || !source.can_acquire() {
+    if source.binding() != r.binding || !source.acquires(&config.sources) {
         return Err("IRC: acquisition source is disabled or changed".into());
     }
     let evaluation = r
@@ -1367,5 +1367,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_indexer_kept_for_seeding_is_never_looked_up_or_grabbed_from() {
+        let directory = Directory::new();
+        let mut settings = config::default_json();
+        settings.insert(
+            "selection",
+            crate::selection::SelectionConfig::default().to_json(),
+        );
+        settings.insert("irc", crate::json::parse(r##"{
+            "sources":[{"id":"local","url":"irc://127.0.0.1:1","enabled":true,
+                "channel":"#announces","sender":"bot!user@fixture",
+                "announcement_format":{"type":"bracketed","lookup_indexer":"fixture",
+                    "details_prefix":"https://indexer.example/details/","categories":{"Films":"movie"}}}],
+            "rules":[{"id":"movies","source":"local","enabled":true,"kind":"movie","profile":"any","action":"grab"}]
+        }"##).unwrap());
+        settings.insert(
+            "indexers",
+            crate::json::parse(
+                r#"[{
+            "id":"fixture","name":"fixture","kind":"torznab","url":"http://127.0.0.1:1/api",
+            "api_key_env":"MYNOU_ABSENT_IRC_SEEDING_FIXTURE_KEY","downloads":false,
+            "watch":{"enabled":true},"cross_seed":{"enabled":true}
+        }]"#,
+            )
+            .unwrap(),
+        );
+        let cfg = config::from_json(&settings, &directory.0).unwrap();
+        let irc = cfg.irc.source("local").unwrap().clone();
+        assert!(!irc.acquires(&cfg.sources) && !enabled(&cfg));
+        // The same source acquires again once its indexer downloads.
+        let mut downloading = cfg.clone();
+        downloading.sources[0].options.downloads = true;
+        assert!(irc.acquires(&downloading.sources) && enabled(&downloading));
+
+        let engine = Engine::open_for_management(cfg).unwrap();
+        // A lookup candidate is dropped: the indexer is not even searched.
+        let candidate = crate::irc::Candidate {
+            title: "Fixture.Movie.2024.1080p".into(),
+            kind: "movie".into(),
+            number: None,
+            torrent_id: "42".into(),
+        };
+        let queued = engine.irc_queue_candidate(&irc, candidate).unwrap();
+        assert_eq!(queued.get("queued"), Some(&Value::Bool(false)));
+        assert_eq!(queued.get("ignored"), Some(&Value::Bool(true)));
+        let resolved = engine.irc_resolve_pending().unwrap();
+        assert_eq!(resolved.get("outcome"), Some(&Value::from("idle")));
+        // Nor does a release announced for its feed reach a job.
+        let release = crate::integrations::Release {
+            title: "Fixture.Movie.2024.1080p".into(),
+            url: "http://127.0.0.1:1/download/42".into(),
+            seeders: 1,
+            size: None,
+            freeleech: None,
+        };
+        let entry = crate::integrations::FeedEntry {
+            id: crate::integrations::entry_identity(None, &release),
+            release,
+        };
+        assert_eq!(engine.feed_announce("fixture", entry).unwrap(), "ignored");
+        // An announcement already recorded for a waiting job is not routed.
+        let job = engine
+            .submit(Request {
+                kind: "movie".into(),
+                title: "Fixture Movie".into(),
+                year: 2024,
+                season: 0,
+                episode: 0,
+                tmdb_id: Some(7),
+                runtime_minutes: None,
+                source_numbering: None,
+                original_language: None,
+                source_path: None,
+                source_url: None,
+            })
+            .unwrap()
+            .remove(0);
+        let mut claim = crate::json::parse(
+            r#"{
+            "title":"Fixture.Movie.2024.1080p","media_title":"Fixture Movie",
+            "kind":"movie","year":2024,"tmdb_id":"7"
+        }"#,
+        )
+        .unwrap();
+        claim.insert("info_hash", "ab".repeat(20));
+        engine
+            .irc_receive("local", "bot!user@fixture", "#announces", &claim)
+            .unwrap();
+        let report = engine.irc_route_pending().unwrap();
+        assert_eq!(report.get("outcome"), Some(&Value::from("idle")));
+        let current = lock(&engine.store).unwrap().get(&job.id).unwrap().unwrap();
+        assert!(current.irc_origin.is_none() && current.download_id.is_none());
     }
 }

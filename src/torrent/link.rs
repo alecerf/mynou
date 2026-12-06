@@ -30,6 +30,8 @@ impl Client {
     /// every piece; with a missing piece it stays paused. `mapping` names the
     /// source file, by metadata index, of each of the cross-seed's files in
     /// order: only an empty file may have none, and it is left out.
+    /// `seed_only` adds it as [`Client::add_if_complete`] does: it then never
+    /// downloads, even once it is resumed or checked again.
     ///
     /// A source on another disk is refused, never copied. A path that already
     /// holds a link of its source file is kept, and any other file there
@@ -41,6 +43,7 @@ impl Client {
         metadata: &[u8],
         mapping: &[Option<usize>],
         folder: &str,
+        seed_only: bool,
     ) -> Result<DownloadStatus> {
         let meta = Meta::parse(metadata)?;
         let relative = check::parse_folder(&self.config, folder)?;
@@ -57,7 +60,7 @@ impl Client {
         }
         let links = self.links(source_id, &meta, mapping)?;
         let made = place(&self.config.data_dir.join(&relative), &links)?;
-        self.add_if_complete(metadata, folder)
+        self.add_if_complete(metadata, folder, seed_only)
             .inspect_err(|_| unplace(&made))
     }
 

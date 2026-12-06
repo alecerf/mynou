@@ -925,6 +925,78 @@ fn a_cross_seed_is_hard_linked_and_seeds_after_its_source_is_removed() {
     drop(f.scratch);
 }
 
+/// A whole candidate, and one with a small file the source lacks, from an
+/// indexer kept for seeding and cross-seeding only.
+fn seed_only_offers(indexer: &Indexer, f: &mut Fixture) -> (String, String) {
+    f.cfg.sources[0].options.downloads = false;
+    let (whole, whole_id) = metainfo(NAME, &[("info.nfo", &f.nfo), ("ep.mkv", &f.video)], "B");
+    let extra = content(30, 4);
+    let files: [(&str, &[u8]); 3] = [
+        ("ep.mkv", &f.video),
+        ("info.nfo", &f.nfo),
+        ("extra.txt", &extra),
+    ];
+    let (more, more_id) = metainfo(NAME, &files, "C");
+    indexer.publish("whole", &whole);
+    indexer.publish("more", &more);
+    *indexer.feed.lock().unwrap() = rss(&[
+        ("g1", TITLE, "whole", None, None),
+        ("g2", TITLE, "more", None, None),
+    ]);
+    (whole_id, more_id)
+}
+
+/// The source is still read; only the whole candidate is added, and the
+/// other is skipped, not rejected.
+fn assert_seed_only_pass(engine: &Engine, indexer: &Indexer, more_id: &str) {
+    let report = engine.cross_seed_discover(&Run::default()).unwrap();
+    let text = json::stringify(&report);
+    assert_eq!(indexer.downloads(), 2, "{text}");
+    assert_eq!(number(&report, "added"), 1, "{text}");
+    assert_eq!(number(&report, "skipped"), 1, "{text}");
+    assert_eq!(number(&report, "rejected"), 0, "{text}");
+    assert!(transfer(engine, more_id).is_none());
+    let status = engine.cross_seed_status().unwrap();
+    let indexers = status.get("indexers").and_then(Value::as_array).unwrap();
+    assert_eq!(indexers[0].get("downloads"), Some(&Value::Bool(false)));
+    let skipped = status.get("counts").and_then(|c| c.get("skipped"));
+    let reason = skipped.and_then(|s| s.get("downloads_off"));
+    assert_eq!(reason.and_then(Value::as_str), Some("1"));
+}
+
+#[test]
+fn an_indexer_kept_for_seeding_cross_seeds_in_place_only_what_is_here() {
+    let indexer = Indexer::open();
+    let mut f = fixture(&indexer);
+    // Within the extras bound, a file another indexer would download.
+    assert!(f.cfg.cross_seed_missing_bytes >= 30);
+    let (whole_id, more_id) = seed_only_offers(&indexer, &mut f);
+    let engine = open(&f);
+    assert_seed_only_pass(&engine, &indexer, &more_id);
+    wait(|| transfer(&engine, &whole_id).is_some_and(|t| flag(&t, "ready")));
+    assert!(flag(&transfer(&engine, &whole_id).unwrap(), "seed_only"));
+    assert_eq!(data_dirs(&f.cfg.downloads.data_dir), 1);
+    drop(engine);
+    drop(f.scratch);
+}
+
+#[test]
+fn an_indexer_kept_for_seeding_hard_links_only_what_is_here_for_good() {
+    let indexer = Indexer::open();
+    let mut f = fixture(&indexer);
+    f.cfg.cross_seed_folders.folder = Some("linked".into());
+    let (whole_id, more_id) = seed_only_offers(&indexer, &mut f);
+    let engine = open(&f);
+    assert_seed_only_pass(&engine, &indexer, &more_id);
+    wait(|| transfer(&engine, &whole_id).is_some_and(|t| flag(&t, "ready")));
+    let state = &f.cfg.downloads.state_dir;
+    assert!(state.join(format!("{whole_id}.seedonly")).exists());
+    let data = &f.cfg.downloads.data_dir;
+    assert!(!data.join("linked").join(NAME).join("extra.txt").exists());
+    drop(engine);
+    drop(f.scratch);
+}
+
 #[test]
 fn a_scanned_entry_is_found_by_name_and_seeded_where_it_is() {
     let indexer = Indexer::open();

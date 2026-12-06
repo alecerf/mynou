@@ -411,6 +411,30 @@ Neither setting may name a folder that holds or lies in the library.
 </details>
 
 <details>
+<summary><strong>Can an indexer only seed and cross-seed?</strong></summary>
+
+Yes, for example while your ratio there is low: turn off **Download from this
+indexer** in **Settings → Indexers**, or set `"downloads": false` on it:
+
+```json
+{"name": "Example", "kind": "torznab", "url": "https://indexer.example/api",
+ "downloads": false, "cross_seed": {"enabled": true}}
+```
+
+Mynou then never uses it to get something new: searches for requests,
+upgrades and season packs, releases picked by hand, its feed, and IRC
+announcements looked up or downloaded from it all leave it out. Its transfers
+keep seeding, and cross-seed discovery still reads its feed and searches it,
+but cross-seeds a candidate only when every one of its files is already here:
+nothing is downloaded, not even an `.nfo` within **Cross-seed extras**, and a
+torrent hard-linked or found in a scanned folder never downloads a missing
+piece, even once resumed or checked again. Other candidates are skipped as
+`downloads_off`. `GET /api/indexers` and `GET /api/cross-seed/discovery` show
+`"downloads": false`. With cross-seed discovery off too, the indexer only
+keeps seeding, and the log says so at startup.
+</details>
+
+<details>
 <summary><strong>Why was a release refused for its language?</strong></summary>
 
 A profile's languages are all required, and they decide before the quality.

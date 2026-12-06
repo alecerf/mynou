@@ -22,6 +22,8 @@ use std::time::Duration;
 
 /// What a seed-only client says of a torrent with pieces it lacks.
 const WAITING: &str = "Some pieces are missing; they download once downloads are on";
+/// What a torrent added to seed only says of the pieces it lacks.
+const SEED_ONLY: &str = "Some pieces are missing; this torrent only seeds, so they never download";
 
 /// Deterministic synthetic bytes; each variant differs everywhere.
 fn content(length: usize, variant: usize) -> Vec<u8> {
@@ -519,6 +521,73 @@ fn missing_pieces_download_when_downloads_are_on_and_linked_files_are_never_writ
     fixture.assert_in(&folder);
     assert_eq!(stamp(&linked), before);
     assert_eq!(fs::metadata(linked).unwrap().nlink(), 2);
+}
+
+#[test]
+fn a_torrent_added_to_seed_only_never_downloads_its_missing_pieces() {
+    let scratch = Scratch::new();
+    let tracker = Tracker::open();
+    let fixture = Fixture::new(
+        "Lent",
+        &[
+            ("here.bin", content(BLOCK * 3 + 100, 11)),
+            ("absent.bin", content(BLOCK * 2 + 7, 12)),
+        ],
+        Some(&tracker.url),
+    );
+    // A peer with every piece is there to download from.
+    let seed_config = client_config(&scratch.0.join("seed"), true);
+    fixture.place(&seed_config.data_dir.join(&fixture.id));
+    let seeder = Client::open(seed_config).unwrap();
+    let source = scratch.0.join("Lent.torrent");
+    fixture.write(&source);
+    seeder.ensure(source.to_str().unwrap()).unwrap();
+    ready(&seeder, &fixture.id);
+    tracker.peers.lock().unwrap().push(seeder.listen_port());
+
+    let config = client_config(&scratch.0.join("client"), true);
+    let folder = config.data_dir.join("lent").join("Lent");
+    let here = folder.join("here.bin");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(&here, &fixture.files[0].1).unwrap();
+    let before = stamp(&here);
+    // Nothing is downloaded or written, announced or served.
+    let quiet = |client: &Client| {
+        thread::sleep(Duration::from_millis(500));
+        let status = client.check(&fixture.id).unwrap();
+        assert!(!status.ready, "{}", status.message);
+        assert!(!folder.join("absent.bin").exists());
+        assert_eq!(stamp(&here), before);
+        assert_eq!(tracker.announced(client.listen_port()), None);
+        assert!(!answers(client.listen_port(), &fixture.id));
+    };
+
+    // In a client that downloads, a missing piece leaves it paused.
+    let client = open(config.clone(), true);
+    let (id, metadata) = (&fixture.id, &fixture.metadata);
+    client.add_if_complete(metadata, "lent", true).unwrap();
+    let paused = "Files checked, some pieces are missing; paused";
+    wait(|| client.check(id).unwrap().message == paused);
+    quiet(&client);
+    // Resumed, checked again or restarted, it still downloads nothing.
+    assert_eq!(client.resume(id).unwrap().message, SEED_ONLY);
+    quiet(&client);
+    client.recheck(id).unwrap();
+    wait(|| client.check(id).unwrap().message == SEED_ONLY);
+    quiet(&client);
+    drop(client);
+    let client = open(config.clone(), true);
+    wait(|| client.check(id).unwrap().message == SEED_ONLY);
+    quiet(&client);
+    drop(client);
+
+    // Complete, it seeds as any other.
+    fixture.place(&config.data_dir.join("lent"));
+    let client = open(config, true);
+    client.recheck(id).unwrap();
+    ready(&client, id);
+    wait(|| tracker.announced(client.listen_port()).as_deref() == Some("0"));
+    assert!(answers(client.listen_port(), id));
 }
 
 #[test]

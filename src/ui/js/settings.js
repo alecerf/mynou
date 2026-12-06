@@ -301,7 +301,7 @@ const INDEXER_RULES = [
 ];
 
 function indexerRules(indexer) {
-  const changed = INDEXER_RULES.some(([field]) => indexer[field] != null) || indexer.prefer_freeleech;
+  const changed = INDEXER_RULES.some(([field]) => indexer[field] != null) || indexer.prefer_freeleech || indexer.downloads === false;
   return h('details', { class: 'indexer-rules', open: Boolean(changed) },
     h('summary', {}, 'Rules for this indexer'),
     h('div', { class: 'indexer-rules-grid' },
@@ -314,7 +314,11 @@ function indexerRules(indexer) {
       }),
       h('label', { class: 'field toggle-field' },
         h('input', { type: 'checkbox', class: 'switch', checked: Boolean(indexer.prefer_freeleech), dataset: { rule: 'prefer_freeleech' } }),
-        'Prefer freeleech', h('span', { class: 'hint' }, 'Freeleech downloads do not count against your ratio on this tracker.'))));
+        'Prefer freeleech', h('span', { class: 'hint' }, 'Freeleech downloads do not count against your ratio on this tracker.')),
+      // On by default: saved only when turned off.
+      h('label', { class: 'field toggle-field' },
+        h('input', { type: 'checkbox', class: 'switch', checked: indexer.downloads !== false, dataset: { rule: 'downloads', default: 'on' } }),
+        'Download from this indexer', h('span', { class: 'hint' }, 'Off, it only seeds and cross-seeds files already here: nothing is downloaded from it, as when your ratio there runs low.'))));
 }
 
 const ruleValue = (input) => Math.round(Number(input.value.trim().replace(',', '.')) * Number(input.dataset.scale));
@@ -330,7 +334,9 @@ function readIndexerRules(row, indexer) {
   for (const input of row.querySelectorAll('[data-rule]')) {
     const field = input.dataset.rule;
     if (input.type === 'checkbox') {
-      if (input.checked) indexer[field] = true; else delete indexer[field];
+      // A switch is saved only when it differs from its default.
+      const on = input.dataset.default === 'on';
+      if (input.checked !== on) indexer[field] = input.checked; else delete indexer[field];
       continue;
     }
     if (!input.value.trim()) { delete indexer[field]; continue; }
@@ -1374,6 +1380,8 @@ views.settings = {
       else if (report?.enabled === false) [text, tone] = ['Off', 'warn'];
       else if (searches) text = `Working · ${searches} ${searches === 1 ? 'search' : 'searches'} answered`;
       else if (report) [text, tone] = ['Not used yet', 'warn'];
+      // Kept for seeding and cross-seeding: it still answers, but gives nothing new.
+      if (report?.downloads === false && report.enabled !== false && tone !== 'bad') text = `${text} · Downloads off`;
       setShown(state, Boolean(text));
       setText(state, text);
       setData(state, 'tone', tone);
