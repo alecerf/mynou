@@ -303,19 +303,27 @@ why in plain words, with the server's own text:
 - `433 nickname in use: Nickname is already in use`
 - `474 banned from channel: Cannot join channel (+b)`
 - `ERROR: Closing Link: mynou[192.0.2.1] (Throttled: Reconnecting too fast)`
-- `timed out while waiting for the join of #announces: nothing received for 10 s (1 invite request sent to Bot, no INVITE received)`
+- `timed out while waiting for an answer to JOIN #announces, sent 30 s earlier: nothing received for 31 s (1 invite request sent to Bot, no INVITE received)`
 
 `server_reply` keeps the last refusal or error the server sent. The log says
 the same, and follows an invite command: each request sent, whether the
-INVITE came before the join, and what the bot answered. The server's text is
-cut to 200 characters, and passwords, keys and other secrets never appear.
+INVITE came before the join, and what the bot answered. It notes when JOIN is
+sent, and what the server sends meanwhile that Mynou does not take as its
+answer, such as a notice or a reply naming the channel. The server has 30
+seconds to answer JOIN. When the server allows shorter nicknames (`NICKLEN`)
+than the configured one, the log says so once: the server may shorten it,
+and an invite bot may then not recognise Mynou. The server's text is cut to
+200 characters, and passwords, keys and other secrets never appear.
 
-Mynou waits `reconnect_min_secs` (1 second by default) before connecting
-again, then twice as long after each failure, up to `reconnect_max_secs` (60
-seconds by default). Only a connection that stayed 30 seconds in the channel
-starts over from the shortest delay. When the server says that it throttles,
-counts too many connections or bans Mynou, the next attempt waits
-`reconnect_max_secs` at once.
+After a connection that stayed 30 seconds in the channel, Mynou connects
+again after `reconnect_min_secs` (1 second by default). After a failure it
+waits at least 30 seconds, because servers often refuse a connection that
+comes back from the same address sooner, and a VPN's address is shared; the
+wait then doubles after each failure, up to `reconnect_max_secs` (60 seconds
+by default, at most an hour), which also bounds those 30 seconds. A failure that
+the configuration explains waits `reconnect_max_secs` at once. When the
+server says that it throttles, counts too many connections or bans Mynou,
+the next attempt waits at least 5 minutes.
 </details>
 
 <details>
