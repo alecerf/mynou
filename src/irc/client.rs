@@ -173,6 +173,9 @@ const FLOOR: u64 = 30;
 /// away, even beyond `reconnect_max_secs`: coming back sooner would only
 /// meet the same throttle or ban.
 const STAY_AWAY: u64 = 300;
+/// Sent once a joined connection has been quiet for half its idle timeout:
+/// the server's PONG shows the link is alive before the timeout ends it.
+const KEEPALIVE: &str = "PING :mynou";
 /// How long the server has to answer JOIN: some delay it while services run.
 const JOIN_WAIT: Duration = Duration::from_secs(30);
 /// Why the next attempt waits.
@@ -740,6 +743,10 @@ fn connected(engine: &Arc<Engine>, source: &Source, attempt: &mut Attempt) -> Re
     // The wait for an invitation, or the delay before asking again. Each one
     // moves the registration deadline once, and their number is bounded.
     let mut timer: Option<Instant> = None;
+    // Whether a PING asked the server to show the link is alive since the
+    // last input: a quiet channel on a server that seldom pings is not a
+    // dead link.
+    let mut pinged = false;
     while !engine.stopped.load(Ordering::Acquire) {
         if let Some(at) = timer
             && !stream.buffered()
@@ -748,6 +755,28 @@ fn connected(engine: &Arc<Engine>, source: &Source, attempt: &mut Attempt) -> Re
             match wire.wait(at.min(deadline)) {
                 Ok(false) if Instant::now() < deadline => continue,
                 Ok(_) => {}
+                Err(error) => {
+                    let failure = Failure {
+                        seen: wire.seen(),
+                        expired: false,
+                        tls,
+                        during: &attempt.during(),
+                        quiet: last_input.elapsed().as_secs(),
+                    };
+                    return Err(attempt.fail(failure.describe(&error.to_string())));
+                }
+            }
+        }
+        let quiet = ready && !pinged && timer.is_none() && partial_started.is_none();
+        if quiet && !stream.buffered() {
+            let at = last_input + Duration::from_secs(source.idle_timeout_secs / 2);
+            match wire.wait(at) {
+                Ok(false) => {
+                    send(&mut stream, KEEPALIVE)?;
+                    pinged = true;
+                    continue;
+                }
+                Ok(true) => {}
                 Err(error) => {
                     let failure = Failure {
                         seen: wire.seen(),
@@ -790,6 +819,7 @@ fn connected(engine: &Arc<Engine>, source: &Source, attempt: &mut Attempt) -> Re
                 return Ok(());
             }
             last_input = Instant::now();
+            pinged = false;
             let was_partial = decoder.has_partial();
             let decoded = decoder.feed(&buffer[..n])?;
             if !decoded.is_empty() {
