@@ -19,6 +19,7 @@ mod transfer_support;
 mod automatic_pack_management;
 mod automatic_packs;
 mod automation;
+mod concurrent_imports;
 mod cross_seed;
 mod cross_seed_discovery;
 mod damaged_files;
