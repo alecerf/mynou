@@ -413,6 +413,8 @@
   .figure { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; padding: 0.7rem 0; border-bottom: 1px solid var(--line); font-size: 0.875rem; }
   .figure dt { color: var(--muted); }
   .figure dd { font-variant-numeric: tabular-nums; text-align: end; }
+  /* A figure a long operation keeps from being read: its last reading, dimmed. */
+  :is(.stat, .figure) dd[data-stale] { opacity: 0.55; cursor: help; }
   /* The first figures of a panel stand large, side by side. */
   .figures:first-child:has(+ .figures) { display: flex; gap: 2rem; }
   .figures:first-child:has(+ .figures) .figure { flex-direction: row-reverse; justify-content: start; gap: 0.5rem; padding: 0; border: 0; }

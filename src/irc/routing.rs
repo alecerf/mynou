@@ -398,17 +398,68 @@ fn unselected(job: &Job) -> bool {
         && job.shared_upgrade.is_none()
         && job.irc_origin.is_none()
 }
+/// Whether the routing scan runs: rules route some source's announcements.
 pub(crate) fn enabled(config: &Config) -> bool {
+    config.irc.sources.iter().any(|s| routes(config, s))
+}
+/// Whether rules route a source's announcements to downloads: an enabled grab
+/// or request rule names it, and it is enabled and can acquire.
+pub(crate) fn routes(config: &Config, source: &super::Source) -> bool {
     config.downloads_enabled
+        && source.enabled
+        && source.can_acquire()
         && config.irc.rules.iter().any(|r| {
-            r.enabled
-                && matches!(r.action.as_str(), "grab" | "request")
-                && config
-                    .irc
-                    .sources
-                    .iter()
-                    .any(|s| s.id == r.source && s.enabled && s.can_acquire())
+            r.enabled && r.source == source.id && matches!(r.action.as_str(), "grab" | "request")
         })
+}
+/// Whether a source of type `release` acquires. It takes no rule and is not
+/// routed: it hands each release to the feed watch of its indexer.
+pub(crate) fn feeds_releases(config: &Config, source: &super::Source) -> bool {
+    let Some(format) = &source.announcement_release else {
+        return false;
+    };
+    config.downloads_enabled
+        && source.enabled
+        && config.sources.iter().any(|indexer| {
+            indexer.options.id.as_deref() == Some(format.indexer.as_str())
+                && indexer.options.watched()
+        })
+}
+/// How a source's announcements reach downloads: through rules and the
+/// routing scan, through the feed watch of an indexer, or not at all.
+pub(crate) fn acquisition(config: &Config, source: &super::Source) -> &'static str {
+    if routes(config, source) {
+        "rules"
+    } else if feeds_releases(config, source) {
+        "feed_watch"
+    } else {
+        "none"
+    }
+}
+/// The routing scan's backlog, with the release sources that acquire through
+/// the feed watch instead, and why the scan is off when it is.
+pub(crate) fn describe(config: &Config, mut value: Value) -> Value {
+    let feed_watch = config
+        .irc
+        .sources
+        .iter()
+        .filter(|source| feeds_releases(config, source))
+        .count();
+    value.insert("feed_watch_sources", feed_watch.to_string());
+    let reason = if config.irc.sources.is_empty() {
+        "No IRC source is set up"
+    } else if !config.downloads_enabled {
+        "Downloads are off"
+    } else if feed_watch > 0 {
+        "No grab or request rule routes announcements: release sources hand \
+         theirs to the feed watch of their indexer instead"
+    } else {
+        "No enabled grab or request rule names an enabled source that can acquire"
+    };
+    if value.get("state").and_then(Value::as_str) == Some("disabled") {
+        value.insert("reason", reason);
+    }
+    value
 }
 /// A queued job, or a wanted one that is not a film still to come out.
 pub(crate) fn eligible(job: &Job) -> bool {
@@ -1122,6 +1173,78 @@ mod tests {
         store::Request,
     };
     use std::{fs, os::unix::fs::DirBuilderExt};
+
+    /// A lookup source that a grab rule routes, and a release source on the
+    /// watched indexer that the lookup also uses.
+    const SOURCES: &str = r##"{
+        "sources":[
+            {"id":"lookup","url":"irc://127.0.0.1:1","enabled":true,
+                "channel":"#announces","sender":"bot!user@fixture",
+                "announcement_format":{"type":"bracketed","lookup_indexer":"fixture",
+                    "details_prefix":"https://tracker.example/torrents/",
+                    "categories":{"Films":"movie"}}},
+            {"id":"release","url":"irc://127.0.0.1:1","enabled":true,
+                "channel":"#releases","sender":"bot!user@fixture",
+                "announcement_format":{"type":"release","indexer":"fixture",
+                    "pattern":"New: {title} https://tracker.example/details/{id}",
+                    "download_url":"https://tracker.example/download/{id}?key={key}",
+                    "secrets":{"key_env":"MYNOU_TEST_SECRET_A"}}}
+        ],
+        "rules":[{"id":"movies","source":"lookup","enabled":true,"kind":"movie",
+            "profile":"any","action":"grab"}]
+    }"##;
+    const WATCHED: &str = r#"[{
+        "id":"fixture","name":"fixture","kind":"torznab","url":"http://127.0.0.1:1/api",
+        "api_key_env":"MYNOU_ABSENT_IRC_SIZE_FIXTURE_KEY","watch":{"enabled":true}
+    }]"#;
+
+    #[test]
+    fn each_source_reports_how_its_announcements_acquire() {
+        let directory = Directory::new();
+        let mut settings = config::default_json();
+        let selection = crate::selection::SelectionConfig::default().to_json();
+        settings.insert("selection", selection);
+        settings.insert("irc", crate::json::parse(SOURCES).unwrap());
+        settings.insert("indexers", crate::json::parse(WATCHED).unwrap());
+        let mut cfg = config::from_json(&settings, &directory.0).unwrap();
+        let scan = |cfg: &Config| {
+            let off = crate::inventory::backlog::inactive("disabled", "irc_routing_scan", None);
+            let value = describe(cfg, off);
+            let count = value.get("feed_watch_sources").and_then(Value::as_str);
+            let reason = value.get("reason").and_then(Value::as_str);
+            (count.unwrap().to_owned(), reason.unwrap().to_owned())
+        };
+        let ways = |cfg: &Config| -> Vec<&'static str> {
+            let sources = cfg.irc.sources.iter();
+            sources.map(|source| acquisition(cfg, source)).collect()
+        };
+        assert_eq!(ways(&cfg), ["rules", "feed_watch"]);
+        assert!(enabled(&cfg));
+
+        // Without its rule, the lookup source acquires nothing, and the
+        // routing scan is off while the release source still acquires.
+        cfg.irc.rules[0].enabled = false;
+        assert_eq!(ways(&cfg), ["none", "feed_watch"]);
+        assert!(!enabled(&cfg));
+        let (count, reason) = scan(&cfg);
+        assert_eq!(count, "1");
+        assert!(reason.contains("feed watch"), "{reason}");
+
+        cfg.irc.sources[1].enabled = false;
+        let (count, reason) = scan(&cfg);
+        assert_eq!(count, "0");
+        assert!(reason.starts_with("No enabled grab"), "{reason}");
+
+        cfg.irc.sources[1].enabled = true;
+        cfg.downloads_enabled = false;
+        assert_eq!(ways(&cfg), ["none", "none"]);
+        let (count, reason) = scan(&cfg);
+        assert_eq!(count, "0");
+        assert_eq!(reason, "Downloads are off");
+
+        cfg.irc.sources.clear();
+        assert_eq!(scan(&cfg).1, "No IRC source is set up");
+    }
 
     #[test]
     fn routing_rechecks_profile_cap_against_verified_file_length() {

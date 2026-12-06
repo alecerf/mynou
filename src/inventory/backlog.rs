@@ -152,6 +152,26 @@ pub(crate) fn read(index: &mut Index, unit: &str, at: u64) -> Result<Value> {
     Ok(report(unit, at, summary.count, oldest, last(index)?))
 }
 
+/// Adds to each unit how long ago its last pass completed. That says whether
+/// its scan is late, beside `freshness_checkpoint_secs` where the unit has
+/// one; the oldest due age says how long work has waited, which can be long
+/// for work that stays due while it is served.
+pub(crate) fn pass_ages(inventory: &mut Value, at: u64) {
+    let Value::Object(units) = inventory else {
+        return;
+    };
+    for unit in units.values_mut() {
+        let Some(last) = unit.get("last_completed_pass_at") else {
+            continue;
+        };
+        let age = last
+            .as_str()
+            .and_then(|last| last.parse::<u64>().ok())
+            .map_or(Value::Null, |last| at.saturating_sub(last).to_string().into());
+        unit.insert("last_completed_pass_age_secs", age);
+    }
+}
+
 pub(crate) fn unavailable() -> Value {
     let mut value = super::report("unavailable", None);
     value.insert(
@@ -205,6 +225,28 @@ mod tests {
         }
         index.commit(changes).unwrap();
         (directory, index)
+    }
+
+    #[test]
+    fn pass_ages_follow_the_last_completed_pass() {
+        let mut inventory = Value::object();
+        let transfers = report("transfer_queue_scan", 2_200, 4, Some(100), Some(2_150));
+        inventory.insert("transfers", transfers);
+        inventory.insert("irc", inactive("disabled", "irc_routing_scan", None));
+        inventory.insert("jobs", crate::inventory::report("busy", None));
+        pass_ages(&mut inventory, 2_200);
+        let age = |unit: &str| {
+            let unit = inventory.get(unit).unwrap();
+            unit.get("last_completed_pass_age_secs").cloned()
+        };
+        // Work due for long, from a scan that completed a pass a minute ago.
+        let transfers = inventory.get("transfers").unwrap();
+        let due = transfers.get("oldest_due_age_secs").cloned();
+        assert_eq!(due, Some(Value::from("2100")));
+        assert_eq!(age("transfers"), Some(Value::from("50")));
+        // A pass never completed has no age; a busy unit has no pass to age.
+        assert_eq!(age("irc"), Some(Value::Null));
+        assert_eq!(age("jobs"), None);
     }
 
     #[test]

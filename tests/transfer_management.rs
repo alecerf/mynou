@@ -1357,8 +1357,8 @@ fn retained_transfer_pages_and_point_controls_reach_beyond_the_resident_window()
     assert_eq!(status, 200);
     assert_eq!(transfer.get("priority").and_then(Value::as_i64), Some(100));
     // Storage diagnostics come from each index root; a store held by a
-    // running operation reports `busy`, and its totals null, rather than
-    // blocking the request.
+    // running operation reports `busy`, and its totals their last reading
+    // (null before the first), rather than blocking the request.
     let mut transfers = None;
     for _ in 0..100 {
         let (status, metrics) = server.call("GET", "/api/status", Some(TOKEN), None);

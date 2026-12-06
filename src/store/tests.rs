@@ -1877,9 +1877,11 @@ fn status_reports_held_and_failed_stores_without_waiting_or_failing() {
         status.get("storage_errors"),
         Some(&Value::Array(Vec::new()))
     );
+    let kept = status;
 
     // A long operation holds the job and series stores: status answers at
-    // once, with their readings unavailable and the stores marked busy.
+    // once, with their counters' last readings, marked stale, and the stores
+    // marked busy.
     let held = (
         lock(&engine.store).unwrap(),
         lock(&engine.series_store).unwrap(),
@@ -1894,8 +1896,11 @@ fn status_reports_held_and_failed_stores_without_waiting_or_failing() {
     waiting.join().unwrap();
     drop(held);
     for reading in ["jobs", "active", "ready", "monitored_series"] {
-        assert_eq!(status.get(reading), Some(&Value::Null), "{reading}");
+        let value = status.get(reading);
+        assert!(value.and_then(Value::as_u64).is_some(), "{reading}");
+        assert_eq!(value, kept.get(reading), "{reading}");
     }
+    assert_eq!(status.get("stale"), Some(&Value::Bool(true)));
     assert_eq!(state(&status, "jobs"), "busy");
     assert_eq!(state(&status, "series"), "busy");
     assert_eq!(
