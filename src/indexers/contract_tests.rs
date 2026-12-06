@@ -613,8 +613,8 @@ fn a_network_failure_reports_its_phase_and_cause_without_text() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let c = configuration("source-04", Family::Torznab, &url, &dir);
     let server = thread::spawn(move || {
-        let mut streams = Vec::new();
-        for _ in 0..2 {
+        let mut held = None;
+        for n in 0..2 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut head = Vec::new();
             let mut byte = [0];
@@ -622,13 +622,12 @@ fn a_network_failure_reports_its_phase_and_cause_without_text() {
                 head.push(byte[0]);
             }
             // The first request gets a closed connection, the second no
-            // answer at all.
-            streams.push(stream);
-            if streams.len() == 1 {
-                streams.clear();
+            // answer at all: its connection stays open until the test ends.
+            if n == 1 {
+                held = Some(stream);
             }
         }
-        streams
+        held
     });
     let api = format!("{url}/api");
     let fetch = |deadline: Instant| super::fetch(source(&c), &api, "text/plain", deadline);
