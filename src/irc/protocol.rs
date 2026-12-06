@@ -147,9 +147,20 @@ pub enum Event {
     ServerReply(String),
     /// What the invite bot told this client before the join, sanitised.
     BotReply(String),
+    /// A message that may answer the JOIN but that the client does not
+    /// recognise as its answer, sanitised, for the log.
+    Heard(String),
+    /// Something the log says once per connection, such as a nickname
+    /// longer than the server allows.
+    Note(String),
 }
 pub struct Protocol {
     source: super::Source,
+    /// The nickname the server confirmed: the configured one, or the start
+    /// of it that a server with a shorter NICKLEN kept.
+    nick: String,
+    /// Whether the log was told that the server's NICKLEN is shorter.
+    nicklen_noted: bool,
     registered: bool,
     joined: bool,
     authentication: super::sasl::Negotiation,
@@ -170,6 +181,8 @@ impl Protocol {
         let invitation = super::invite::Negotiation::new(&source);
         let secrets = source.secret_values();
         Self {
+            nick: source.nickname.clone(),
+            nicklen_noted: false,
             source,
             registered: false,
             joined: false,
@@ -189,6 +202,14 @@ impl Protocol {
     /// Whether the channel was joined on this connection.
     pub(crate) fn joined(&self) -> bool {
         self.joined
+    }
+    /// Whether JOIN is sent and the server has not answered it yet.
+    pub(crate) fn awaiting_join(&self) -> bool {
+        self.registered && !self.joined && self.identification.ready() && self.invitation.joining()
+    }
+    /// The configured channel.
+    pub(crate) fn channel(&self) -> &str {
+        &self.source.channel
     }
     /// The refusal that ended the connection.
     pub(crate) fn refused(&self) -> Option<&Refusal> {
@@ -225,10 +246,10 @@ impl Protocol {
             Some("registration".into())
         } else if !self.identification.ready() {
             Some("NickServ identification".into())
-        } else if self.invitation.waiting() {
-            Some("an INVITE".into())
-        } else {
+        } else if self.invitation.joining() {
             Some(format!("the join of {}", self.source.channel))
+        } else {
+            Some("an INVITE".into())
         }
     }
     /// Keeps a refusal, and gives its reason when it ends the connection.
@@ -260,7 +281,7 @@ impl Protocol {
             && m.prefix.as_ref().is_none_or(|p| !p.contains(['!', '@']))
             && m.params
                 .first()
-                .is_some_and(|p| p == "*" || p.eq_ignore_ascii_case(&self.source.nickname))
+                .is_some_and(|p| p == "*" || p.eq_ignore_ascii_case(&self.nick))
     }
     /// A user message to this client from the invite bot, before the join.
     fn by_invite_bot(&self, m: &Message) -> bool {
@@ -272,7 +293,48 @@ impl Protocol {
         by_bot
             && !self.joined
             && m.params.len() == 2
-            && m.params[0].eq_ignore_ascii_case(&self.source.nickname)
+            && m.params[0].eq_ignore_ascii_case(&self.nick)
+    }
+    /// The configured nickname, or the start of it that a server with a
+    /// shorter NICKLEN kept.
+    fn ours(&self, nick: &str) -> bool {
+        let start = self.source.nickname.get(..nick.len());
+        !nick.is_empty() && start.is_some_and(|start| start.eq_ignore_ascii_case(nick))
+    }
+    /// Once, when the server's ISUPPORT reply allows shorter nicknames than
+    /// the configured one: an invite bot may expect it whole.
+    fn nicklen(&mut self, m: &Message) -> Option<String> {
+        let value = m.params.iter().find_map(|p| p.strip_prefix("NICKLEN="))?;
+        let allowed: usize = value.parse().ok()?;
+        let configured = &self.source.nickname;
+        let length = configured.len();
+        if self.nicklen_noted || length <= allowed {
+            return None;
+        }
+        self.nicklen_noted = true;
+        let kept = if self.nick.eq_ignore_ascii_case(configured) {
+            format!("{configured} has {length}")
+        } else {
+            format!("{configured} became {}", self.nick)
+        };
+        Some(format!(
+            "the server allows nicknames of at most {allowed} characters (NICKLEN) and \
+             {kept}: an invite bot may not recognise this client"
+        ))
+    }
+    /// A message that may answer the JOIN: a JOIN, PART, KICK or MODE of the
+    /// channel, or the server's NOTICE to this client or numeric reply
+    /// naming the channel.
+    fn about_join(&self, m: &Message) -> bool {
+        let server = m.prefix.as_ref().is_none_or(|p| !p.contains(['!', '@']));
+        let channel = |p: &String| p.eq_ignore_ascii_case(&self.source.channel);
+        let ours = |p: &String| p.eq_ignore_ascii_case(&self.nick);
+        let numeric = m.command.bytes().all(|b| b.is_ascii_digit());
+        match m.command.as_str() {
+            "JOIN" | "PART" | "KICK" | "MODE" => m.params.first().is_some_and(channel),
+            "NOTICE" => server && m.params.first().is_some_and(ours),
+            _ => server && numeric && m.params.iter().any(channel),
+        }
     }
     /// Whether a reply names the configured channel after its target.
     fn for_channel(&self, m: &Message) -> bool {
@@ -295,10 +357,10 @@ impl Protocol {
         result
     }
     fn receive_inner(&mut self, m: &Message) -> Result<Event> {
-        if let Some(event) = self.identification.receive(m, &self.source.nickname)? {
+        if let Some(event) = self.identification.receive(m, &self.nick)? {
             return Ok(self.invitation.identified(event));
         }
-        if let Some(event) = self.authentication.receive(m, &self.source.nickname)? {
+        if let Some(event) = self.authentication.receive(m, &self.nick)? {
             return Ok(event);
         }
         match m.command.as_str() {
@@ -309,20 +371,26 @@ impl Protocol {
             "001"
                 if !self.registered
                     && m.prefix.as_ref().is_some_and(|p| !p.contains(['!', '@']))
-                    && m.params
-                        .first()
-                        .is_some_and(|p| p.eq_ignore_ascii_case(&self.source.nickname)) =>
+                    && m.params.first().is_some_and(|p| self.ours(p)) =>
             {
+                // A server with a shorter NICKLEN names the nickname it kept.
+                self.nick = m.params[0].clone();
                 self.registered = true;
                 let event = self.identification.begin()?;
                 Ok(self.invitation.identified(event))
+            }
+            "005"
+                if self.registered
+                    && m.prefix.as_ref().is_some_and(|p| !p.contains(['!', '@'])) =>
+            {
+                Ok(self.nicklen(m).map_or(Event::Ignore, Event::Note))
             }
             "366"
                 if self.registered
                     && self.identification.ready()
                     && m.prefix.as_ref().is_some_and(|p| !p.contains(['!', '@']))
                     && m.params.len() >= 2
-                    && m.params[0].eq_ignore_ascii_case(&self.source.nickname)
+                    && m.params[0].eq_ignore_ascii_case(&self.nick)
                     && m.params[1].eq_ignore_ascii_case(&self.source.channel) =>
             {
                 self.joined = true;
@@ -343,11 +411,7 @@ impl Protocol {
                 if self.registered
                     && self.identification.ready()
                     && !self.joined
-                    && super::invite::invitation(
-                        m,
-                        &self.source.nickname,
-                        &self.source.channel,
-                    ) =>
+                    && super::invite::invitation(m, &self.nick, &self.source.channel) =>
             {
                 Ok(self.invitation.invited_by_bot())
             }
@@ -355,7 +419,7 @@ impl Protocol {
                 if !self.joined
                     && m.prefix.as_ref().is_some_and(|p| !p.contains(['!', '@']))
                     && m.params.len() >= 2
-                    && m.params[0].eq_ignore_ascii_case(&self.source.nickname)
+                    && m.params[0].eq_ignore_ascii_case(&self.nick)
                     && m.params[1].eq_ignore_ascii_case(&self.source.channel) =>
             {
                 let refusal = self.refusal_of(m);
@@ -374,7 +438,7 @@ impl Protocol {
             "KICK"
                 if m.params.len() >= 2
                     && m.params[0].eq_ignore_ascii_case(&self.source.channel)
-                    && m.params[1].eq_ignore_ascii_case(&self.source.nickname) =>
+                    && m.params[1].eq_ignore_ascii_case(&self.nick) =>
             {
                 Err("IRC: channel membership ended".into())
             }
@@ -427,6 +491,9 @@ impl Protocol {
                 self.reply = Some(reply.clone());
                 Ok(Event::ServerReply(reply))
             }
+            _ if self.awaiting_join() && self.about_join(m) => {
+                Ok(Event::Heard(super::diagnosis::heard(m, &self.secrets)))
+            }
             _ => Ok(Event::Ignore),
         }
     }
@@ -439,6 +506,6 @@ impl Protocol {
         m.prefix
             .as_deref()
             .and_then(|p| p.split('!').next())
-            .is_some_and(|p| p.eq_ignore_ascii_case(&self.source.nickname))
+            .is_some_and(|p| p.eq_ignore_ascii_case(&self.nick))
     }
 }

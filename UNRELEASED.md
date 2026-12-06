@@ -13,3 +13,7 @@ TLS 1.3 servers without ChaCha20-Poly1305 fell back to TLS 1.2 or refused Mynou:
 ## Changed: Trust anchors are read once
 
 Mynou read and parsed its certificate bundle for every HTTPS and IRC connection. It now keeps the parsed certificates and reads the file again only when it changes.
+
+## Fixed: IRC sources no longer reconnect within seconds of a failure
+
+After a failed attempt, an IRC source reconnected after 1 second, so a server that limits connections from one address, such as a shared VPN address, throttled it. A failure now waits at least 30 seconds, then twice as long each time up to `reconnect_max_secs`, which may now be set up to an hour, and a throttle, too many connections or a ban waits at least 5 minutes. The server now has 30 seconds to answer JOIN instead of 10, and a timeout says whether JOIN was sent and how long ago. While JOIN waits, the log shows what the server sends that Mynou does not take as its answer. When the server allows shorter nicknames than the configured one (`NICKLEN`), the log says so once, and Mynou follows a nickname the server shortened.

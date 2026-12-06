@@ -362,7 +362,7 @@ impl Source {
             },
             idle_timeout_secs: count(v, "idle_timeout_secs", 180, 30, 600)?,
             reconnect_min_secs: count(v, "reconnect_min_secs", 1, 1, 30)?,
-            reconnect_max_secs: count(v, "reconnect_max_secs", 60, 1, 300)?,
+            reconnect_max_secs: count(v, "reconnect_max_secs", 60, 1, 3_600)?,
         };
         if !valid_id(&s.id)
             || !nickname(&s.nickname)
