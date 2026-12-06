@@ -434,13 +434,9 @@ fn peer_worker(mut task: PeerTask) {
         let id = &task.identity.peer_id;
         let mut peer = match inbound {
             Some(inbound) => wire::Peer::accept(inbound, id, settings, &task.stop)?,
-            None => wire::Peer::connect_cancellable(
-                task.address,
-                &task.hash,
-                id,
-                settings,
-                &task.stop,
-            )?,
+            None => {
+                wire::Peer::connect_cancellable(task.address, &task.hash, id, settings, &task.stop)?
+            }
         };
         peer.watch(task.done.clone());
         peer.watch_uploads(task.last_upload.clone());
