@@ -279,7 +279,8 @@ fn identities(value: &Value) -> Result<Vec<ClientIdentity>, String> {
 /// agent `ExampleClient/1.0` and `fields`.
 fn identity_list(trackers: &str, fields: &str) -> Value {
     let agent = r#""user_agent": "ExampleClient/1.0""#;
-    document(&format!(r#"[{{"trackers": [{trackers}], {agent}, {fields}}}]"#))
+    let list = format!(r#"[{{"trackers": [{trackers}], {agent}, {fields}}}]"#);
+    document(&list)
 }
 
 #[test]
