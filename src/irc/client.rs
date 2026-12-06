@@ -164,24 +164,40 @@ const NOTED: u32 = 8;
 const SETTLED: Duration = Duration::from_secs(30);
 /// The error of a command the server's closed connection could not take.
 const SEND_CLOSED: &str = "IRC: the server closed the connection before a command was sent";
-/// The delay before the next attempt. A refusal that asks to stay away, or a
-/// failure the configuration explains, waits the longest delay; only a
-/// connection that settled in the channel starts over from the shortest.
-/// Otherwise the delay keeps the doubling it had, within the bounds.
-fn pace(delay: u64, source: &Source, longest: bool, settled: bool) -> u64 {
-    if longest {
-        source.reconnect_max_secs
-    } else if settled {
-        source.reconnect_min_secs
-    } else {
-        delay.clamp(source.reconnect_min_secs, source.reconnect_max_secs)
-    }
+/// The shortest wait, in seconds, after an attempt that failed: servers
+/// commonly refuse a connection that comes back from one address within
+/// tens of seconds, and a VPN's address is shared. `reconnect_max_secs`
+/// still bounds it.
+const FLOOR: u64 = 30;
+/// The shortest wait, in seconds, after a server asked the client to stay
+/// away, even beyond `reconnect_max_secs`: coming back sooner would only
+/// meet the same throttle or ban.
+const STAY_AWAY: u64 = 300;
+/// How long the server has to answer JOIN: some delay it while services run.
+const JOIN_WAIT: Duration = Duration::from_secs(30);
+/// Why the next attempt waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pause {
+    /// The connection stayed in the channel: start over from the shortest
+    /// delay.
+    Settled,
+    /// The attempt failed: keep the doubling, from at least [`FLOOR`].
+    Failed,
+    /// The configuration explains the failure: asking again soon would only
+    /// repeat it, so wait the longest delay.
+    Explained,
+    /// The server asked to stay away: wait at least [`STAY_AWAY`].
+    StayAway,
 }
-/// ` while waiting for the join of #channel`, or nothing once joined.
-fn during(protocol: &Protocol) -> String {
-    protocol
-        .waiting_for()
-        .map_or(String::new(), |w| format!(" while waiting for {w}"))
+/// The delay before the next attempt, within the source's `(min, max)`
+/// reconnect bounds except after a server asked to stay away.
+fn pace(delay: u64, (min, max): (u64, u64), pause: Pause) -> u64 {
+    match pause {
+        Pause::Settled => min,
+        Pause::Failed => delay.max(FLOOR).clamp(min, max),
+        Pause::Explained => max,
+        Pause::StayAway => max.max(STAY_AWAY),
+    }
 }
 /// One connection attempt: its protocol state, and how it ended.
 struct Attempt {
@@ -190,6 +206,8 @@ struct Attempt {
     failure: Option<(&'static str, String)>,
     /// Server and bot replies logged so far.
     noted: u32,
+    /// When the latest JOIN was written.
+    join_sent: Option<Instant>,
 }
 /// How an attempt ended, for the log and the health.
 struct Ending {
@@ -198,8 +216,25 @@ struct Ending {
     server_reply: Option<String>,
     /// The reason, and the server's last reply when the reason lacks it.
     log: String,
-    /// Whether the next attempt waits the source's longest delay.
-    longest: bool,
+    /// The configuration explains the failure.
+    explained: bool,
+    /// The server asked the client to stay away for a while.
+    stay_away: bool,
+}
+impl Ending {
+    /// Why the next attempt waits; `settled` when the connection stayed in
+    /// the channel.
+    fn pause(&self, settled: bool) -> Pause {
+        if self.stay_away {
+            Pause::StayAway
+        } else if self.explained {
+            Pause::Explained
+        } else if settled {
+            Pause::Settled
+        } else {
+            Pause::Failed
+        }
+    }
 }
 impl Attempt {
     fn new(source: &Source) -> Self {
@@ -207,6 +242,25 @@ impl Attempt {
             protocol: Protocol::new(source.clone()),
             failure: None,
             noted: 0,
+            join_sent: None,
+        }
+    }
+    /// ` while waiting for registration`, whether JOIN was written when the
+    /// join was awaited, or nothing once joined.
+    fn during(&self) -> String {
+        let Some(waiting) = self.protocol.waiting_for() else {
+            return String::new();
+        };
+        match self.join_sent {
+            Some(at) if self.protocol.awaiting_join() => format!(
+                " while waiting for an answer to JOIN {}, sent {} s earlier",
+                self.protocol.channel(),
+                at.elapsed().as_secs()
+            ),
+            _ if self.protocol.awaiting_join() => {
+                format!(" while waiting for {waiting}, before JOIN was sent")
+            }
+            _ => format!(" while waiting for {waiting}"),
         }
     }
     /// Keeps a failure the client saw, and gives its reason as the error.
@@ -228,9 +282,8 @@ impl Attempt {
         let refused = protocol.refused();
         let known = result.as_ref().err().and_then(|e| explained(source, e));
         let explained = known.is_some();
-        // Asking again at once would only repeat the refusal.
-        let longest = explained || refused.is_some_and(Refusal::stay_away);
-        let closed = || format!("the server closed the connection{}", during(protocol));
+        let stay_away = refused.is_some_and(Refusal::stay_away);
+        let closed = || format!("the server closed the connection{}", self.during());
         let (code, mut reason) = if let Some(known) = known {
             known
         } else if let Some(refusal) = refused {
@@ -267,7 +320,8 @@ impl Attempt {
             reason,
             server_reply,
             log,
-            longest,
+            explained,
+            stay_away,
         }
     }
 }
@@ -329,7 +383,8 @@ pub(crate) fn start(engine: &Arc<Engine>, handles: &mut Vec<JoinHandle<()>>) {
                 }
                 let ending = attempt.ending(&source, &result);
                 let settled = attempt.protocol.joined() && started.elapsed() >= SETTLED;
-                delay = pace(delay, &source, ending.longest, settled);
+                let bounds = (source.reconnect_min_secs, source.reconnect_max_secs);
+                delay = pace(delay, bounds, ending.pause(settled));
                 match &result {
                     Err(_) => crate::warn!("IRC {}: {}; again in {delay} s", source.id, ending.log),
                     Ok(()) => crate::info!(
@@ -698,7 +753,7 @@ fn connected(engine: &Arc<Engine>, source: &Source, attempt: &mut Attempt) -> Re
                         seen: wire.seen(),
                         expired: false,
                         tls,
-                        during: &during(&attempt.protocol),
+                        during: &attempt.during(),
                         quiet: last_input.elapsed().as_secs(),
                     };
                     return Err(attempt.fail(failure.describe(&error.to_string())));
@@ -725,7 +780,7 @@ fn connected(engine: &Arc<Engine>, source: &Source, attempt: &mut Attempt) -> Re
                         seen: wire.seen(),
                         expired: Instant::now() >= until || super::diagnosis::timeout(&error),
                         tls,
-                        during: &during(&attempt.protocol),
+                        during: &attempt.during(),
                         quiet: last_input.elapsed().as_secs(),
                     };
                     return Err(attempt.fail(failure.describe(&error.to_string())));
@@ -837,9 +892,10 @@ fn connected(engine: &Arc<Engine>, source: &Source, attempt: &mut Attempt) -> Re
                     {
                         h.nickserv_authenticated = true;
                     }
+                    timer = None;
+                    let sent = Instant::now();
+                    deadline = sent + JOIN_WAIT;
                     if let Some(invite) = &source.invite {
-                        timer = None;
-                        deadline = Instant::now() + Duration::from_secs(10);
                         if attempt.protocol.invited() {
                             crate::info!(
                                 "IRC {}: INVITE to {} received; joining",
@@ -865,6 +921,14 @@ fn connected(engine: &Arc<Engine>, source: &Source, attempt: &mut Attempt) -> Re
                             key.as_ref().map_or(String::new(), |s| format!(" {s}"))
                         ),
                     )?;
+                    attempt.join_sent = Some(sent);
+                    // Never the key.
+                    crate::info!(
+                        "IRC {}: JOIN {} sent; waiting up to {} s for the server",
+                        source.id,
+                        source.channel,
+                        JOIN_WAIT.as_secs()
+                    );
                 }
                 Event::Joined => {
                     ready = true;
@@ -878,6 +942,11 @@ fn connected(engine: &Arc<Engine>, source: &Source, attempt: &mut Attempt) -> Re
                     let nick = source.invite.as_ref().map_or("", |i| i.nick.as_str());
                     attempt.note(&source.id, &format!("{nick} replied: {reply}"));
                 }
+                Event::Heard(message) => {
+                    let text = format!("while waiting for the join, received {message}");
+                    attempt.note(&source.id, &text);
+                }
+                Event::Note(text) => crate::info!("IRC {}: {text}", source.id),
                 Event::Stranger(prefix) => {
                     if let Some(h) = lock(&engine.irc_runtime)?.health.get_mut(&source.id) {
                         h.unexpected_sender = Some(prefix);
@@ -939,4 +1008,35 @@ fn connected(engine: &Arc<Engine>, source: &Source, attempt: &mut Attempt) -> Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Pause, pace};
+
+    #[test]
+    fn a_failure_never_reconnects_within_seconds_and_a_throttle_waits_minutes() {
+        // The default bounds: 1 s after a settled connection, at most 60 s.
+        let bounds = (1, 60);
+        assert_eq!(pace(1, bounds, Pause::Settled), 1);
+        assert_eq!(pace(1, bounds, Pause::Failed), 30);
+        assert_eq!(pace(60, bounds, Pause::Failed), 60);
+        assert_eq!(pace(1, bounds, Pause::Explained), 60);
+        assert_eq!(pace(1, bounds, Pause::StayAway), 300);
+        // Repeated failures double from the floor up to the longest delay.
+        let mut delay = 1;
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            delay = pace(delay, (1, 900), Pause::Failed);
+            waits.push(delay);
+            delay = delay.saturating_mul(2).min(900);
+        }
+        assert_eq!(waits, [30, 60, 120, 240, 480, 900, 900]);
+        assert_eq!(pace(1, (45, 900), Pause::Failed), 45);
+        assert_eq!(pace(1, (1, 900), Pause::StayAway), 900);
+        // A source bounded below the floor keeps its bound, except when the
+        // server asks to stay away.
+        assert_eq!(pace(1, (1, 5), Pause::Failed), 5);
+        assert_eq!(pace(1, (1, 5), Pause::StayAway), 300);
+    }
 }

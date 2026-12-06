@@ -199,9 +199,10 @@ impl Negotiation {
     pub(crate) fn invited(&self) -> bool {
         self.invited
     }
-    /// Whether the invite command is sent and its INVITE not yet come.
-    pub(crate) fn waiting(&self) -> bool {
-        self.phase == Phase::Waiting
+    /// Whether JOIN is sent: no invite command is configured, or its wait
+    /// is over.
+    pub(crate) fn joining(&self) -> bool {
+        self.phase == Phase::Joining
     }
     /// What the invite command achieved on this connection, without its
     /// secret: `2 invite requests sent to Bot, 1 INVITE received`.
