@@ -4620,11 +4620,10 @@ mod tests {
         });
         let mut config =
             config::from_json(&config::default_json(), std::path::Path::new(".")).unwrap();
+        let text = format!(r#"{{"kind":"torznab","url":"{url}","downloads":false}}"#);
+        let options = crate::indexers::Options::from_json(&json::parse(&text).unwrap(), &url);
         config.sources.push(Source {
-            options: crate::indexers::Options {
-                downloads: false,
-                ..Default::default()
-            },
+            options: options.unwrap(),
             name: "seeding-only-fixture".into(),
             kind: "torznab".into(),
             url,
