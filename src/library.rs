@@ -1,5 +1,8 @@
 //! Owned library versions and controlled upgrades. Network I/O never holds the journal lock.
+mod check;
+mod files;
 mod groups;
+mod replace;
 #[cfg(test)]
 mod tunnel_tests;
 use crate::{
@@ -13,7 +16,9 @@ use crate::{
     selection::{Assessment, Profile},
     store::{self, Job, RecordedRelease, Request, Store, reject_symlinks},
 };
+pub(crate) use check::Check;
 pub use groups::GroupRequest;
+pub(crate) use replace::Replacements;
 use std::{
     fs,
     path::{Component, Path},
@@ -22,12 +27,50 @@ use std::{
 };
 
 pub(crate) fn import_exists(job: &Job) -> bool {
-    !job.imports.is_empty()
-        && job.imports.iter().all(|file| {
-            let path = Path::new(file);
-            reject_symlinks(path).is_ok()
-                && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
-        })
+    !job.imports.is_empty() && job.imports.iter().all(|file| regular_file(Path::new(file)))
+}
+
+/// Whether `path` is a regular file reached without a symbolic link.
+fn regular_file(path: &Path) -> bool {
+    reject_symlinks(path).is_ok()
+        && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
+
+/// Whether `job` is a current version with its files: ready, with imports.
+fn imported(job: &Job) -> bool {
+    job.state == "ready" && !job.imports.is_empty()
+}
+
+/// The code that starts the error of a replacement whose download was
+/// damaged too: its release is refused for the title.
+pub(crate) const DAMAGED_DOWNLOAD: &str = "damaged_download";
+
+/// Starts the background work of the library check and of replacements,
+/// each on its own thread, one file at a time.
+pub(crate) fn start_damage_work(
+    engine: &std::sync::Arc<Engine>,
+    handles: &mut Vec<std::thread::JoinHandle<()>>,
+) {
+    if engine.read_only {
+        return;
+    }
+    let steps: [fn(&Engine) -> Result<bool>; 2] =
+        [Engine::library_check_step, Engine::replacement_step];
+    for step in steps {
+        let engine = engine.clone();
+        handles.push(std::thread::spawn(move || {
+            while !engine.stopped.load(Ordering::Acquire) {
+                match step(&engine) {
+                    Ok(true) => {}
+                    Ok(false) => engine.wait(1_000),
+                    Err(error) => {
+                        crate::error!("Damaged files: {error}");
+                        engine.wait(5_000);
+                    }
+                }
+            }
+        }));
+    }
 }
 
 /// Whether `job` is a file another program put in the library, adopted
@@ -190,9 +233,10 @@ impl Adoption {
     }
 }
 
-/// Why `path` cannot be adopted: it must be a regular video file with a
-/// video stream, in a folder inside `root` where an upgrade can take its
-/// place, named by plain components and reached without a symbolic link.
+/// Why `path` cannot be adopted: it must be a regular video file in a folder
+/// inside `root` where an upgrade can take its place, named by plain
+/// components and reached without a symbolic link. Its content is checked
+/// apart, by [`sound_video`].
 fn adoptable_file(root: &Path, path: &Path) -> Result<()> {
     let folder = path.parent().unwrap_or(root);
     if !path.is_absolute()
@@ -216,10 +260,19 @@ fn adoptable_file(root: &Path, path: &Path) -> Result<()> {
     if !crate::organizer::is_video(path) {
         return Err("Adoption: the file is not a video file".into());
     }
+    Ok(())
+}
+
+/// The damage found in the video file at `path`, or `None` once it reads as
+/// a sound file with a video stream (see [`media::integrity`]).
+fn sound_video(path: &Path) -> Result<Option<media::integrity::Damage>> {
+    if let Some(damage) = media::integrity::check(path)? {
+        return Ok(Some(damage));
+    }
     if media::analyze(path)?.video_streams.is_empty() {
         return Err("Adoption: the file has no video stream".into());
     }
-    Ok(())
+    Ok(None)
 }
 
 impl Engine {
@@ -291,6 +344,17 @@ impl Engine {
             profile: name.into(),
         };
         release.validate()?;
+        // A damaged file is never adopted: it stays where it is, untouched,
+        // for a replacement to take its place.
+        if let Some(damage) = sound_video(path)? {
+            item.insert("action", "damaged");
+            item.insert("reason", damage.reason());
+            item.insert("damage", damage.to_json());
+            if let Ok(Some(job)) = lock(&self.store)?.check_adoption(&request) {
+                item.insert("job_id", job.id);
+            }
+            return Ok(false);
+        }
         let baseline = profile.assess_with_runtime(
             title,
             &request.title,

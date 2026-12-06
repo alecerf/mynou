@@ -79,6 +79,16 @@ struct Season {
     request: store::Request,
     episodes: u32,
     targets: Vec<Target>,
+    /// The targets are damaged files the owner asked to replace: a pack of
+    /// the same quality replaces them ([`Profile::keeps_quality`]).
+    replacement: bool,
+}
+
+/// A damaged library episode a season pack may replace, and how its
+/// profile judges the file: its replacement is never of a lower quality.
+pub(crate) struct Damaged {
+    pub(crate) parent: Job,
+    pub(crate) current: Assessment,
 }
 
 /// A season pack a feed or a search offers.
@@ -160,16 +170,27 @@ impl Season {
                     self.request.runtime_minutes,
                     self.request.original_language.as_deref(),
                 );
-                parent.acquisition_url.as_deref() != Some(offer.url.as_str())
-                    && parent.request.source_url.as_deref() != Some(offer.url.as_str())
-                    && !integrations::refused(&parent.rejected_releases, &offer.title)
-                    && upgrades(
+                let better = if self.replacement {
+                    // Never the damaged file's own release, which a single
+                    // search may still take when nothing else fits.
+                    parent
+                        .release
+                        .as_ref()
+                        .is_none_or(|release| release.title != offer.title)
+                        && target.profile.keeps_quality(&candidate, &target.current)
+                } else {
+                    upgrades(
                         parent,
                         &target.profile,
                         &target.current,
                         &candidate,
                         &offer.title,
                     )
+                };
+                parent.acquisition_url.as_deref() != Some(offer.url.as_str())
+                    && parent.request.source_url.as_deref() != Some(offer.url.as_str())
+                    && !integrations::refused(&parent.rejected_releases, &offer.title)
+                    && better
             })
     }
 
@@ -258,6 +279,7 @@ impl Engine {
             record,
             number,
             targets,
+            replacement: false,
         }))
     }
 
@@ -412,7 +434,72 @@ impl Engine {
             })
             .collect();
         let _publication = self.torrent_publication()?;
-        lock(&self.store)?.submit_pack_upgrades(&origin, &children)
+        lock(&self.store)?.submit_pack_upgrades(&origin, &children, season.replacement)
+    }
+
+    /// Looks for a season pack that replaces the damaged library episodes
+    /// `damaged`, all of one season of a tracked series, and records a
+    /// replacement for each one the best fitting pack holds. Returns the new
+    /// versions; the episodes the pack does not hold are left to a search of
+    /// their own, and nothing is recorded when no pack fits.
+    pub(crate) fn replacement_pack(
+        &self,
+        damaged: Vec<Damaged>,
+        deadline: Instant,
+    ) -> Result<Vec<Job>> {
+        let Some(first) = damaged.first() else {
+            return Ok(Vec::new());
+        };
+        let number = first.parent.request.season;
+        let Some(record) = self.season_of(&first.parent)? else {
+            return Ok(Vec::new());
+        };
+        if number > 9999 || alternate_numbering(&record, number) {
+            return Ok(Vec::new());
+        }
+        let mut targets = Vec::with_capacity(damaged.len());
+        for item in damaged {
+            let media = item.parent.request.media_key();
+            let Some(episode) =
+                record.plan.episodes.iter().find(|ep| {
+                    ep.season == number && record.episode_request(ep).media_key() == media
+                })
+            else {
+                continue;
+            };
+            let config = self.configuration_for(&item.parent)?;
+            let (name, profile) = config.selection.profile("episode")?;
+            targets.push(Target {
+                number: (episode.season, episode.episode),
+                parent: item.parent,
+                profile_name: name.into(),
+                profile: profile.clone(),
+                current: item.current,
+            });
+        }
+        let season = Season {
+            request: season_request(&record, number),
+            episodes: season_size(&record, number),
+            record,
+            number,
+            targets,
+            replacement: true,
+        };
+        if season.targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let config = self.configuration_for_request(&season.request)?;
+        let (_, found, _) = integrations::search_pack_candidates(
+            &config,
+            &season.request,
+            Some(season.episodes),
+            deadline,
+        )?;
+        let offers = found.into_iter().map(Offer::from).collect();
+        match self.choose_pack(&season, offers, deadline, (false, false), &mut Vec::new())? {
+            Choice::Plan(plan) => self.record_pack(&season, &plan),
+            Choice::Later | Choice::Rejected => Ok(Vec::new()),
+        }
     }
 
     /// Searches the indexers for a season pack that upgrades the library
