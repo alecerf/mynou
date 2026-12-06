@@ -1,4 +1,9 @@
 //! Bounded bencode; the infohash always uses the original bytes.
+//!
+//! Documents are canonical, with sorted and unique dictionary keys, wherever
+//! their bytes are hashed or written again: metainfo, the info dictionary,
+//! fetched metadata, stored state. A tracker's reply is never hashed, and
+//! some trackers write its keys in any order: `parse_lenient` reads it.
 use crate::Result;
 use std::collections::BTreeMap;
 
@@ -33,6 +38,8 @@ struct Parser<'a> {
     data: &'a [u8],
     at: usize,
     remaining: usize,
+    /// Whether dictionary keys must be sorted and unique.
+    canonical: bool,
 }
 impl Parser<'_> {
     fn error(&self, text: &str) -> String {
@@ -112,12 +119,16 @@ impl Parser<'_> {
                 let mut previous: Option<Vec<u8>> = None;
                 while self.data.get(self.at) != Some(&b'e') {
                     let key = self.bytes()?;
-                    if previous.as_ref().is_some_and(|p| p >= &key) {
-                        return Err(self.error("noncanonical dictionary keys"));
+                    if self.canonical {
+                        if previous.as_ref().is_some_and(|p| p >= &key) {
+                            return Err(self.error("noncanonical dictionary keys"));
+                        }
+                        previous = Some(key.clone());
                     }
-                    previous = Some(key.clone());
                     let value = self.value(depth + 1)?;
-                    map.insert(key, value);
+                    // Out of canonical order, a repeated key keeps its first
+                    // value, as libtorrent and Transmission read it.
+                    map.entry(key).or_insert(value);
                 }
                 self.at += 1;
                 Ok(Value::Dict(map))
@@ -127,11 +138,14 @@ impl Parser<'_> {
         }
     }
 }
+/// The byte limit of a document from the network.
+const MAX_DOCUMENT: usize = 16 * 1024 * 1024;
+
 pub fn parse_prefix(data: &[u8]) -> Result<(Value, usize)> {
-    parse_prefix_bounded(data, 16 * 1024 * 1024)
+    parse_prefix_bounded(data, MAX_DOCUMENT, true)
 }
 
-fn parse_prefix_bounded(data: &[u8], max_bytes: usize) -> Result<(Value, usize)> {
+fn parse_prefix_bounded(data: &[u8], max_bytes: usize, canonical: bool) -> Result<(Value, usize)> {
     if data.len() > max_bytes {
         return Err("Bencode: document too large".into());
     }
@@ -139,18 +153,30 @@ fn parse_prefix_bounded(data: &[u8], max_bytes: usize) -> Result<(Value, usize)>
         data,
         at: 0,
         remaining: 1_000_000,
+        canonical,
     };
     let v = p.value(0)?;
     Ok((v, p.at))
 }
 pub fn parse(data: &[u8]) -> Result<Value> {
-    parse_bounded(data, 16 * 1024 * 1024)
+    parse_bounded(data, MAX_DOCUMENT)
+}
+
+/// A document that is never hashed or written again, such as a tracker's
+/// reply: its dictionary keys may come in any order, and a repeated key
+/// keeps its first value. Everything else is checked as by `parse`.
+pub(crate) fn parse_lenient(data: &[u8]) -> Result<Value> {
+    document(data, MAX_DOCUMENT, false)
 }
 
 /// A caller-owned storage byte budget; network entry points keep their default
 /// 16 MiB limit. Depth and item-count limits still apply.
 pub(crate) fn parse_bounded(data: &[u8], max_bytes: usize) -> Result<Value> {
-    let (v, end) = parse_prefix_bounded(data, max_bytes)?;
+    document(data, max_bytes, true)
+}
+
+fn document(data: &[u8], max_bytes: usize, canonical: bool) -> Result<Value> {
+    let (v, end) = parse_prefix_bounded(data, max_bytes, canonical)?;
     if end != data.len() {
         return Err("Bencode: data after the document".into());
     }
@@ -165,6 +191,7 @@ pub fn parse_info_raw(data: &[u8]) -> Result<Vec<u8>> {
         data,
         at: 1,
         remaining: 1_000_000,
+        canonical: true,
     };
     while p.data.get(p.at) != Some(&b'e') {
         let key = p.bytes()?;
@@ -240,6 +267,38 @@ mod tests {
             b"i1eextra",
         ] {
             assert!(parse(data).is_err(), "{:?}", data);
+        }
+    }
+    #[test]
+    fn a_lenient_document_takes_keys_in_any_order_and_the_first_of_a_repeat() {
+        let unsorted = b"d1:bi1e1:ai2ee";
+        assert!(parse(unsorted).is_err());
+        let value = parse_lenient(unsorted).unwrap();
+        assert_eq!(value.get(b"a"), Some(&Value::Int(2)));
+        assert_eq!(value.get(b"b"), Some(&Value::Int(1)));
+        let repeated = b"d1:ai1e1:ai2ee";
+        assert!(parse(repeated).is_err());
+        assert_eq!(
+            parse_lenient(repeated).unwrap().get(b"a"),
+            Some(&Value::Int(1))
+        );
+        // Nested dictionaries too, inside a list.
+        let nested = parse_lenient(b"d1:ald1:yi1e1:xi2eee1:0i0ee").unwrap();
+        let Some(Value::List(items)) = nested.get(b"a") else {
+            panic!("list expected");
+        };
+        assert_eq!(items[0].get(b"x"), Some(&Value::Int(2)));
+        // Only key order is relaxed.
+        for data in [
+            b"i-0e".as_slice(),
+            b"i01e",
+            b"01:a",
+            b"999:a",
+            b"d1:a",
+            b"l",
+            b"i1eextra",
+        ] {
+            assert!(parse_lenient(data).is_err());
         }
     }
     #[test]

@@ -770,6 +770,37 @@ mod tests {
     }
 
     #[test]
+    fn metainfo_with_its_keys_out_of_order_is_refused() {
+        // Its info-hash comes from these very bytes: unlike a tracker's
+        // reply, a torrent must stay canonical.
+        let payload = vec![7; 1000];
+        let torrent = |fields: &[&[u8]], after: &[u8]| {
+            let mut encoded = b"d4:infod".to_vec();
+            for field in fields {
+                encoded.extend_from_slice(field);
+            }
+            encoded.extend_from_slice(b"6:pieces20:");
+            encoded.extend_from_slice(&sha1(&payload));
+            encoded.push(b'e');
+            encoded.extend_from_slice(after);
+            encoded.push(b'e');
+            encoded
+        };
+        let length: &[u8] = b"6:lengthi1000e";
+        let name: &[u8] = b"4:name9:large.bin";
+        let piece: &[u8] = b"12:piece lengthi16384e";
+        assert!(Meta::parse(&torrent(&[length, name, piece], b"")).is_ok());
+        let announce = b"8:announce24:http://tracker.invalid/a";
+        for encoded in [
+            torrent(&[name, length, piece], b""),
+            torrent(&[length, name, piece], announce),
+        ] {
+            let error = Meta::parse(&encoded).unwrap_err();
+            assert!(error.ends_with("noncanonical dictionary keys"));
+        }
+    }
+
+    #[test]
     fn piece_lengths_are_powers_of_two_from_a_block_to_128_mib() {
         let payload = vec![7; 1000];
         for accepted in [BLOCK, 16 << 20, 32 << 20, 64 << 20, MAX_PIECE] {

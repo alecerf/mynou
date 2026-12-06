@@ -378,7 +378,7 @@ fn announce_before(
     let response = client.get(&query_url(url, request))?;
     if response.status != 200 {
         // Some trackers explain a refusal in a bencoded body, as for a 200.
-        let body = crate::bencode::parse(&response.body).ok();
+        let body = crate::bencode::parse_lenient(&response.body).ok();
         let reason = body
             .as_ref()
             .and_then(|value| text_of(value, b"failure reason", url));
@@ -390,7 +390,8 @@ fn announce_before(
         let error = with_reason(&refused, reason);
         return Err(Refusal { error, retry });
     }
-    let value = crate::bencode::parse(&response.body)?;
+    // A reply is never hashed, and some trackers write its keys in any order.
+    let value = crate::bencode::parse_lenient(&response.body)?;
     let retry = retry_hint(&value);
     let reply = parse_tracker_reply(&value, url);
     reply.map_err(|error| Refusal { error, retry })
@@ -831,7 +832,7 @@ pub fn value_field<'a>(v: &'a Value, key: &[u8]) -> Option<&'a Value> {
 /// Fuzzing entry: `data` as a tracker reply, compact peers and a PEX message.
 #[doc(hidden)]
 pub(crate) fn fuzz(data: &[u8]) {
-    if let Ok(value) = crate::bencode::parse(data) {
+    if let Ok(value) = crate::bencode::parse_lenient(data) {
         let _ = parse_tracker_reply(&value, "https://tracker.invalid/0123abcd/a");
     }
     let _ = tracker_text(data, "udp://tracker.invalid/0123abcd");
@@ -1346,6 +1347,34 @@ mod tests {
         assert!(sent.starts_with("GET /announce?passkey=fixture&info_hash="));
         assert!(network.resolved.lock().unwrap().is_empty());
         assert!(network.datagrams.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_http_tracker_reply_is_read_whatever_the_order_of_its_keys() {
+        let reply = |body: &[u8]| {
+            let mut network = Fake::new(Vec::new(), Box::new(|_, _| Vec::new()));
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            network.http_reply = [head.as_bytes(), body].concat();
+            announce_before(
+                &network,
+                "http://tracker.invalid:8080/announce?passkey=fixture",
+                &request(),
+                Instant::now() + Duration::from_secs(5),
+            )
+        };
+        // Keys out of order, and a repeated interval whose first value counts,
+        // as in mainstream clients.
+        let mut body = b"d8:intervali1800e5:peers6:".to_vec();
+        body.extend_from_slice(&[198, 51, 100, 8, 0x1a, 0xe1]);
+        body.extend_from_slice(b"8:completei5e10:incompletei2e8:intervali60ee");
+        let read = reply(&body).unwrap();
+        assert_eq!(read.peers, vec!["198.51.100.8:6881".parse().unwrap()]);
+        assert_eq!(read.interval, Duration::from_secs(1800));
+        assert_eq!((read.seeders, read.leechers), (Some(5), Some(2)));
+        // A refusal out of order keeps its reason and the wait it asks for.
+        let refused = reply(b"d12:min intervali300e14:failure reason4:Slowe").unwrap_err();
+        assert_eq!(refused.error, format!("{ANNOUNCE_REFUSED}: Slow"));
+        assert_eq!(refused.retry, Some(Duration::from_secs(300)));
     }
 
     #[test]
