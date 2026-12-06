@@ -14,7 +14,9 @@
 //! it is complete and verified, and a failure or a cancel leaves the old
 //! file as it is. A new version that failed once its download was complete,
 //! for a reason other than its release, is queued again instead of a search:
-//! it imports what it already downloaded.
+//! it imports what the download client still holds. A release an earlier
+//! attempt failed with for such a reason stays a candidate: neither refused
+//! nor taken for the release the damaged file came from.
 use super::check::file_json;
 use super::files::{self, File, Media, Title};
 use crate::{
@@ -905,7 +907,7 @@ impl Engine {
         if let Some(pending) = store.pending_for(&media)? {
             drop(store);
             // One that failed after its download imports it now.
-            if downloaded(&pending)
+            if self.downloaded(&pending)
                 && let Ok(retried) = self.retry(&pending.id)
             {
                 return Ok(Parent::Retried(retried));
@@ -955,7 +957,8 @@ impl Engine {
     }
 
     /// The newest new version of `parent` that failed after its download
-    /// (see [`downloaded`]).
+    /// (see [`Engine::downloaded`]), of a release still not refused for the
+    /// title.
     fn failed_download(&self, parent: &Job) -> Result<Option<Job>> {
         let media = parent.request.media_key();
         let mut newest: Option<Job> = None;
@@ -964,10 +967,13 @@ impl Engine {
             let (jobs, next) = lock(&self.store)?.media_page(&media, after.take(), 200)?;
             for job in jobs {
                 if job.upgrade_parent.as_deref() == Some(parent.id.as_str())
-                    && downloaded(&job)
                     && newest
                         .as_ref()
                         .is_none_or(|found| job.created_at >= found.created_at)
+                    && job.release.as_ref().is_some_and(|release| {
+                        !integrations::refused(&parent.rejected_releases, &release.title)
+                    })
+                    && self.downloaded(&job)
                 {
                     newest = Some(job);
                 }
@@ -978,6 +984,32 @@ impl Engine {
             }
         }
         Ok(newest)
+    }
+
+    /// Whether `job`, a new version of a library entry that failed, can go
+    /// on from what it holds when queued again: it failed for a reason other
+    /// than its release, which was not refused for the title, and the
+    /// transfer it downloads to, if any, is still in the download client.
+    pub(crate) fn resumable(&self, job: &Job) -> bool {
+        job.state == "failed"
+            && job.upgrade_parent.is_some()
+            && job.shared_upgrade.is_none()
+            && job.imports.is_empty()
+            && job.release.as_ref().is_some_and(|release| {
+                !integrations::refused(&job.rejected_releases, &release.title)
+            })
+            && job.download_id.as_deref().is_none_or(|id| {
+                self.native_client()
+                    .and_then(|client| client.contains(id))
+                    .unwrap_or(false)
+            })
+    }
+
+    /// Whether `job` can go on from what it holds ([`Engine::resumable`]) and
+    /// its download was complete and verified: queued again, it imports that
+    /// download without fetching it again.
+    fn downloaded(&self, job: &Job) -> bool {
+        job.download_id.is_some() && !job.files.is_empty() && self.resumable(job)
     }
 
     /// Searches for the release that replaces the file of `parent` and
@@ -1018,23 +1050,6 @@ enum Parent {
     Pending(Job),
     /// A new version that had failed after its download, queued again.
     Retried(Job),
-}
-
-/// Whether `job`, a new version of a library entry, failed once its download
-/// was complete and verified, and not because its release was refused for
-/// the title: queued again, it imports that download without fetching it
-/// again.
-fn downloaded(job: &Job) -> bool {
-    job.state == "failed"
-        && job.upgrade_parent.is_some()
-        && job.shared_upgrade.is_none()
-        && job.download_id.is_some()
-        && !job.files.is_empty()
-        && job.imports.is_empty()
-        && job
-            .release
-            .as_ref()
-            .is_some_and(|release| !integrations::refused(&job.rejected_releases, &release.title))
 }
 
 fn queued(list: &mut Replacements, id: u64, child: &Job, detail: &str) {

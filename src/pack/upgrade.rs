@@ -172,7 +172,9 @@ impl Season {
                 );
                 let better = if self.replacement {
                     // Never the damaged file's own release, which a single
-                    // search may still take when nothing else fits.
+                    // search may still take when nothing else fits: the
+                    // release of the file in place, never that of an earlier
+                    // attempt to replace it, which the attempt keeps.
                     parent
                         .release
                         .as_ref()
@@ -284,18 +286,29 @@ impl Engine {
     }
 
     /// Whether the pack already gave a target a new version, whatever came
-    /// of it: a pack is used once for an episode.
+    /// of it: a pack is used once for an episode. A replacement the owner
+    /// asks for again is the exception: an earlier attempt from the pack that
+    /// failed for a reason other than its release, such as a busy library
+    /// folder, does not use it up; it goes on from what it holds
+    /// ([`Engine::resumable`]).
     fn pack_used(&self, season: &Season, offer: &Offer) -> Result<bool> {
-        let mut jobs = lock(&self.store)?;
-        for target in &season.targets {
-            let mut request = target.parent.request.clone();
-            request.source_path = None;
-            request.source_url = Some(offer.url.clone());
-            if jobs.by_key(&request.canonical_key())?.is_some() {
-                return Ok(true);
+        let mut earlier = Vec::new();
+        {
+            let mut jobs = lock(&self.store)?;
+            for target in &season.targets {
+                let mut request = target.parent.request.clone();
+                request.source_path = None;
+                request.source_url = Some(offer.url.clone());
+                if let Some(job) = jobs.by_key(&request.canonical_key())? {
+                    let own = job.upgrade_parent.as_ref() == Some(&target.parent.id);
+                    earlier.push((job, own));
+                }
             }
         }
-        Ok(false)
+        // Read without the journal lock: the download client is asked.
+        Ok(earlier
+            .iter()
+            .any(|(job, own)| !(season.replacement && *own && self.resumable(job))))
     }
 
     /// Reads the file list of the pack and finds the file of each target it
@@ -384,7 +397,9 @@ impl Engine {
     }
 
     /// Records the upgrades of the plan: one per library episode the pack
-    /// holds, each replacing its episode once its file is imported.
+    /// holds, each replacing its episode once its file is imported. A
+    /// replacement's earlier attempt from the pack, which [`Self::pack_used`]
+    /// lets through, is queued again.
     fn record_pack(&self, season: &Season, plan: &Plan) -> Result<Vec<Job>> {
         let parents: Vec<_> = plan
             .files
@@ -433,8 +448,25 @@ impl Engine {
                 }
             })
             .collect();
-        let _publication = self.torrent_publication()?;
-        lock(&self.store)?.submit_pack_upgrades(&origin, &children, season.replacement)
+        let children = {
+            let _publication = self.torrent_publication()?;
+            lock(&self.store)?.submit_pack_upgrades(&origin, &children, season.replacement)?
+        };
+        if !season.replacement {
+            return Ok(children);
+        }
+        // An earlier attempt from the pack goes on from what it holds: its
+        // transfer, complete or not, rather than a new download.
+        Ok(children
+            .into_iter()
+            .map(|child| {
+                if self.resumable(&child) {
+                    self.retry(&child.id).unwrap_or(child)
+                } else {
+                    child
+                }
+            })
+            .collect())
     }
 
     /// Looks for a season pack that replaces the damaged library episodes

@@ -1353,8 +1353,9 @@ impl Engine {
             && organizer::import_waits(error)
         {
             // Another import held the library folder past the wait: no fault
-            // of this one. It keeps its verified download and its place, spends
-            // no attempt, and takes its turn a few seconds later.
+            // of this one, nor of its release, which is not refused. It keeps
+            // its verified download and its place, spends no attempt, and
+            // takes its turn a few seconds later.
             if previous != job.state {
                 crate::info!(
                     "{}: waits for another import to finish [job {}]",
