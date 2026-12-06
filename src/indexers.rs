@@ -486,6 +486,15 @@ fn base64(bytes: &[u8]) -> String {
     }
     out
 }
+/// What a request to an indexer accepts. Each list ends with a fallback: a
+/// site that serves a file under another media type then answers instead of
+/// refusing the request with HTTP 406. The body's own parser stays the check.
+pub(crate) const ACCEPT_FEED: &str =
+    "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8";
+pub(crate) const ACCEPT_JSON: &str = "application/json, */*;q=0.8";
+/// A `.torrent` link: it must still parse as bencoded metainfo.
+pub(crate) const ACCEPT_METAINFO: &str =
+    "application/x-bittorrent, application/octet-stream;q=0.9, */*;q=0.8";
 /// Where a request may go and what it may carry.
 #[derive(Clone, Copy, PartialEq)]
 enum Scope {

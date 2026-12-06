@@ -76,8 +76,23 @@ struct Fixture {
     heads: Arc<Mutex<Vec<String>>>,
     replies: Arc<Mutex<Vec<Reply>>>,
 }
+/// Whether a request head accepts any media type as a fallback.
+fn accepts_any(head: &str) -> bool {
+    head.lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        line.starts_with("accept:") && line.contains("*/*")
+    })
+}
 impl Fixture {
     fn new() -> Self {
+        Self::serving(false)
+    }
+    /// Like a site that refuses with HTTP 406 any request that does not
+    /// accept every media type, whatever reply is queued.
+    fn picky() -> Self {
+        Self::serving(true)
+    }
+    fn serving(picky: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let heads = Arc::new(Mutex::new(Vec::new()));
@@ -92,12 +107,14 @@ impl Fixture {
                 while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
                     head.push(byte[0]);
                 }
-                log.lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&head).into_owned());
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let refused = picky && !accepts_any(&head);
+                log.lock().unwrap().push(head);
                 let (status, headers, body) = {
                     let mut queue = queue.lock().unwrap();
-                    if queue.is_empty() {
+                    if refused {
+                        (406, String::new(), Vec::new())
+                    } else if queue.is_empty() {
                         (404, String::new(), Vec::new())
                     } else {
                         queue.remove(0)
@@ -628,6 +645,56 @@ fn a_download_link_on_another_host_follows_its_redirects() {
     assert_eq!(f.requests(), 1);
     assert_eq!(cause().as_deref(), Some("redirect_refused"));
     no_secrets(&health(&c));
+}
+
+#[test]
+fn a_site_that_refuses_unlisted_media_types_still_answers_every_request() {
+    // Against a site that answers HTTP 406 unless a request accepts any
+    // media type, and serves its files under generic types, searches, feed
+    // reads and downloads of each family are answered all the same.
+    for (alias, family) in [
+        ("source-01", Family::Filter),
+        ("source-07", Family::Flat),
+        ("source-04", Family::Torznab),
+    ] {
+        let dir = Directory::new(alias);
+        let f = Fixture::picky();
+        let c = configuration(alias, family, &f.url, &dir);
+        let title = "Fixture Movie 2024 1080p WEB-DL x264-GRP";
+        let listed = listing(family, &f.url, &[(title, "/dl/1", 1)]);
+        let plain = "Content-Type: text/plain\r\n";
+        f.reply(200, plain, listed.clone());
+        let report = integrations::search_report(&c, &movie()).unwrap();
+        assert_eq!(accepted(&report), [title], "{alias}");
+        f.reply(200, plain, listed);
+        let poll = integrations::poll_feed(source(&c), deadline()).unwrap();
+        assert_eq!(poll.entries.len(), 1, "{alias}");
+
+        // A download link served as plain bytes is answered as it is.
+        let metainfo = b"d4:infod4:name1:xee".to_vec();
+        let bytes = "Content-Type: application/octet-stream\r\n";
+        f.reply(200, bytes, metainfo.clone());
+        let link = format!("{}/dl/1", f.url);
+        let body = integrations::indexer_metainfo_before(source(&c), &link, deadline());
+        assert_eq!(body.unwrap(), metainfo, "{alias}");
+        assert!(f.last().contains("Accept: application/x-bittorrent, "));
+        // A page in its place is answered too: the metainfo parser that
+        // checks every download, not the media type, refuses it.
+        f.reply(200, "Content-Type: text/html\r\n", "<html></html>");
+        let page = integrations::indexer_metainfo_before(source(&c), &link, deadline());
+        assert!(crate::torrent::candidate_layout(&page.unwrap()).is_err());
+        let heads = f.heads.lock().unwrap().clone();
+        assert!(heads.iter().all(|head| accepts_any(head)), "{alias}");
+
+        // A request that names one media type only is what the site refuses.
+        let strict = "application/x-bittorrent";
+        let error = super::fetch_link(source(&c), &link, strict, deadline()).unwrap_err();
+        assert_eq!(error, "Indexer: response rejected", "{alias}");
+        assert_eq!(
+            health(&c).get("last_status").and_then(Value::as_u64),
+            Some(406)
+        );
+    }
 }
 
 #[test]

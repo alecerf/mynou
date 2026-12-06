@@ -1780,7 +1780,8 @@ fn json_text_search(source: &Source, text: Option<&str>, deadline: Instant) -> R
         pairs.push((name, key));
     }
     let url = query(&source.url, &pairs)?;
-    let response = crate::indexers::fetch(source, &url, "application/json", deadline)?;
+    let accept = crate::indexers::ACCEPT_JSON;
+    let response = crate::indexers::fetch(source, &url, accept, deadline)?;
     remaining_search_time(deadline).map_err(|_| "Indexer: request budget expired")?;
     Ok(response.body)
 }
@@ -1795,12 +1796,8 @@ fn torznab_details_before(
         pairs.push(("apikey", key));
     }
     let url = query(&source.url, &pairs)?;
-    let response = crate::indexers::fetch(
-        source,
-        &url,
-        "application/rss+xml, application/xml",
-        deadline,
-    )?;
+    let accept = crate::indexers::ACCEPT_FEED;
+    let response = crate::indexers::fetch(source, &url, accept, deadline)?;
     remaining_search_time(deadline)?;
     let entries = (|| {
         let text = std::str::from_utf8(&response.body).map_err(|_| "Indexer: invalid UTF-8")?;
@@ -1852,7 +1849,7 @@ pub(crate) fn indexer_metainfo_before(
     if url.starts_with("magnet:") {
         return Err("Indexer: invalid download".into());
     }
-    let accept = "application/x-bittorrent";
+    let accept = crate::indexers::ACCEPT_METAINFO;
     let response = crate::indexers::fetch_link(source, &url, accept, deadline)?;
     remaining_search_time(deadline)?;
     Ok(response.body)
@@ -2224,16 +2221,12 @@ fn source_releases(source: &Source, request: &Request, deadline: Instant) -> Res
         }
     }
     let url = query(&source.url, &pairs)?;
-    let response = crate::indexers::fetch(
-        source,
-        &url,
-        if source.kind == "json" {
-            "application/json"
-        } else {
-            "application/rss+xml, application/xml"
-        },
-        deadline,
-    )?;
+    let accept = if source.kind == "json" {
+        crate::indexers::ACCEPT_JSON
+    } else {
+        crate::indexers::ACCEPT_FEED
+    };
+    let response = crate::indexers::fetch(source, &url, accept, deadline)?;
     remaining_search_time(deadline)?;
     let releases = (|| {
         let text = std::str::from_utf8(&response.body).map_err(|_| "Indexer: invalid UTF-8")?;
@@ -4116,13 +4109,9 @@ fn feed_response(source: &Source, deadline: Instant) -> std::result::Result<Vec<
         pairs.push(("apikey", key));
     }
     let url = query(&source.url, &pairs).map_err(|_| "request_failed")?;
-    let response = crate::indexers::fetch(
-        source,
-        &url,
-        "application/rss+xml, application/xml",
-        deadline,
-    )
-    .map_err(|error| fetch_outcome(&error))?;
+    let accept = crate::indexers::ACCEPT_FEED;
+    let response = crate::indexers::fetch(source, &url, accept, deadline)
+        .map_err(|error| fetch_outcome(&error))?;
     remaining_search_time(deadline).map_err(|_| "timed_out")?;
     Ok(response.body)
 }
@@ -4163,13 +4152,9 @@ pub(crate) fn offers_before(
         pairs.push(("apikey", key));
     }
     let url = query(&source.url, &pairs).map_err(|_| "request_failed")?;
-    let response = crate::indexers::fetch(
-        source,
-        &url,
-        "application/rss+xml, application/xml",
-        deadline,
-    )
-    .map_err(|error| fetch_outcome(&error))?;
+    let accept = crate::indexers::ACCEPT_FEED;
+    let response = crate::indexers::fetch(source, &url, accept, deadline)
+        .map_err(|error| fetch_outcome(&error))?;
     remaining_search_time(deadline).map_err(|_| "timed_out")?;
     let parsed = std::str::from_utf8(&response.body)
         .map_err(|_| "parse_rejected")
