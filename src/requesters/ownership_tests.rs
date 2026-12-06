@@ -287,7 +287,9 @@ fn status_answers_while_a_startup_step_waits_for_a_busy_store() {
     waiting.join().unwrap();
     assert_eq!(state.unwrap(), "validating");
     let status = status.unwrap();
-    assert_eq!(status.get("jobs"), Some(&crate::json::Value::Null));
+    // The job counters keep their last reading, marked stale.
+    assert_eq!(status.get("jobs"), Some(&crate::json::Value::Number(3.0)));
+    assert_eq!(status.get("stale"), Some(&crate::json::Value::Bool(true)));
     assert_eq!(
         status
             .get("startup")
