@@ -1,0 +1,437 @@
+//! The owner's check of the library for damaged files. It reads one file at
+//! a time in the background, as [`crate::media::integrity`] does, and after
+//! each file leaves the disk alone at least as long as the file took, so
+//! imports and seeding keep most of it. A check can be cancelled, resumed
+//! where it stopped, or started again; it lives as long as the service.
+use super::files::{self, File, Title};
+use crate::{
+    Result,
+    engine::{Engine, lock},
+    json::Value,
+    media::integrity::{self, Damage},
+    store,
+};
+use std::time::Instant;
+
+/// Damaged files one check lists at most; more are counted.
+pub(crate) const MAX_FINDINGS: usize = 10_000;
+/// The longest pause after one file.
+const MAX_PAUSE_MS: u64 = 10_000;
+
+const LISTING: &str = "listing";
+const RUNNING: &str = "running";
+const CANCELLED: &str = "cancelled";
+const FINISHED: &str = "finished";
+const FAILED: &str = "failed";
+
+/// A damaged file a check found.
+struct Finding {
+    file: File,
+    damage: Damage,
+    at: u64,
+}
+
+/// The library check: the last one started, running or not.
+#[derive(Default)]
+pub(crate) struct Check {
+    /// Counts the checks started since the service started; 0 before any.
+    run: u32,
+    state: &'static str,
+    /// The title checked, or `None` for the whole library.
+    title: Option<Title>,
+    files: Vec<File>,
+    /// The next file to read.
+    next: usize,
+    sound: u64,
+    /// Files that could not be read at all, such as one that went away.
+    unchecked: u64,
+    last_unchecked: Option<String>,
+    findings: Vec<Finding>,
+    /// Damaged files past [`MAX_FINDINGS`].
+    unlisted: u64,
+    current: Option<String>,
+    error: Option<String>,
+    started_at: u64,
+    finished_at: u64,
+}
+
+impl Check {
+    fn active(&self) -> bool {
+        matches!(self.state, LISTING | RUNNING)
+    }
+
+    fn status(&self, after: usize, limit: usize) -> Value {
+        let mut value = Value::object();
+        value.insert("run", self.run);
+        value.insert("state", if self.run == 0 { "idle" } else { self.state });
+        value.insert("scope", self.title.as_ref().map_or(Value::Null, title_json));
+        value.insert("files", Value::Number(self.files.len() as f64));
+        value.insert("checked", Value::Number(self.next as f64));
+        value.insert("sound", Value::Number(self.sound as f64));
+        let damaged = self.findings.len() as u64 + self.unlisted;
+        value.insert("damaged", Value::Number(damaged as f64));
+        value.insert("unlisted", Value::Number(self.unlisted as f64));
+        value.insert("unchecked", Value::Number(self.unchecked as f64));
+        value.insert("last_unchecked", optional(&self.last_unchecked));
+        value.insert("current", optional(&self.current));
+        value.insert("error", optional(&self.error));
+        value.insert("started_at", Value::Number(self.started_at as f64));
+        value.insert(
+            "finished_at",
+            if self.finished_at == 0 {
+                Value::Null
+            } else {
+                Value::Number(self.finished_at as f64)
+            },
+        );
+        value.insert(
+            "resumable",
+            self.state == CANCELLED && self.next < self.files.len(),
+        );
+        let items = self
+            .findings
+            .iter()
+            .enumerate()
+            .skip(after)
+            .take(limit)
+            .map(|(index, finding)| finding_json(self.run, index, finding))
+            .collect();
+        value.insert("items", Value::Array(items));
+        let end = after.saturating_add(limit);
+        value.insert(
+            "next",
+            if end < self.findings.len() {
+                Value::String(format!("{}.{end}", self.run))
+            } else {
+                Value::Null
+            },
+        );
+        value
+    }
+}
+
+fn optional(text: &Option<String>) -> Value {
+    text.clone().map_or(Value::Null, Value::String)
+}
+
+pub(super) fn title_json(title: &Title) -> Value {
+    let mut value = Value::object();
+    value.insert("kind", title.kind.clone());
+    value.insert("tmdb_id", Value::Number(title.tmdb_id as f64));
+    value.insert("season", title.season.map_or(Value::Null, Value::from));
+    value
+}
+
+/// A file and what it holds, with the item that asks to replace it.
+pub(super) fn file_json(file: &File) -> Value {
+    let mut value = Value::object();
+    value.insert("path", file.path.to_string_lossy().into_owned());
+    value.insert(
+        "name",
+        file.path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
+    value.insert("job_id", optional(&file.job_id));
+    let media = file.media.as_ref().map_or(Value::Null, |media| {
+        let mut value = Value::object();
+        value.insert("kind", media.kind.clone());
+        value.insert("tmdb_id", Value::Number(media.tmdb_id as f64));
+        value.insert("title", media.title.clone());
+        value.insert("year", media.year);
+        value.insert("season", media.season);
+        value.insert("episode", media.episode);
+        value
+    });
+    value.insert("media", media);
+    let replace = match (&file.job_id, &file.media) {
+        (Some(id), _) => {
+            let mut item = Value::object();
+            item.insert("job_id", id.clone());
+            item
+        }
+        (None, Some(media)) => {
+            let mut item = Value::object();
+            item.insert("kind", media.kind.clone());
+            item.insert("tmdb_id", Value::Number(media.tmdb_id as f64));
+            item.insert("title", media.title.clone());
+            item.insert("year", media.year);
+            if media.kind == "episode" {
+                item.insert("season", media.season);
+                item.insert("episode", media.episode);
+            }
+            item.insert("path", file.path.to_string_lossy().into_owned());
+            item
+        }
+        (None, None) => Value::Null,
+    };
+    value.insert("replace", replace);
+    value
+}
+
+fn finding_json(run: u32, index: usize, finding: &Finding) -> Value {
+    let mut value = file_json(&finding.file);
+    value.insert("id", format!("{run}.{index}"));
+    value.insert("damage", finding.damage.to_json());
+    value.insert("checked_at", Value::Number(finding.at as f64));
+    value
+}
+
+/// `after=RUN.N&limit=N`: the findings after the `N`th of the check `RUN`.
+fn page(query: &str, run: u32) -> Result<(usize, usize)> {
+    if query.len() > 256 {
+        return Err("Library check: the page query is too large".into());
+    }
+    let (mut after, mut limit) = (0, 50);
+    for field in query.split('&').filter(|field| !field.is_empty()) {
+        match field.split_once('=') {
+            Some(("after", value)) => {
+                let (from, index) = value
+                    .split_once('.')
+                    .ok_or("Library check: invalid page cursor")?;
+                if from.parse::<u32>().ok() != Some(run) {
+                    return Err("Library check: the cursor belongs to another check".into());
+                }
+                after = index
+                    .parse()
+                    .map_err(|_| "Library check: invalid page cursor")?;
+            }
+            Some(("limit", value)) => {
+                limit = value
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=200).contains(n) && !value.starts_with('0'))
+                    .ok_or("Library check: page limit must be 1 to 200")?;
+            }
+            _ => return Err("Library check: unknown page query field".into()),
+        }
+    }
+    Ok((after, limit))
+}
+
+/// The title a control names: `kind` `movie` or `series`, `tmdb_id`, and a
+/// `season`, a `title` and a `year` when given.
+pub(super) fn title_of(value: &Value) -> Result<Option<Title>> {
+    let Some(kind) = value.get("kind") else {
+        if ["tmdb_id", "season", "title", "year"]
+            .iter()
+            .any(|key| value.get(key).is_some())
+        {
+            return Err("Library check: kind is required with a title".into());
+        }
+        return Ok(None);
+    };
+    let kind = match kind.as_str() {
+        Some("movie") => "movie",
+        Some("series") => "series",
+        _ => return Err("Library check: kind must be movie or series".into()),
+    };
+    let tmdb_id = value
+        .get("tmdb_id")
+        .and_then(Value::as_u64)
+        .filter(|id| *id > 0)
+        .ok_or("Library check: tmdb_id must be a positive integer")?;
+    let season = match value.get("season") {
+        None | Some(Value::Null) => None,
+        Some(season) if kind == "series" => Some(
+            season
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n <= 9999)
+                .ok_or("Library check: season must be 0 to 9999")?,
+        ),
+        Some(_) => return Err("Library check: a film has no season".into()),
+    };
+    let name = match value.get("title") {
+        None | Some(Value::Null) => None,
+        Some(title) => {
+            let title = title
+                .as_str()
+                .filter(|title| !title.trim().is_empty() && title.len() <= 4_096)
+                .ok_or("Library check: title must be a non-empty string")?;
+            let year = match value.get("year") {
+                None | Some(Value::Null) => 0,
+                Some(year) => year
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n <= 9999)
+                    .ok_or("Library check: year must be 0 to 9999")?,
+            };
+            Some((title.to_owned(), year))
+        }
+    };
+    Ok(Some(Title {
+        kind: kind.into(),
+        tmdb_id,
+        season,
+        name,
+    }))
+}
+
+impl Engine {
+    /// The library check and one page of the damaged files it found.
+    pub fn library_check(&self, query: &str) -> Result<Value> {
+        let check = lock(&self.library_check)?;
+        let (after, limit) = page(query, check.run)?;
+        Ok(check.status(after, limit))
+    }
+
+    /// Starts, cancels or resumes the library check: `{"action": "start"}`
+    /// for the whole library, with `kind`, `tmdb_id` and maybe `season` for
+    /// one title; `cancel`; `resume` after a cancel.
+    pub fn library_check_control(&self, value: &Value) -> Result<Value> {
+        let action = value
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or("Library check: action must be start, cancel or resume")?;
+        let mut check = lock(&self.library_check)?;
+        match action {
+            "start" => {
+                let title = title_of(value)?;
+                if self.read_only {
+                    return Err("Library check: read-only preview".into());
+                }
+                if check.active() {
+                    return Err("Library check: a check is already running; cancel it first".into());
+                }
+                *check = Check {
+                    run: check.run + 1,
+                    state: LISTING,
+                    title,
+                    started_at: store::now(),
+                    ..Check::default()
+                };
+            }
+            "cancel" => {
+                if value.as_object().is_some_and(|fields| fields.len() > 1) {
+                    return Err("Library check: cancel takes no other field".into());
+                }
+                if check.active() {
+                    check.state = CANCELLED;
+                    check.current = None;
+                }
+            }
+            "resume" => {
+                if value.as_object().is_some_and(|fields| fields.len() > 1) {
+                    return Err("Library check: resume takes no other field".into());
+                }
+                if check.state != CANCELLED || check.next >= check.files.len() {
+                    return Err(
+                        "Library check: only a cancelled check with files left resumes".into(),
+                    );
+                }
+                check.state = RUNNING;
+                check.finished_at = 0;
+            }
+            _ => return Err("Library check: action must be start, cancel or resume".into()),
+        }
+        Ok(check.status(0, 50))
+    }
+
+    /// Moves the library check one step: lists its files, or reads one file
+    /// and then pauses. Whether there was anything to do.
+    pub fn library_check_step(&self) -> Result<bool> {
+        let (run, state, title) = {
+            let check = lock(&self.library_check)?;
+            (check.run, check.state, check.title.clone())
+        };
+        match state {
+            LISTING => {
+                let listed = self
+                    .library_index(title.as_ref())
+                    .map(|index| match &title {
+                        Some(title) => files::title_files(&self.config, &index, title),
+                        None => files::library_files(&self.config, &index),
+                    });
+                let mut check = lock(&self.library_check)?;
+                if check.run == run && check.state == LISTING {
+                    match listed {
+                        Ok(files) => {
+                            check.files = files;
+                            check.state = RUNNING;
+                        }
+                        Err(error) => {
+                            check.state = FAILED;
+                            check.error = Some(error);
+                            check.finished_at = store::now();
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            RUNNING => {
+                let file = {
+                    let mut check = lock(&self.library_check)?;
+                    let Some(file) = check.files.get(check.next).cloned() else {
+                        check.state = FINISHED;
+                        check.current = None;
+                        check.finished_at = store::now();
+                        return Ok(true);
+                    };
+                    check.current = Some(file.path.to_string_lossy().into_owned());
+                    file
+                };
+                let started = Instant::now();
+                let outcome = integrity::check(&file.path);
+                let spent = started.elapsed().as_millis() as u64;
+                {
+                    let mut check = lock(&self.library_check)?;
+                    if check.run == run && check.state == RUNNING {
+                        check.next += 1;
+                        check.current = None;
+                        match outcome {
+                            Ok(None) => check.sound += 1,
+                            Ok(Some(damage)) if check.findings.len() < MAX_FINDINGS => {
+                                check.findings.push(Finding {
+                                    file,
+                                    damage,
+                                    at: store::now(),
+                                });
+                            }
+                            Ok(Some(_)) => check.unlisted += 1,
+                            Err(error) => {
+                                check.unchecked += 1;
+                                check.last_unchecked =
+                                    Some(format!("{}: {error}", file.path.to_string_lossy()));
+                            }
+                        }
+                    }
+                }
+                // The disk is left to imports and seeding at least as long.
+                self.wait(spent.min(MAX_PAUSE_MS));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cursor_belongs_to_its_check() {
+        assert_eq!(page("", 3).unwrap(), (0, 50));
+        assert_eq!(page("after=3.20&limit=10", 3).unwrap(), (20, 10));
+        assert!(page("after=2.20", 3).is_err());
+        assert!(page("limit=0", 3).is_err());
+        assert!(page("limit=201", 3).is_err());
+        assert!(page("other=1", 3).is_err());
+    }
+
+    #[test]
+    fn a_title_needs_its_kind_and_identity() {
+        let parse = |text: &str| title_of(&crate::json::parse(text).unwrap());
+        assert_eq!(parse(r#"{"action":"start"}"#).unwrap(), None);
+        let title = parse(r#"{"kind":"series","tmdb_id":42,"season":2}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!((title.tmdb_id, title.season), (42, Some(2)));
+        assert!(parse(r#"{"tmdb_id":42}"#).is_err());
+        assert!(parse(r#"{"kind":"movie","tmdb_id":42,"season":1}"#).is_err());
+        assert!(parse(r#"{"kind":"episode","tmdb_id":42}"#).is_err());
+        assert!(parse(r#"{"kind":"movie","tmdb_id":0}"#).is_err());
+    }
+}

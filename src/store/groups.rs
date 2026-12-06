@@ -607,6 +607,7 @@ impl Db<'_> {
                 import_notes: Vec::new(),
                 rejected_releases: Vec::new(),
                 searched_at: 0,
+                replacement: false,
                 availability: None,
                 id: random_id()?,
                 key: request.canonical_key(),

@@ -32,7 +32,7 @@ pub(super) fn validate_lineage<L: JobLookup>(lookup: &mut L, job: &Job) -> Resul
         || parent.request.media_key() != job.request.media_key()
         || parent.state != "ready"
         || parent.imports.is_empty()
-        || parent.release.is_none()
+        || (parent.release.is_none() && !job.replacement)
         || job.release.is_none()
         || job.request.source_path.is_some()
         || job.request.source_url.is_none()
@@ -65,10 +65,10 @@ impl Db<'_> {
         let Some(parent) = self.get(parent_id)? else {
             return Ok(false);
         };
+        // A replacement the owner asked for needs no monitoring and no baseline.
         Ok(parent.state == "ready"
             && !parent.imports.is_empty()
-            && parent.release.is_some()
-            && parent.monitored
+            && (job.replacement || (parent.release.is_some() && parent.monitored))
             && self.is_tip(&parent.id)?)
     }
 
@@ -141,6 +141,7 @@ impl Db<'_> {
             || !current.request.same_or_learnt(&job.request)
             || current.created_at != job.created_at
             || current.upgrade_parent != job.upgrade_parent
+            || current.replacement != job.replacement
             || current.shared_file != job.shared_file
             || current.shared_upgrade != job.shared_upgrade
             || current.requester != job.requester

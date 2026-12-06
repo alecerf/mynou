@@ -97,6 +97,10 @@ pub struct Job {
     pub lease_until: u64,
     pub release: Option<RecordedRelease>,
     pub upgrade_parent: Option<String>,
+    /// Whether this upgrade is a replacement the owner asked for, of a file
+    /// found damaged: it takes its parent's place at an equal quality, and
+    /// neither monitoring nor a release baseline on the parent is required.
+    pub replacement: bool,
     pub monitored: bool,
     pub monitor_checked_at: u64,
     pub pack_file: Option<String>,
@@ -201,6 +205,7 @@ fn fresh_job(
         import_notes: Vec::new(),
         rejected_releases: Vec::new(),
         searched_at: 0,
+        replacement: false,
         availability: None,
     })
 }
@@ -630,6 +635,9 @@ impl Job {
         if self.searched_at != 0 {
             value.insert("searched_at", number(self.searched_at));
         }
+        if self.replacement {
+            value.insert("replacement", true);
+        }
         if let Some(availability) = &self.availability {
             value.insert("availability", availability.to_json());
         }
@@ -701,6 +709,11 @@ impl Job {
             import_notes: optional_strings(map, "import_notes")?,
             rejected_releases: optional_strings(map, "rejected_releases")?,
             searched_at: optional_u64(map, "searched_at")?.unwrap_or(0),
+            replacement: match map.get("replacement") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return Err("invalid replacement flag".to_owned()),
+            },
             availability: match map.get("availability") {
                 None | Some(Value::Null) => None,
                 Some(value) => Some(crate::wanted::Availability::from_json(value)?),
@@ -741,6 +754,13 @@ impl Job {
             && (job.shared_file.is_none() || job.upgrade_parent.is_none() || job.release.is_none())
         {
             return Err("Shared replacement requires file, lineage and release provenance".into());
+        }
+        if job.replacement
+            && (job.upgrade_parent.is_none()
+                || job.shared_upgrade.is_some()
+                || job.shared_file.is_some())
+        {
+            return Err("A replacement must be an individual upgrade".into());
         }
         if job.state == "staged"
             && (job.shared_upgrade.is_none()
@@ -2263,6 +2283,29 @@ impl Store {
         request: Request,
         release: RecordedRelease,
     ) -> Result<Job> {
+        self.record_upgrade(parent_id, request, release, false)
+    }
+
+    /// Records the replacement the owner asked for of the damaged current
+    /// version `parent_id`: an upgrade whose parent needs neither monitoring
+    /// nor a release baseline. It downloads, imports and takes its parent's
+    /// place as any upgrade does; the parent's file is left as it is until then.
+    pub(crate) fn submit_replacement(
+        &mut self,
+        parent_id: &str,
+        request: Request,
+        release: RecordedRelease,
+    ) -> Result<Job> {
+        self.record_upgrade(parent_id, request, release, true)
+    }
+
+    fn record_upgrade(
+        &mut self,
+        parent_id: &str,
+        request: Request,
+        release: RecordedRelease,
+        replacement: bool,
+    ) -> Result<Job> {
         request.validate()?;
         release.validate()?;
         self.mutate(|db| {
@@ -2300,8 +2343,7 @@ impl Store {
             }
             if parent.state != "ready"
                 || parent.imports.is_empty()
-                || parent.release.is_none()
-                || !parent.monitored
+                || (!replacement && (parent.release.is_none() || !parent.monitored))
                 || !db.is_tip(&parent.id)?
             {
                 return Err(
@@ -2346,6 +2388,7 @@ impl Store {
                 // Releases refused for this title stay refused for its next version.
                 rejected_releases: parent.rejected_releases.clone(),
                 searched_at: 0,
+                replacement,
                 availability: None,
             };
             db.commit_jobs(vec![job.clone()], "library upgrade recorded")?;
@@ -2357,11 +2400,13 @@ impl Store {
     /// commit. Each child downloads only its episode's file of the pack,
     /// bound to the inspected torrent, and replaces its parent once imported,
     /// as any upgrade does. A child already recorded for its parent and file
-    /// is returned again; any other conflict records nothing.
+    /// is returned again; any other conflict records nothing. A `replacement`
+    /// takes the place of damaged episodes, as [`Store::submit_replacement`].
     pub(crate) fn submit_pack_upgrades(
         &mut self,
         origin: &crate::pack::PackOrigin,
         children: &[PackChild],
+        replacement: bool,
     ) -> Result<Vec<Job>> {
         origin.validate()?;
         if children.is_empty() || children.len() > crate::pack::MAX_PACK_EPISODES {
@@ -2411,8 +2456,7 @@ impl Store {
                 }
                 if parent.state != "ready"
                     || parent.imports.is_empty()
-                    || parent.release.is_none()
-                    || !parent.monitored
+                    || (!replacement && (parent.release.is_none() || !parent.monitored))
                     || parent.shared_file.is_some()
                     || !db.is_tip(&parent.id)?
                 {
@@ -2433,6 +2477,7 @@ impl Store {
                 )?;
                 job.release = Some(child.release.clone());
                 job.upgrade_parent = Some(parent.id.clone());
+                job.replacement = replacement;
                 job.monitored = parent.monitored;
                 // Releases refused for this title stay refused for its next version.
                 job.rejected_releases = parent.rejected_releases.clone();
@@ -2861,6 +2906,7 @@ impl Store {
                 import_notes: Vec::new(),
                 rejected_releases: Vec::new(),
                 searched_at: 0,
+                replacement: false,
                 availability: None,
             });
         }
@@ -2917,6 +2963,7 @@ impl Store {
                 || current.shared_upgrade != job.shared_upgrade
                 || current.requester != job.requester
                 || current.irc_origin != job.irc_origin
+                || current.replacement != job.replacement
             {
                 return Err("job identity is immutable".to_owned());
             }

@@ -2676,10 +2676,27 @@ struct SearchChoice<'a> {
     adopted: bool,
     /// Release titles refused for this title once downloaded.
     refused: &'a [String],
+    /// The search replaces a damaged file.
+    replacing: Option<Replacing<'a>>,
+}
+
+/// What the replacement of a damaged file keeps and avoids.
+#[derive(Clone, Copy)]
+pub(crate) struct Replacing<'a> {
+    /// How the profile judges the damaged file: its replacement is never of
+    /// a lower quality ([`crate::selection::Profile::keeps_quality`]).
+    pub floor: &'a Assessment,
+    /// The release the damaged file came from, when known: chosen again only
+    /// when no other release fits.
+    pub release: Option<&'a str>,
+    /// The link the damaged file was fetched from, never fetched again.
+    pub url: Option<&'a str>,
 }
 
 const REFUSED_RELEASE: &str =
     "Release was refused for this title once downloaded: its file did not match the runtime";
+const BELOW_DAMAGED: &str = "Release is of a lower quality than the damaged file it would replace";
+const DAMAGED_LINK: &str = "Release is the link the damaged file was fetched from";
 
 /// Whether `title` is among the releases refused for a title.
 pub(crate) fn refused(refused: &[String], title: &str) -> bool {
@@ -2778,6 +2795,17 @@ fn search_candidates_mode(
                     assessment.accepted = false;
                     assessment.reasons.push(REFUSED_RELEASE.into());
                 }
+                if let Some(replacing) = &choice.replacing {
+                    if replacing.url == Some(release.url.as_str()) {
+                        assessment.accepted = false;
+                        assessment.reasons.push(DAMAGED_LINK.into());
+                    } else if assessment.accepted
+                        && !profile.keeps_quality(&assessment, replacing.floor)
+                    {
+                        assessment.accepted = false;
+                        assessment.reasons.push(BELOW_DAMAGED.into());
+                    }
+                }
                 let digest = candidate_digest(profile_name, &source_identity, &release);
                 let mut position = position(
                     &assessment,
@@ -2794,6 +2822,13 @@ fn search_candidates_mode(
                         !profile.is_upgrade(&assessment, baseline, &release.title, title)
                     }
                 }) {
+                    position[0] = 1;
+                }
+                // The damaged file's own release comes after every other one.
+                if choice
+                    .replacing
+                    .is_some_and(|replacing| replacing.release == Some(release.title.as_str()))
+                {
                     position[0] = 1;
                 }
                 result.offer(
@@ -3110,6 +3145,35 @@ pub(crate) fn select_upgrade_before(
             baseline: Some((baseline, current_title)),
             adopted,
             refused,
+            ..SearchChoice::default()
+        },
+    )?)
+}
+
+/// The release that replaces a damaged file: the best one the profile
+/// accepts at no lower quality than the file, never from the link it came
+/// from, and its own release only when no other one fits.
+pub(crate) fn select_replacement_before(
+    config: &Config,
+    request: &Request,
+    replacing: Replacing<'_>,
+    refused: &[String],
+    deadline: Instant,
+) -> Result<SelectedRelease> {
+    if request.source_path.is_some() || request.source_url.is_some() {
+        return Err("Search: manual sources do not have a verified release assessment".into());
+    }
+    let deadline = deadline.min(Instant::now() + SEARCH_BUDGET);
+    selected_release(search_candidates_mode(
+        config,
+        request,
+        deadline,
+        None,
+        None,
+        0,
+        SearchChoice {
+            refused,
+            replacing: Some(replacing),
             ..SearchChoice::default()
         },
     )?)
