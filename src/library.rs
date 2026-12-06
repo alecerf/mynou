@@ -3,6 +3,7 @@ mod check;
 mod files;
 mod groups;
 mod replace;
+mod titles;
 #[cfg(test)]
 mod tunnel_tests;
 use crate::{
@@ -25,6 +26,8 @@ use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
+pub use titles::TitleQuery;
+pub(crate) use titles::Titles;
 
 pub(crate) fn import_exists(job: &Job) -> bool {
     !job.imports.is_empty() && job.imports.iter().all(|file| regular_file(Path::new(file)))

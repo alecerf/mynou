@@ -491,3 +491,201 @@ fn api_refuses_to_adopt_what_an_upgrade_could_not_safely_replace() {
     assert!(jobs.is_empty());
     assert_eq!(indexer.calls.load(Ordering::Relaxed), 0);
 }
+
+const OTHER: &str = "Another.Fixture.2024.1080p.WEB-DL.EN";
+
+fn film(path: &Path, title: &str, tmdb_id: u32, release_title: &str) -> Value {
+    let mut request = Value::object();
+    request.insert("kind", "movie");
+    request.insert("title", title);
+    request.insert("year", 2024_u32);
+    request.insert("tmdb_id", tmdb_id);
+    let mut entry = Value::object();
+    entry.insert("request", request);
+    entry.insert("path", path.to_str().unwrap());
+    entry.insert("release_title", release_title);
+    entry
+}
+
+fn listed(page: &Value) -> Vec<String> {
+    let titles = page.get("titles").unwrap().as_array().unwrap();
+    titles
+        .iter()
+        .map(|title| title.get("id").and_then(Value::as_str).unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn api_pages_library_titles_with_their_health_and_opens_each_one() {
+    let directory = Directory::new();
+    let indexer = candidate_indexer();
+    let server = Server::open(&directory.0, &configuration(Some(&indexer), HD));
+    let mut entries = Vec::new();
+    let films = [
+        ("Fixture Movie", 42, BASELINE),
+        ("Another Fixture", 43, OTHER),
+    ];
+    for (title, tmdb_id, release) in films {
+        let folder = directory.0.join(format!("library/movies/{title} (2024)"));
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(format!("{title} (2024).mp4"));
+        fs::write(&file, include_bytes!("fixtures/demo.mp4")).unwrap();
+        entries.push(film(&file, title, tmdb_id, release));
+    }
+    let body = adopt_body(entries, true);
+    let (status, applied) = server.call("POST", "/api/library/adopt", Some(TOKEN), Some(&body));
+    assert_eq!(status, 200, "{}", json::stringify(&applied));
+    assert_eq!(actions(&applied), ["adopted", "adopted"]);
+
+    let titles = |query: &str| {
+        let route = format!("/api/library/titles{query}");
+        let (status, page) = server.call("GET", &route, Some(TOKEN), None);
+        assert_eq!(status, 200, "{query}: {}", json::stringify(&page));
+        assert_redacted(&page);
+        page
+    };
+    let page = titles("");
+    assert_eq!(listed(&page), ["43", "42"]);
+    assert_eq!(page.get("total").and_then(Value::as_u64), Some(2));
+    let summary = page.get("summary").unwrap();
+    assert_eq!(summary.get("movies").and_then(Value::as_u64), Some(2));
+    assert_eq!(summary.get("files").and_then(Value::as_u64), Some(2));
+    assert!(summary.get("size_bytes").and_then(Value::as_u64).unwrap() > 0);
+    let row = &page.get("titles").unwrap().as_array().unwrap()[1];
+    for (field, expected) in [
+        ("kind", "movie"),
+        ("title", "Fixture Movie"),
+        ("cutoff", "below"),
+        ("health", "upgrade"),
+        ("profile", "fixture"),
+    ] {
+        assert_eq!(
+            row.get(field).and_then(Value::as_str),
+            Some(expected),
+            "{field}"
+        );
+    }
+    for (field, expected) in [("tmdb_id", 42), ("resolution", 720), ("files", 1)] {
+        assert_eq!(
+            row.get(field).and_then(Value::as_u64),
+            Some(expected),
+            "{field}"
+        );
+    }
+    assert_eq!(row.get("missing_files").and_then(Value::as_u64), Some(0));
+    assert_eq!(row.get("followed"), Some(&Value::Bool(true)));
+    assert_eq!(row.get("busy"), Some(&Value::Null));
+
+    assert_eq!(listed(&titles("?q=another")), ["43"]);
+    assert_eq!(listed(&titles("?q=2024")), ["43", "42"]);
+    assert_eq!(listed(&titles("?resolution=1080")), ["43"]);
+    assert_eq!(listed(&titles("?sort=title&order=desc")), ["42", "43"]);
+    assert_eq!(listed(&titles("?on_disk=true&followed=true")), ["43", "42"]);
+    assert!(listed(&titles("?state=upgrade")).contains(&"42".to_owned()));
+    assert!(listed(&titles("?kind=series")).is_empty());
+    assert!(listed(&titles("?state=damaged")).is_empty());
+    let window = titles("?limit=1&offset=1");
+    assert_eq!(listed(&window), ["42"]);
+    assert_eq!(window.get("matched").and_then(Value::as_u64), Some(2));
+    assert_eq!(window.get("next"), Some(&Value::Null));
+    let next = titles("?limit=1").get("next").and_then(Value::as_u64);
+    assert_eq!(next, Some(1));
+    for query in [
+        "?sort=rating",
+        "?limit=0",
+        "?limit=501",
+        "?kind=movie&kind=series",
+        "?colour=red",
+    ] {
+        let route = format!("/api/library/titles{query}");
+        let status = server.call("GET", &route, Some(TOKEN), None).0;
+        assert_eq!(status, 400, "{query}");
+    }
+
+    let (status, title) = server.call("GET", "/api/library/titles/movie/42", Some(TOKEN), None);
+    assert_eq!(status, 200, "{}", json::stringify(&title));
+    assert_redacted(&title);
+    assert_eq!(title.get("state").and_then(Value::as_str), Some("library"));
+    let versions = title.get("versions").unwrap().as_array().unwrap();
+    assert_eq!(versions.len(), 1);
+    let version = &versions[0];
+    assert_eq!(
+        version.get("release_title").and_then(Value::as_str),
+        Some(BASELINE)
+    );
+    assert_eq!(version.get("present"), Some(&Value::Bool(true)));
+    let id: String = version.get("id").and_then(Value::as_str).unwrap().into();
+    let history = title.get("history").unwrap().as_array().unwrap();
+    assert_eq!(history[0].get("id"), version.get("id"));
+    for route in [
+        "/api/library/titles/movie/44",
+        "/api/library/titles/book/42",
+        "/api/library/titles/movie/042",
+        "/api/library/titles/movie",
+    ] {
+        let status = server.call("GET", route, Some(TOKEN), None).0;
+        assert_eq!(status, 404, "{route}");
+    }
+    let route = "/api/library/titles/series/42?season=1";
+    assert_eq!(server.call("GET", route, Some(TOKEN), None).0, 400);
+
+    let route = format!("/api/library/{id}/media");
+    let (status, media) = server.call("GET", &route, Some(TOKEN), None);
+    assert_eq!(status, 200, "{}", json::stringify(&media));
+    let file = &media.get("files").unwrap().as_array().unwrap()[0];
+    assert!(file.get("error").is_none(), "{}", json::stringify(file));
+    assert!(file.get("container").and_then(Value::as_str).is_some());
+
+    // One reviewed change sets the profile of both films; one check reads both.
+    let both = r#"[{"kind":"movie","tmdb_id":42},{"kind":"movie","tmdb_id":43}]"#;
+    let body = format!(r#"{{"action":"set","titles":{both},"profile":"fixture"}}"#);
+    let body = json::parse(&body).unwrap();
+    let route = "/api/title-profiles/control";
+    let (status, preview) = server.call("POST", route, Some(TOKEN), Some(&body));
+    assert_eq!(status, 200, "{}", json::stringify(&preview));
+    assert_eq!(preview.get("bind").and_then(Value::as_u64), Some(2));
+    let body = json::parse(&format!(r#"{{"action":"start","titles":{both}}}"#)).unwrap();
+    let route = "/api/library/check/control";
+    let (status, started) = server.call("POST", route, Some(TOKEN), Some(&body));
+    assert_eq!(status, 200, "{}", json::stringify(&started));
+    let (_, check) = server.call("GET", "/api/library/check", Some(TOKEN), None);
+    let scopes = check
+        .get("scopes")
+        .and_then(Value::as_array)
+        .map(<[Value]>::len);
+    assert_eq!(scopes, Some(2), "{}", json::stringify(&check));
+
+    // The owner picks a release from a search: it upgrades the film.
+    let route = format!("/api/library/{id}/upgrade");
+    let wrong = object("candidate_id", "0".repeat(64));
+    let status = server.call("POST", &route, Some(TOKEN), Some(&wrong)).0;
+    assert_eq!(status, 400);
+    let mut request = lock(&server.engine.store)
+        .unwrap()
+        .get(&id)
+        .unwrap()
+        .unwrap()
+        .request;
+    request.source_path = None;
+    let body = request.to_json();
+    let (status, report) = server.call("POST", "/api/search", Some(TOKEN), Some(&body));
+    assert_eq!(status, 200, "{}", json::stringify(&report));
+    let candidate = report.get("selected_candidate_id").unwrap().clone();
+    let (status, child) = server.call(
+        "POST",
+        &route,
+        Some(TOKEN),
+        Some(&object("candidate_id", candidate)),
+    );
+    assert_eq!(status, 201, "{}", json::stringify(&child));
+    assert_redacted(&child);
+    assert_eq!(
+        child.get("upgrade_parent").and_then(Value::as_str),
+        Some(id.as_str())
+    );
+    assert_eq!(child.get("state").and_then(Value::as_str), Some("queued"));
+    let busy = titles("?state=busy");
+    assert_eq!(listed(&busy), ["42"]);
+    let row = &busy.get("titles").unwrap().as_array().unwrap()[0];
+    assert_eq!(row.get("busy").and_then(Value::as_str), Some("upgrade"));
+}

@@ -456,6 +456,10 @@ impl Set {
     pub fn get(&self, scope: &Scope) -> Option<&Exclusion> {
         self.0.get(scope)
     }
+    /// Every exclusion, films first, then series, seasons and episodes.
+    pub fn iter(&self) -> impl Iterator<Item = &Exclusion> {
+        self.0.values()
+    }
     /// The exclusion that covers a request, the widest first.
     pub fn covering(&self, request: &Request) -> Option<&Exclusion> {
         if self.0.is_empty() {

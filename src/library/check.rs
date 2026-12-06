@@ -11,12 +11,14 @@ use crate::{
     media::integrity::{self, Damage},
     store,
 };
-use std::time::Instant;
+use std::{collections::BTreeMap, time::Instant};
 
 /// Damaged files one check lists at most; more are counted.
 pub(crate) const MAX_FINDINGS: usize = 10_000;
 /// The longest pause after one file.
 const MAX_PAUSE_MS: u64 = 10_000;
+/// Titles one check names at most.
+const MAX_TITLES: usize = 200;
 
 const LISTING: &str = "listing";
 const RUNNING: &str = "running";
@@ -37,8 +39,8 @@ pub(crate) struct Check {
     /// Counts the checks started since the service started; 0 before any.
     run: u32,
     state: &'static str,
-    /// The title checked, or `None` for the whole library.
-    title: Option<Title>,
+    /// The titles checked, or none for the whole library.
+    titles: Vec<Title>,
     files: Vec<File>,
     /// The next file to read.
     next: usize,
@@ -64,7 +66,14 @@ impl Check {
         let mut value = Value::object();
         value.insert("run", self.run);
         value.insert("state", if self.run == 0 { "idle" } else { self.state });
-        value.insert("scope", self.title.as_ref().map_or(Value::Null, title_json));
+        // One title is the scope; several are only listed in `scopes`.
+        let scope = match self.titles.as_slice() {
+            [title] => title_json(title),
+            _ => Value::Null,
+        };
+        value.insert("scope", scope);
+        let scopes = self.titles.iter().map(title_json).collect();
+        value.insert("scopes", Value::Array(scopes));
         value.insert("files", Value::Number(self.files.len() as f64));
         value.insert("checked", Value::Number(self.next as f64));
         value.insert("sound", Value::Number(self.sound as f64));
@@ -170,6 +179,39 @@ pub(super) fn file_json(file: &File) -> Value {
     value
 }
 
+impl Check {
+    /// The damaged files found so far.
+    pub(super) fn damaged(&self) -> impl Iterator<Item = &File> {
+        self.findings.iter().map(|finding| &finding.file)
+    }
+
+    /// The findings whose file `keep` selects, as a page lists them.
+    pub(super) fn findings_of(&self, keep: impl Fn(&File) -> bool) -> Vec<Value> {
+        self.findings
+            .iter()
+            .enumerate()
+            .filter(|(_, finding)| keep(&finding.file))
+            .map(|(index, finding)| finding_json(self.run, index, finding))
+            .collect()
+    }
+
+    /// The check's state, run and when it finished, for a summary.
+    pub(super) fn outline(&self) -> Value {
+        let mut value = Value::object();
+        value.insert("run", self.run);
+        value.insert("state", if self.run == 0 { "idle" } else { self.state });
+        let damaged = self.findings.len() as u64 + self.unlisted;
+        value.insert("damaged", Value::Number(damaged as f64));
+        value.insert("whole_library", self.titles.is_empty());
+        let finished = (self.finished_at != 0).then_some(self.finished_at);
+        value.insert(
+            "finished_at",
+            finished.map_or(Value::Null, |at| Value::Number(at as f64)),
+        );
+        value
+    }
+}
+
 fn finding_json(run: u32, index: usize, finding: &Finding) -> Value {
     let mut value = file_json(&finding.file);
     value.insert("id", format!("{run}.{index}"));
@@ -208,6 +250,29 @@ fn page(query: &str, run: u32) -> Result<(usize, usize)> {
         }
     }
     Ok((after, limit))
+}
+
+/// The titles a control names: one with `kind`, several in `titles` (each
+/// named as one title is), or none for the whole library.
+pub(super) fn titles_of(value: &Value) -> Result<Vec<Title>> {
+    let Some(list) = value.get("titles") else {
+        return Ok(title_of(value)?.into_iter().collect());
+    };
+    if value.get("kind").is_some() {
+        return Err("Library check: give kind or titles, not both".into());
+    }
+    let list = list
+        .as_array()
+        .filter(|list| (1..=MAX_TITLES).contains(&list.len()))
+        .ok_or("Library check: titles must hold 1 to 200 titles")?;
+    let mut titles = Vec::with_capacity(list.len());
+    for item in list {
+        let title = title_of(item)?.ok_or("Library check: each title needs its kind")?;
+        if !titles.contains(&title) {
+            titles.push(title);
+        }
+    }
+    Ok(titles)
 }
 
 /// The title a control names: `kind` `movie` or `series`, `tmdb_id`, and a
@@ -279,7 +344,7 @@ impl Engine {
 
     /// Starts, cancels or resumes the library check: `{"action": "start"}`
     /// for the whole library, with `kind`, `tmdb_id` and maybe `season` for
-    /// one title; `cancel`; `resume` after a cancel.
+    /// one title, or `titles` for several; `cancel`; `resume` after a cancel.
     pub fn library_check_control(&self, value: &Value) -> Result<Value> {
         let action = value
             .get("action")
@@ -288,7 +353,7 @@ impl Engine {
         let mut check = lock(&self.library_check)?;
         match action {
             "start" => {
-                let title = title_of(value)?;
+                let titles = titles_of(value)?;
                 if self.read_only {
                     return Err("Library check: read-only preview".into());
                 }
@@ -298,7 +363,7 @@ impl Engine {
                 *check = Check {
                     run: check.run + 1,
                     state: LISTING,
-                    title,
+                    titles,
                     started_at: store::now(),
                     ..Check::default()
                 };
@@ -332,18 +397,29 @@ impl Engine {
     /// Moves the library check one step: lists its files, or reads one file
     /// and then pauses. Whether there was anything to do.
     pub fn library_check_step(&self) -> Result<bool> {
-        let (run, state, title) = {
+        let (run, state, titles) = {
             let check = lock(&self.library_check)?;
-            (check.run, check.state, check.title.clone())
+            (check.run, check.state, check.titles.clone())
         };
         match state {
             LISTING => {
-                let listed = self
-                    .library_index(title.as_ref())
-                    .map(|index| match &title {
-                        Some(title) => files::title_files(&self.config, &index, title),
-                        None => files::library_files(&self.config, &index),
-                    });
+                // One title reads only its own entries; several share one index.
+                let only = match titles.as_slice() {
+                    [title] => Some(title),
+                    _ => None,
+                };
+                let listed = self.library_index(only).map(|index| {
+                    if titles.is_empty() {
+                        return files::library_files(&self.config, &index);
+                    }
+                    let mut found = BTreeMap::new();
+                    for title in &titles {
+                        for file in files::title_files(&self.config, &index, title) {
+                            found.entry(file.path.clone()).or_insert(file);
+                        }
+                    }
+                    found.into_values().collect()
+                });
                 let mut check = lock(&self.library_check)?;
                 if check.run == run && check.state == LISTING {
                     match listed {
@@ -419,6 +495,36 @@ mod tests {
         assert!(page("limit=0", 3).is_err());
         assert!(page("limit=201", 3).is_err());
         assert!(page("other=1", 3).is_err());
+    }
+
+    #[test]
+    fn a_check_names_one_title_several_or_the_whole_library() {
+        let parse = |text: &str| titles_of(&crate::json::parse(text).unwrap());
+        assert!(parse(r#"{"action":"start"}"#).unwrap().is_empty());
+        assert_eq!(parse(r#"{"kind":"movie","tmdb_id":7}"#).unwrap().len(), 1);
+        let list = [
+            r#"{"kind":"movie","tmdb_id":7}"#,
+            r#"{"kind":"series","tmdb_id":9,"season":1}"#,
+            r#"{"kind":"movie","tmdb_id":7}"#,
+        ];
+        let text = format!(r#"{{"titles":[{}]}}"#, list.join(","));
+        let titles = parse(&text).unwrap();
+        let named: Vec<_> = titles
+            .iter()
+            .map(|t| (t.kind.as_str(), t.tmdb_id))
+            .collect();
+        assert_eq!(named, [("movie", 7), ("series", 9)]);
+        assert_eq!(titles[1].season, Some(1));
+        assert!(parse(r#"{"titles":[]}"#).is_err());
+        assert!(parse(r#"{"titles":[{}]}"#).is_err());
+        assert!(parse(r#"{"titles":{"kind":"movie"}}"#).is_err());
+        let both = r#"{"kind":"movie","tmdb_id":7,"titles":[{"kind":"movie","tmdb_id":8}]}"#;
+        assert!(parse(both).is_err());
+        let many: Vec<String> = (1..=201)
+            .map(|id| format!(r#"{{"kind":"movie","tmdb_id":{id}}}"#))
+            .collect();
+        let text = format!(r#"{{"titles":[{}]}}"#, many.join(","));
+        assert!(parse(&text).is_err());
     }
 
     #[test]
