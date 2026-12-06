@@ -364,11 +364,15 @@ fn decode(title: &Title, bytes: &[u8]) -> Result<Binding> {
     Ok(binding)
 }
 
+/// Titles one control changes at most.
+pub const MAX_CONTROL_TITLES: usize = 200;
+
 /// One reviewed change: preview first, then apply the returned `plan_id`.
+/// It names one title (`kind` and `tmdb_id`) or several (`titles`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlRequest {
     pub action: String,
-    pub title: Option<Title>,
+    pub titles: Vec<Title>,
     pub profile: Option<String>,
     pub apply: bool,
     pub plan_id: Option<String>,
@@ -378,7 +382,9 @@ impl ControlRequest {
     pub fn from_json(v: &Value) -> Result<Self> {
         only(
             v,
-            &["action", "kind", "tmdb_id", "profile", "apply", "plan_id"],
+            &[
+                "action", "kind", "tmdb_id", "titles", "profile", "apply", "plan_id",
+            ],
         )
         .map_err(|_| "Title profile: unknown control field")?;
         let action = v
@@ -386,10 +392,30 @@ impl ControlRequest {
             .and_then(Value::as_str)
             .ok_or("Title profile: missing action")?
             .to_owned();
-        let title = if v.get("kind").is_some() || v.get("tmdb_id").is_some() {
-            Some(Title::from_json(v)?)
-        } else {
-            None
+        let one = v.get("kind").is_some() || v.get("tmdb_id").is_some();
+        let titles = match v.get("titles") {
+            None if one => vec![Title::from_json(v)?],
+            None => Vec::new(),
+            Some(_) if one => {
+                return Err("Title profile: give kind and tmdb_id, or titles".into());
+            }
+            Some(list) => {
+                let list = list
+                    .as_array()
+                    .filter(|list| (1..=MAX_CONTROL_TITLES).contains(&list.len()))
+                    .ok_or("Title profile: titles must hold 1 to 200 titles")?;
+                let mut titles = Vec::with_capacity(list.len());
+                for item in list {
+                    only(item, &["kind", "tmdb_id"])
+                        .map_err(|_| "Title profile: a title holds kind and tmdb_id only")?;
+                    let title = Title::from_json(item)?;
+                    if titles.contains(&title) {
+                        return Err("Title profile: the same title is listed twice".into());
+                    }
+                    titles.push(title);
+                }
+                titles
+            }
         };
         let profile = match v.get("profile") {
             None | Some(Value::Null) => None,
@@ -413,14 +439,15 @@ impl ControlRequest {
         };
         let request = Self {
             action,
-            title,
+            titles,
             profile,
             apply,
             plan_id,
         };
+        let named = !request.titles.is_empty();
         let valid = match request.action.as_str() {
-            "set" => request.title.is_some() && request.profile.is_some(),
-            "clear" => request.title.is_some() && request.profile.is_none(),
+            "set" => named && request.profile.is_some(),
+            "clear" => named && request.profile.is_none(),
             _ => false,
         };
         if !valid || request.apply != request.plan_id.is_some() {
@@ -431,8 +458,16 @@ impl ControlRequest {
     pub fn to_json(&self) -> Value {
         let mut v = Value::object();
         v.insert("action", self.action.clone());
-        if let Some(title) = &self.title {
+        // One title keeps the shape, and so the plan, it always had.
+        if let [title] = self.titles.as_slice() {
             title.insert(&mut v);
+        } else if !self.titles.is_empty() {
+            let titles = self.titles.iter().map(|title| {
+                let mut item = Value::object();
+                title.insert(&mut item);
+                item
+            });
+            v.insert("titles", Value::Array(titles.collect()));
         }
         if let Some(profile) = &self.profile {
             v.insert("profile", profile.clone());
@@ -447,15 +482,19 @@ impl ControlRequest {
 
 /// The change a request proposes; an unknown profile is refused.
 fn plan(config: &Config, request: &ControlRequest) -> Result<Vec<(Title, Option<String>)>> {
-    match (request.action.as_str(), &request.title) {
-        ("set", Some(title)) => {
+    match request.action.as_str() {
+        "set" => {
             let name = request.profile.clone().unwrap_or_default();
             if !config.selection.profiles.contains_key(&name) {
                 return Err("Title profile: the selected profile is not configured".into());
             }
-            Ok(vec![(*title, Some(name))])
+            Ok(request
+                .titles
+                .iter()
+                .map(|title| (*title, Some(name.clone())))
+                .collect())
         }
-        ("clear", Some(title)) => Ok(vec![(*title, None)]),
+        "clear" => Ok(request.titles.iter().map(|title| (*title, None)).collect()),
         _ => Ok(Vec::new()),
     }
 }

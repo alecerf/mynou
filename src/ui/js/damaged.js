@@ -220,7 +220,8 @@ function render() {
   } else if (check?.run) {
     const files = Number(check.files) || 0;
     const done = Number(check.checked) || 0;
-    const scope = check.scope ? 'One title' : 'The whole library';
+    const titles = Array.isArray(check.scopes) ? check.scopes.length : 0;
+    const scope = check.scope ? 'One title' : titles > 1 ? `${titles} titles` : 'The whole library';
     const stateText = { listing: 'listing the files', running: `${done} of ${files} files checked`, cancelled: `cancelled after ${done} of ${files} files`,
       finished: `${files} files checked`, failed: `failed: ${check.error ?? ''}` }[check.state] ?? check.state;
     meta.textContent = [`${scope}: ${stateText}`, count(Number(check.damaged) || 0, 'damaged file', 'damaged files'),

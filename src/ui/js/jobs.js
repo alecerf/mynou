@@ -8,30 +8,12 @@ import { openReleases, requestSearch } from './releases.js';
 import { titleQuality } from './quality.js';
 import { exclusionButton, titleExclusions } from './exclusions.js';
 import { replaceButton } from './damaged.js';
+import { requestHref } from './titles.js';
 
 // Activity: who asked for each film and episode, what holds back the ones
 // that wait, what is on its way and what arrived. The service sorts every
 // request into a list and a group (GET /api/activity); this page says why a
 // request waits, what Mynou does next and what the operator can do about it.
-
-// ------------------------------------------------------------- titles --
-// The page of a title in the library: #library/movie/ID, #library/series/ID,
-// and an episode on its series' page, #library/series/ID/s01e02.
-// The library's shared helper of the same signature replaces this one once
-// both are on trunk.
-const pad = (n) => String(n).padStart(2, '0');
-const TITLE_PAGES = { movie: 'movie', series: 'series', episode: 'series', season: 'series' };
-function titleHref(kind, id, season, episode) {
-  const page = TITLE_PAGES[kind];
-  const key = String(id ?? '').trim();
-  if (!page || !/^[1-9][0-9]{0,15}$/.test(key)) return null;
-  const base = `#library/${page}/${key}`;
-  const s = Number(season);
-  const e = Number(episode);
-  return page === 'series' && Number.isInteger(s) && s >= 0 && Number.isInteger(e) && e > 0 ? `${base}/s${pad(s)}e${pad(e)}` : base;
-}
-const requestHref = (request = {}) =>
-  titleHref(request.kind, request.tmdb_id, request.kind === 'episode' ? request.season : undefined, request.episode);
 
 // ------------------------------------------------------------ origins --
 // Where a request came from: [label, icon].

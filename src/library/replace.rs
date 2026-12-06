@@ -113,6 +113,23 @@ const FAILED: &str = "failed";
 const CANCELLED: &str = "cancelled";
 
 impl Replacements {
+    /// The library entry and the film or episode of each replacement still
+    /// on its way, with its status.
+    pub(super) fn active(&self) -> impl Iterator<Item = (Option<&str>, &Request, &'static str)> {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.status,
+                    WAITING | CHECKING | TO_SEARCH | SEARCHING | QUEUED
+                )
+            })
+            .map(|entry| {
+                let target = &entry.target;
+                (target.job_id.as_deref(), &target.request, entry.status)
+            })
+    }
+
     /// Adds the entries of one control, forgetting the oldest settled ones
     /// past [`MAX_ENTRIES`]. A file already on its way keeps its entry.
     fn add(&mut self, targets: Vec<(Target, Option<&'static str>)>) -> Result<Vec<u64>> {
