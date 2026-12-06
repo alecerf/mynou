@@ -6139,8 +6139,13 @@ mod control_runtime_tests {
                 id,
             )
         };
+        // A manager's first turn lists the trackers; the next asks those due.
+        let ask = |jobs: &Jobs| {
+            select_announce(&config, jobs, &mut None)
+                .or_else(|| select_announce(&config, jobs, &mut None))
+        };
         let (jobs, id) = start(true);
-        let task = select_announce(&config, &jobs, &mut None).unwrap();
+        let task = ask(&jobs).unwrap();
         assert_eq!(task.event, discovery::TrackerEvent::Started);
         announce(&transport::Direct, task, 6881, [0; 20], &jobs);
         assert!(worker.join().unwrap().contains("event=started"));
@@ -6158,7 +6163,7 @@ mod control_runtime_tests {
 
         // Restarted at once: the tracker is not asked before its min interval.
         let (jobs, id) = start(false);
-        assert!(select_announce(&config, &jobs, &mut None).is_none());
+        assert!(ask(&jobs).is_none());
         {
             let mut map = jobs.lock().unwrap();
             let job = map.get_mut(&id).unwrap();
@@ -6180,7 +6185,7 @@ mod control_runtime_tests {
                 record.answered -= 7200;
             }
         }
-        let task = select_announce(&config, &jobs, &mut None).unwrap();
+        let task = ask(&jobs).unwrap();
         assert_eq!(task.event, discovery::TrackerEvent::Started);
         fs::remove_dir_all(&config.state_dir).unwrap();
     }
