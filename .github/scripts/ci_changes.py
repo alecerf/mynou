@@ -8,6 +8,8 @@ import subprocess
 KEYS = ("tests", "build", "tooling")
 RUST_CONFIG = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rust-toolchain", "build.rs"}
 CONTROL = {".github/scripts/ci_changes.py", ".github/workflows/changes.yml"}
+# The build job signs the executable and the release job publishes it.
+PACKAGING = {".github/scripts/codesign-release.sh", ".github/scripts/publish-release.sh"}
 RELEASE_FILES = {"Cargo.toml", "Cargo.lock", "UNRELEASED.md"}
 VERSION_LINE = re.compile(r'[+-]version = "[0-9]+\.[0-9]+\.[0-9]+"')
 
@@ -34,7 +36,7 @@ def select(paths, full=False, pull_request=True):
                                   ".github/scripts/host_route_observer.py",
                                   ".github/scripts/host_io_observer.py", ".github/scripts/host_io_observer.c"}
         work["tests"] |= product or path.startswith("tests/") or ci or control or native_fixture
-        work["build"] |= product or ci or control or path == ".github/scripts/publish-release.sh"
+        work["build"] |= product or ci or control or path in PACKAGING
         # The install script is tested with the CI tooling, not built into Mynou.
         installer = path == "install.sh"
         work["tooling"] |= installer or path.startswith((".github/scripts/", ".github/workflows/", ".github/actions/"))
