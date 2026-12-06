@@ -19,6 +19,7 @@ import './js/settings.js';
 import './js/requests.js';
 import './js/storage.js';
 import './js/exclusions.js';
+import './js/damaged.js';
 import './js/logs.js';
 
 function setup() {
