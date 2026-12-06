@@ -370,10 +370,16 @@ impl HttpClient {
             let Some(location) = response.headers.get("location") else {
                 return Ok(response);
             };
+            // A client that follows no redirect refuses the first one: it
+            // has not looped.
+            if self.redirects == 0 {
+                return Err("HTTP redirect not followed".into());
+            }
             if hop == self.redirects {
                 return Err("Too many HTTP redirects".into());
             }
-            let next = resolve_redirect(&current, location)?;
+            let next = resolve_redirect(&current, location)
+                .map_err(|error| format!("Invalid HTTP redirect: {error}"))?;
             if current.scheme == "https" && next.scheme != "https" {
                 return Err("HTTPS to HTTP redirect rejected".into());
             }
@@ -850,6 +856,10 @@ const CAUSES: &[(&str, &str)] = &[
     ("certificate", "tls_certificate"),
     ("trust", "tls_certificate"),
     ("TLS", "tls"),
+    // Before the size words: a redirect limit is not a size, and a Location
+    // that is no URL is a redirect's fault.
+    ("Too many HTTP redirects", "redirect_limit"),
+    ("redirect", "redirect_refused"),
     ("too long", "too_large"),
     ("too large", "too_large"),
     ("exceed", "too_large"),
@@ -1323,6 +1333,18 @@ mod tests {
                 "deadline",
             ),
             ("HTTP response body exceeds the limit", "body", "too_large"),
+            ("HTTP redirect not followed", "headers", "redirect_refused"),
+            ("Too many HTTP redirects", "headers", "redirect_limit"),
+            (
+                "HTTPS to HTTP redirect rejected",
+                "headers",
+                "redirect_refused",
+            ),
+            (
+                "Invalid HTTP redirect: URL is too long or contains control characters",
+                "headers",
+                "redirect_refused",
+            ),
             (
                 "HTTP compression is unsupported; request identity encoding",
                 "body",
@@ -1389,6 +1411,51 @@ mod tests {
             .unwrap();
         assert_eq!(response.body, [0, 255, b'a', b'b']);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_refused_redirect_is_not_reported_as_a_loop() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // Redirects every request to itself until asked to stop, and counts.
+        let server = thread::spawn(move || {
+            let redirect = b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n";
+            let mut redirects = 0;
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                if request.starts_with(b"GET /stop ") {
+                    stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                        .unwrap();
+                    return redirects;
+                }
+                redirects += 1;
+                stream.write_all(redirect).unwrap();
+            }
+        });
+        let target = format!("http://{address}/loop");
+        let refused = HttpClient::new()
+            .without_redirects()
+            .get(&target)
+            .unwrap_err();
+        assert_eq!(refused, "HTTP redirect not followed");
+        assert_eq!(failure_codes(&refused), ("headers", "redirect_refused"));
+        let looped = HttpClient::new().get(&target).unwrap_err();
+        assert_eq!(looped, "Too many HTTP redirects");
+        assert_eq!(failure_codes(&looped), ("headers", "redirect_limit"));
+        let stop = format!("http://{address}/stop");
+        assert_eq!(HttpClient::new().get(&stop).unwrap().status, 204);
+        // One answer refused; the first and five followed ones for the loop.
+        assert_eq!(server.join().unwrap(), 1 + 6);
     }
 
     #[test]
