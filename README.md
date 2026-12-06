@@ -175,7 +175,7 @@ Mac.
 | **Release selection** | Quality profiles for films and series on quality, source, language (each title's original language included), size, codec and preferred words, with French versions told apart (VFF, VFQ, VFI, VOSTFR) and previews that explain every decision. |
 | **BitTorrent** | v1, v2 and hybrid torrents, magnets, trackers, DHT and PEX, TCP and uTP peers, pause and resume, priorities, bandwidth limits and seeding policies. |
 | **Series** | TMDB episode plans, read from Plex's catalog in a few requests when Plex is connected, automatic requests for newly aired episodes, an episode calendar, explicit numbering, season packs and multi-episode files. |
-| **Library** | Imports that never overwrite, into the folders Plex already uses, with subtitles and a length check, Plex confirmation, monitored quality upgrades, and a Storage view to free up space. |
+| **Library** | Imports that never overwrite, into the folders Plex already uses, with subtitles and a length check, Plex confirmation, monitored quality upgrades, a check that finds damaged files and replaces them with a new copy, and a Storage view to free up space. |
 | **Media analysis** | Metadata of MP4/MOV, Matroska/WebM, AVI, WAV/RF64, FLAC and MP3 files. |
 | **Web interface** | Overview, Library, Transfers, Activity and Settings, updated live. Find a film or a series on TMDB and add it, as in Radarr and Sonarr. **Choose a release**, from a job or any episode of a followed series, lists what the indexers offer and why each release was kept or rejected. Plain HTML, CSS and JavaScript built into the executable, with no build step. |
 | **API** | Everything over HTTP under `/api`, with `/healthz` and `/readyz` for health checks. |
@@ -490,6 +490,77 @@ upgraded like an import, under its name, but only by a better resolution or
 source (WEB-DL and WEBRip count as one), or by a higher score or a proper of
 the same quality: a 2160p file is never replaced by a 1080p release. To leave better versions to feeds and IRC
 announces, turn off `monitoring.search`.
+
+Mynou also reads a few blocks of each file and its container, which takes up
+to about a second a file on a hard disk. A damaged file is not adopted: its
+entry answers `"action": "damaged"` with the `reason` and the `damage` found,
+and the file stays where it is, for a replacement to take its place (see the
+next question).
+</details>
+
+<details>
+<summary><strong>A file in the library is damaged: can Mynou replace it?</strong></summary>
+
+Yes. A file that lost part of its content, in a copy that failed for
+instance, often keeps its size, but whole blocks of it read as zero bytes and
+players stop or show nothing.
+
+**Find them.** **Library → Damaged files → Check the library** reads every
+video file in the movies and series folders, imported by Mynou or not; a
+series page checks only that series with **Check for damaged files**. Mynou
+reads the first 64 KiB block of each file and 64 more spread evenly up to its
+end, at most about 4 MiB in 65 reads whatever its size, then reads its
+container as an import does. A file is damaged when one of those blocks holds
+only zero bytes, which compressed video never does, or when its container
+cannot be read. Files are opened read-only and never changed. The check reads
+one file at a time, then leaves the disk alone at least as long, so imports
+and seeding keep at least half of it: on a hard disk, well under a second a
+file. It can be cancelled and resumed where it stopped, but a restart forgets
+it. Each damaged file is listed with the reason and, when Mynou can tell its
+title (from its own library entry, or from the files beside it and its name),
+a button that replaces it; a film or a season with several damaged files also
+has **Replace all**.
+
+**Replace them.** **Replace this file** on a film or an episode, **Replace
+damaged files** on a season, or the buttons of **Damaged files** ask for a new
+copy; nothing is ever replaced on its own. A film or an episode you name is
+replaced even if it reads as sound; a season or a series replaces only the
+files it finds damaged. A file Mynou does not know is first adopted where it
+is. The release is chosen as an upgrade's, under the quality profile and the
+exclusions, except that the same quality is enough: never a lower resolution
+or source than the damaged file, never the link it came from, and its own
+release only when no other one fits. With `series_packs` on, the damaged
+episodes of a season of a followed series look for a season pack first. The
+new copy downloads as any other: only while downloads are on, through the VPN
+when torrents use one, and within the free-space guard and the limits. Then it
+is checked the same way and imported: it takes the old file's name and place
+only once it is complete and verified, and an old file of another name, such
+as a `.mkv` for a new `.mp4`, is deleted only then. A replacement that fails or
+is cancelled, or a new copy that is damaged too, leaves the old file as it
+was; a damaged release is refused for the title. **Damaged files** follows
+each replacement; a restart forgets the list, but a download already on its
+way goes on.
+
+Through the API:
+
+- `POST /api/library/check/control` with `{"action": "start"}` checks the
+  whole library; add `"kind": "series"` or `"movie"`, `"tmdb_id"` and, for a
+  series, maybe `"season"` to check one title. `{"action": "cancel"}` and
+  `{"action": "resume"}` stop and resume it. `GET /api/library/check` gives
+  its progress and the damaged files, `limit` at a time (1 to 200, 50 by
+  default), with `after` set to the previous page's `next`; each file has a
+  `replace` item to send as is.
+- `POST /api/library/replace/control` with `{"action": "replace", "items":
+  […]}` takes up to 100 items: `{"job_id": "…"}` for a library entry, or a
+  `kind` (`movie`, `episode`, `season` or `series`) with the `tmdb_id` (a
+  series' for its episodes) and the `season` and `episode` it needs, plus a
+  `title`, `year` and `path` for a file Mynou does not know.
+  `"action": "preview"` only lists the files, and `{"action": "cancel"}`
+  cancels every replacement still on its way, or those its `ids` name. An
+  excluded title is refused (HTTP 409, "Excluded: …"), and the request is
+  refused while downloads are off. `GET /api/library/replace` lists the
+  replacements, oldest first, with their `status`, `limit` at a time, with
+  `after` set to the previous page's `next`.
 </details>
 
 <details>
