@@ -197,6 +197,7 @@ impl Failure {
     }
 }
 const NETWORK_FAILED: &str = "Indexer: network request failed";
+const RESPONSE_REJECTED: &str = "Indexer: response rejected";
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
@@ -593,15 +594,26 @@ fn fetch_scoped(
             if state.last_error.is_none() {
                 state.last_error = Some("request_failed");
             }
-            // A network failure says where it failed, in codes only.
-            let detail = match state.last_failure {
-                Some(failure) if error == NETWORK_FAILED => failure.describe(),
-                _ => String::new(),
-            };
-            crate::warn!("{error} ({}){detail}", source.name);
+            let line = failure_line(error, &source.name, scope, &state);
+            crate::warn!("{line}");
         }
     }
     result
+}
+/// The log line of a failed request: which request it was and, in codes and
+/// numbers only, where a network failure failed or the status a response was
+/// rejected for.
+fn failure_line(error: &str, name: &str, scope: Scope, state: &Runtime) -> String {
+    let request = match scope {
+        Scope::Source => "",
+        Scope::Link => ", download link",
+    };
+    let detail = match (state.last_failure, state.last_status) {
+        (Some(failure), _) if error == NETWORK_FAILED => failure.describe(),
+        (_, Some(status)) if error == RESPONSE_REJECTED => format!(": HTTP {status}"),
+        _ => String::new(),
+    };
+    format!("{error} ({name}{request}){detail}")
 }
 fn source_client(source: &Source) -> Result<HttpClient> {
     source
@@ -670,6 +682,8 @@ fn fetch_before(
     state: &mut Runtime,
 ) -> Result<Response> {
     state.last_error = None;
+    // The status of this request only: none when it gets no answer.
+    state.last_status = None;
     let home = net::parse_url(&source.url)?;
     let target = net::parse_url(url)?;
     if let Err(error) = reachable(&home, &target, scope) {
@@ -792,7 +806,7 @@ fn fetch_before(
         }
         if !(200..300).contains(&response.status) {
             state.last_error = Some("response_rejected");
-            return Err("Indexer: response rejected".into());
+            return Err(RESPONSE_REJECTED.into());
         }
         return Ok(response);
     }
@@ -939,5 +953,39 @@ mod tests {
         assert!(!downloads_from(&sources, "seeding"));
         assert!(downloads_from(&sources, "downloading"));
         assert!(!downloads_from(&sources, "unknown"));
+    }
+
+    #[test]
+    fn a_failure_line_names_the_request_and_why_in_codes_only() {
+        let mut state = Runtime {
+            last_status: Some(404),
+            ..Runtime::default()
+        };
+        assert_eq!(
+            failure_line(RESPONSE_REJECTED, "fixture", Scope::Link, &state),
+            "Indexer: response rejected (fixture, download link): HTTP 404"
+        );
+        assert_eq!(
+            failure_line(RESPONSE_REJECTED, "fixture", Scope::Source, &state),
+            "Indexer: response rejected (fixture): HTTP 404"
+        );
+        state.last_status = None;
+        state.last_failure = Some(Failure {
+            phase: "headers",
+            cause: "redirect_refused",
+            after_ms: 152,
+            timeout_ms: 20_000,
+            at: 0,
+        });
+        assert_eq!(
+            failure_line(NETWORK_FAILED, "fixture", Scope::Link, &state),
+            "Indexer: network request failed (fixture, download link): \
+             headers redirect_refused after 152 ms of 20000 ms"
+        );
+        // Another refusal has no detail: an earlier failure is not its own.
+        assert_eq!(
+            failure_line("Indexer: source is busy", "fixture", Scope::Source, &state),
+            "Indexer: source is busy (fixture)"
+        );
     }
 }
