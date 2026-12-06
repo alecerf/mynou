@@ -348,7 +348,7 @@ impl Wire {
             {
                 return Ok(false);
             }
-            Err(_) => return Err("IRC: read failed or timed out".into()),
+            Err(e) => return Err(read_failure(&e)),
         }
         Ok(true)
     }
@@ -410,6 +410,15 @@ impl Write for Stream {
         }
     }
 }
+/// Why a read failed: a timeout, or the reason the connection gave, such as
+/// a TLS server's alert.
+fn read_failure(error: &std::io::Error) -> String {
+    if crate::net::timed_out(error) {
+        "IRC: read timed out".into()
+    } else {
+        format!("IRC: read failed: {error}")
+    }
+}
 fn credential(variable: &Option<String>) -> Result<Option<String>> {
     variable
         .as_ref()
@@ -432,7 +441,7 @@ fn send(stream: &mut Stream, line: &str) -> Result<()> {
         .and_then(|()| stream.write_all(b"\r\n"))
         .map_err(|_| "IRC: cannot send command".into())
 }
-fn connected(engine: &Arc<Engine>, source: &Source) -> Result<()> {
+pub(crate) fn connected(engine: &Arc<Engine>, source: &Source) -> Result<()> {
     source.protection.check(Some(&engine.source_network))?;
     if let Some(release) = &source.announcement_release {
         release.credential()?;
@@ -499,8 +508,9 @@ fn connected(engine: &Arc<Engine>, source: &Source) -> Result<()> {
     let wire = Wire::new(stream);
     let stream = DeadlineStream::from_stream(Box::new(wire.clone()), deadline);
     let mut stream = if tls {
+        // IRC has no ALPN name: an ALPN offer could route it to a web server.
         Stream::Tls(Box::new(crate::tls::TlsStream::connect_stream(
-            stream, &url.host,
+            stream, &url.host, None,
         )?))
     } else {
         Stream::Tcp(stream)
@@ -546,9 +556,7 @@ fn connected(engine: &Arc<Engine>, source: &Source) -> Result<()> {
                 last_complete + Duration::from_secs(source.idle_timeout_secs)
             };
             stream.deadline(until);
-            let n = stream
-                .read(&mut buffer)
-                .map_err(|_| "IRC: read failed or timed out")?;
+            let n = stream.read(&mut buffer).map_err(|e| read_failure(&e))?;
             if n == 0 {
                 return Ok(());
             }

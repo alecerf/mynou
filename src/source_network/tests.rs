@@ -395,7 +395,7 @@ fn irc_session(
     certificate: ClientCertificate,
 ) -> Box<dyn NetworkStream> {
     let mut stream = accept(service);
-    crate::tls::tests::serve_dialogue_with(
+    crate::tls::tests::serve_irc(
         &mut stream,
         &[
             (b"CAP LS 302\r\n", b""),
@@ -543,7 +543,7 @@ fn protected_irc_tls_waits_for_an_invitation_and_asks_again_without_breaking_rec
     let worker = thread::spawn(move || {
         let mut stream = accept(&*service);
         let invite: &[u8] = b"PRIVMSG Bot :invite fixture-pass\r\n";
-        crate::tls::tests::serve_dialogue(
+        crate::tls::tests::serve_irc(
             &mut stream,
             &[
                 (b"CAP LS 302\r\n", b""),
@@ -566,6 +566,7 @@ fn protected_irc_tls_waits_for_an_invitation_and_asks_again_without_breaking_rec
                 (invite, b":Bot!bot@fixture INVITE mynou :#announces\r\n"),
                 (b"JOIN #announces\r\n", &notice),
             ],
+            ClientCertificate::NotRequested,
         )
         .unwrap();
         go.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -649,6 +650,32 @@ fn protected_irc_tls_connects_when_the_server_asks_for_an_optional_client_certif
     worker.join().unwrap();
 }
 
+#[test]
+fn protected_irc_tls_reports_a_server_that_requires_a_client_certificate() {
+    if child(
+        "source_network::tests::protected_irc_tls_reports_a_server_that_requires_a_client_certificate",
+    ) {
+        return;
+    }
+    let pair = Pair::new();
+    let dir = Directory::new();
+    let service = listener(&pair);
+    let cfg = irc_settings(service.port());
+    let worker = thread::spawn(move || {
+        // The fixture also refuses a client that offers ALPN.
+        let mut stream = accept(&*service);
+        crate::tls::tests::serve_irc(&mut stream, &[], ClientCertificate::Required)
+    });
+    let engine = open(&dir, &pair, &cfg);
+    // The server's alert reaches the IRC log, instead of a bare read failure.
+    let source = &engine.config.irc.sources[0];
+    let error = crate::irc::client::connected(&engine, source).unwrap_err();
+    assert!(
+        error.starts_with("IRC: read failed: TLS server requires a client certificate"),
+        "{error}"
+    );
+    worker.join().unwrap().unwrap();
+}
 #[test]
 fn replaced_generation_requires_a_fresh_engine_and_ipv6_never_falls_back() {
     let pair = Pair::new();
