@@ -11,7 +11,7 @@ const TRACKER_STATES = {
   working: ['Working', 'ok'], error: ['Error', 'bad'], announcing: ['Announcing', 'accent'], waiting: ['Not contacted yet', 'warn'],
 };
 
-const pane = { id: '', topic: '', tab: 'general', transfer: null, row: null, error: '', el: null, body: null, hooks: {} };
+const pane = { id: '', topic: '', tab: 'general', transfer: null, row: null, error: '', last: '', el: null, body: null, hooks: {} };
 
 /** Seconds as "3 h 20 min", "2 d 4 h": short enough for a table cell. */
 export function shortDuration(seconds) {
@@ -146,6 +146,10 @@ function paint() {
 
 function receive({ detail }) {
   if (detail.topic !== pane.topic) return;
+  // The same reading again changes nothing: the pane keeps its focus and any text chosen in it.
+  const last = `${detail.status} ${JSON.stringify(detail.data)}`;
+  if (last === pane.last) return;
+  pane.last = last;
   if (detail.status === 200) { pane.transfer = detail.data; pane.error = ''; }
   else pane.error = /unknown/i.test(detail.data?.error ?? '') || detail.status === 404 ? 'This transfer is no longer here.' : detail.data?.error ?? 'This transfer could not be read.';
   paint();
@@ -233,6 +237,7 @@ export function hidePane() {
   pane.id = '';
   pane.topic = '';
   pane.transfer = null;
+  pane.last = '';
 }
 
 export const paneId = () => pane.id;

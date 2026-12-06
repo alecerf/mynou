@@ -90,10 +90,10 @@ const TRACKER = {
   waiting: ['Not contacted yet', 'muted'], idle: ['Idle', 'muted'], none: ['No tracker', 'muted'],
 };
 const STATES = [
-  ['all', 'All'], ['downloading', 'Downloading'], ['seeding', 'Seeding'], ['paused', 'Paused'], ['checking', 'Checking'],
+  ['all', 'All statuses'], ['downloading', 'Downloading'], ['seeding', 'Seeding'], ['paused', 'Paused'], ['checking', 'Checking'],
   ['queued', 'Queued'], ['errored', 'Errored'], ['finished', 'Finished'], ['seed_only', 'Seed only'],
 ];
-const CATEGORIES = [['', 'All'], ['movie', 'Films'], ['series', 'Series'], ['other', 'Other']];
+const CATEGORIES = [['', 'All categories'], ['movie', 'Films'], ['series', 'Series'], ['other', 'Other']];
 const CATEGORY = { movie: 'Film', series: 'Series' };
 const STATE_RANK = ['downloading', 'checking', 'queued', 'seeding', 'paused', 'finished', 'errored'];
 const VPN_STATES = {
@@ -114,26 +114,26 @@ const count = (here, swarm) => (swarm === null || swarm === undefined ? String(h
 // Each column: its width in pixels, how it sorts (a number or a text, null
 // last), whether it sorts largest first, and what its cell says.
 const COLUMNS = [
-  { key: 'name', label: 'Name', width: 320, min: 140, value: (r) => nameOf(r).toLowerCase(), text: (r) => nameOf(r) },
+  { key: 'name', label: 'Name', width: 300, min: 140, value: (r) => nameOf(r).toLowerCase(), text: (r) => nameOf(r) },
   { key: 'size', label: 'Size', width: 84, num: true, desc: true, value: (r) => Number(r.size_bytes), text: (r) => formatBytes(r.size_bytes) },
   { key: 'progress', label: 'Progress', width: 120, desc: true, kind: 'progress', value: (r) => r.progress },
-  { key: 'status', label: 'Status', width: 156, kind: 'status', value: (r) => STATE_RANK.indexOf(r.state) * 100 + Object.keys(STATUS).indexOf(r.status) },
+  { key: 'status', label: 'Status', width: 144, kind: 'status', value: (r) => STATE_RANK.indexOf(r.state) * 100 + Object.keys(STATUS).indexOf(r.status) },
   { key: 'down', label: 'Down', width: 88, num: true, desc: true, value: (r) => r.down_bps, text: (r) => speed(r.down_bps) },
   { key: 'up', label: 'Up', width: 88, num: true, desc: true, value: (r) => r.up_bps, text: (r) => speed(r.up_bps) },
   { key: 'eta', label: 'ETA', width: 84, num: true, value: (r) => r.eta_secs, text: (r) => (r.eta_secs ? shortDuration(r.eta_secs) : '') },
-  { key: 'ratio', label: 'Ratio', width: 66, num: true, desc: true, value: (r) => r.ratio, text: (r) => (r.ratio === null ? '–' : Number(r.ratio).toFixed(2)) },
+  { key: 'ratio', label: 'Ratio', width: 72, num: true, desc: true, value: (r) => r.ratio, text: (r) => (r.ratio === null ? '–' : Number(r.ratio).toFixed(2)) },
   { key: 'uploaded', label: 'Uploaded', width: 92, num: true, desc: true, value: (r) => Number(r.uploaded_bytes), text: (r) => formatBytes(r.uploaded_bytes) },
   { key: 'downloaded', label: 'Downloaded', width: 104, num: true, desc: true, value: (r) => Number(r.downloaded_bytes), text: (r) => formatBytes(r.downloaded_bytes) },
   { key: 'seeds', label: 'Seeds', width: 80, num: true, desc: true, value: (r) => r.seeds * 1e7 + Math.min(Number(r.swarm_seeds) || 0, 9999999), text: (r) => count(r.seeds, r.swarm_seeds) },
   { key: 'peers', label: 'Peers', width: 80, num: true, desc: true, value: (r) => r.peers * 1e7 + Math.min(Number(r.swarm_peers) || 0, 9999999), text: (r) => count(r.peers, r.swarm_peers) },
-  { key: 'tracker_status', label: 'Tracker status', width: 136, kind: 'tracker', value: (r) => Object.keys(TRACKER).indexOf(r.tracker_status) },
-  { key: 'tracker', label: 'Tracker', width: 150, value: (r) => r.tracker, text: (r) => r.tracker ?? '–' },
-  { key: 'added', label: 'Added', width: 136, num: true, desc: true, value: (r) => r.added_at, text: (r) => shortDate(r.added_at) },
+  { key: 'tracker_status', label: 'Tracker status', width: 124, kind: 'tracker', value: (r) => Object.keys(TRACKER).indexOf(r.tracker_status) },
+  { key: 'tracker', label: 'Tracker', width: 140, value: (r) => r.tracker, text: (r) => r.tracker ?? '–' },
+  { key: 'added', label: 'Added', width: 128, num: true, desc: true, value: (r) => r.added_at, text: (r) => shortDate(r.added_at) },
   { key: 'category', label: 'Category', width: 84, value: (r) => r.category, text: (r) => CATEGORY[r.category] ?? '–' },
   { key: 'folder', label: 'Save folder', width: 220, value: (r) => r.folder, text: (r) => r.folder },
 ];
 const BY_KEY = new Map(COLUMNS.map((column) => [column.key, column]));
-const DEFAULT_COLUMNS = ['name', 'size', 'progress', 'status', 'down', 'up', 'eta', 'ratio', 'uploaded', 'seeds', 'peers', 'tracker_status', 'tracker', 'added'];
+const DEFAULT_COLUMNS = ['name', 'size', 'progress', 'status', 'down', 'up', 'eta', 'ratio', 'seeds', 'peers', 'tracker_status', 'tracker', 'added'];
 const SORTS = [['added', true, 'Newest first'], ['name', false, 'Name'], ['size', true, 'Largest first'], ['progress', false, 'Least done first'],
   ['down', true, 'Fastest download'], ['up', true, 'Fastest upload'], ['ratio', true, 'Highest ratio'], ['uploaded', true, 'Most uploaded'],
   ['status', false, 'Status'], ['tracker_status', false, 'Tracker status']];
@@ -458,7 +458,7 @@ function paintStatus() {
     .filter((key) => states[key]).map((key) => `${Number(states[key]).toLocaleString()} ${key}`);
   // The service lists 10,000 transfers at most, and says so.
   if (totals?.truncated) parts.push(`only the first ${rows.size.toLocaleString()} listed`);
-  item('states', totals ? parts.join(' · ') || 'No transfer' : '', states.errored ? 'bad' : '');
+  item('states', totals ? parts.join(' · ') || 'No transfer' : '');
   item('free', totals?.free_bytes ? `${formatBytes(totals.free_bytes)} free` : '');
   const status = data.get('status')?.data;
   const vpn = status?.vpn;
