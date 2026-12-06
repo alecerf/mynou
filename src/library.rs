@@ -20,14 +20,14 @@ use crate::{
 pub(crate) use check::Check;
 pub use groups::GroupRequest;
 pub(crate) use replace::Replacements;
-pub use titles::TitleQuery;
-pub(crate) use titles::Titles;
 use std::{
     fs,
     path::{Component, Path},
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
+pub use titles::TitleQuery;
+pub(crate) use titles::Titles;
 
 pub(crate) fn import_exists(job: &Job) -> bool {
     !job.imports.is_empty() && job.imports.iter().all(|file| regular_file(Path::new(file)))

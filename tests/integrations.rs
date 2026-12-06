@@ -968,7 +968,10 @@ fn catalog_art_reads_a_title_once_then_serves_its_poster_and_backdrop() {
                 );
                 ("application/json", text.into())
             } else if path.starts_with("/3/tv/900002") {
-                ("application/json", br#"{"id":900002,"name":"Fixture Bare"}"#.to_vec())
+                (
+                    "application/json",
+                    br#"{"id":900002,"name":"Fixture Bare"}"#.to_vec(),
+                )
             } else if path.ends_with("/front.jpg") {
                 ("image/jpeg", vec![0xff, 0xd8, 0xff, 0xe0, 1])
             } else if path.ends_with("/wide.png") {

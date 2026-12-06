@@ -1101,8 +1101,7 @@ pub(crate) fn route(
             let v = control_body(
                 body,
                 &[
-                    "action", "kind", "tmdb_id", "titles", "profile", "import", "apply",
-                    "plan_id",
+                    "action", "kind", "tmdb_id", "titles", "profile", "import", "apply", "plan_id",
                 ],
                 false,
             )?;

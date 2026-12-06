@@ -36,7 +36,9 @@ const MAX_MEDIA_FILES: usize = 8;
 
 const KINDS: [&str; 3] = ["movie", "series", "file"];
 const SORTS: [&str; 6] = ["title", "year", "added", "imported", "size", "quality"];
-const STATES: [&str; 6] = ["complete", "missing", "upgrade", "damaged", "excluded", "busy"];
+const STATES: [&str; 6] = [
+    "complete", "missing", "upgrade", "damaged", "excluded", "busy",
+];
 const RESOLUTIONS: [&str; 5] = ["2160", "1080", "720", "sd", "unknown"];
 
 /// What a page of titles holds: a kind, a text, filters, an order and a
@@ -907,8 +909,11 @@ impl Engine {
     ) -> Vec<(String, (u32, u32))> {
         row.versions.sort_by(|a, b| {
             let (a, b) = (&a.job, &b.job);
-            (a.request.season, a.request.episode, b.created_at)
-                .cmp(&(b.request.season, b.request.episode, a.created_at))
+            (a.request.season, a.request.episode, b.created_at).cmp(&(
+                b.request.season,
+                b.request.episode,
+                a.created_at,
+            ))
         });
         row.size = row.versions.iter().map(|version| version.facts.size).sum();
         row.imported_at = row
