@@ -8,7 +8,9 @@
 # ~/.local/bin. Nothing is installed unless the release's SHA256SUMS carries a
 # valid signature by the release key below and lists the executable's
 # checksum. Running it again upgrades in place. It needs no sudo, and writes
-# only to a temporary directory and the installation directory.
+# only to a temporary directory and the installation directory. The executable
+# is installed as released, with its code signature, by which macOS recognizes
+# Mynou across versions and keeps the disk and folder access given to it.
 set -eu
 
 REPO=https://github.com/alecerf/mynou
