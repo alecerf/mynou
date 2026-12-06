@@ -320,13 +320,7 @@ mod tests {
         let encoded = encode(&records);
         assert_eq!(decode(&encoded), Some(records));
         assert!(!encoded.windows(7).any(|part| part == b"example"));
-        for damaged in [
-            &b""[..],
-            b"le",
-            b"d1:tde1:vi2ee",
-            b"d1:tdee",
-            &encoded[1..],
-        ] {
+        for damaged in [&b""[..], b"le", b"d1:tde1:vi2ee", b"d1:tdee", &encoded[1..]] {
             assert_eq!(decode(damaged), None, "{damaged:?}");
         }
     }
