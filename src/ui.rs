@@ -52,6 +52,7 @@ const MODULES: &[(&str, &str)] = modules![
     "link",
     "logs",
     "motion",
+    "pane",
     "quality",
     "releases",
     "requests",
