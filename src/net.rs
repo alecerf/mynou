@@ -820,11 +820,7 @@ const CAUSES: &[(&str, &str)] = &[
     ("network error", "network"),
 ];
 
-fn code_in(
-    message: &str,
-    table: &[(&str, &'static str)],
-    otherwise: &'static str,
-) -> &'static str {
+fn code_in(message: &str, table: &[(&str, &'static str)], otherwise: &'static str) -> &'static str {
     table
         .iter()
         .find(|(needle, _)| message.contains(needle))
