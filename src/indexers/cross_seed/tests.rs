@@ -1,5 +1,5 @@
 //! Discovery matching, mapping, requests and storage.
-use super::{Numbered, Run, map_files, normalize, numbered, season_query, store};
+use super::{Numbered, Run, map_every_file, map_files, normalize, numbered, season_query, store};
 use crate::{
     json::{self, Value},
     torrent::{CandidateLayout, ReuseSource},
@@ -114,6 +114,35 @@ fn missing_small_files_are_downloaded_within_the_bound_but_never_video() {
         map_files(&src, &layout(&[("Other/a.nfo", 5)]), 100),
         Err("layout_mismatch")
     );
+}
+
+#[test]
+fn a_source_that_never_downloads_lends_only_candidates_it_holds_whole() {
+    let src = source(&[
+        ("Show/a.mkv", 10),
+        ("Show/a.nfo", 5),
+        ("Show/empty-file.txt", 0),
+    ]);
+    // Every file is here, renamed and reordered: nothing to download.
+    let whole = layout(&[
+        ("Other/a.nfo", 5),
+        ("Other/a.mkv", 10),
+        ("Other/empty-file.txt", 0),
+    ]);
+    assert_eq!(
+        map_every_file(&src, &whole),
+        Ok(vec![Some(3), Some(1), Some(5)])
+    );
+    // A missing extra is refused, however small, even empty.
+    let bare = source(&[("Show/a.mkv", 10)]);
+    for missing in [("Other/b.srt", 1), ("Other/empty.txt", 0)] {
+        let candidate = layout(&[("Other/a.mkv", 10), missing]);
+        assert_eq!(map_every_file(&bare, &candidate), Err("downloads_off"));
+        assert!(map_files(&bare, &candidate, 1).is_ok());
+    }
+    // Other refusals keep their reason.
+    let video = layout(&[("Other/a.mkv", 10), ("Other/b.mkv", 1)]);
+    assert_eq!(map_every_file(&bare, &video), Err("layout_mismatch"));
 }
 
 #[test]

@@ -24,6 +24,11 @@ const HOLD: &[u8] = b"hold\n";
 const UNTIL_COMPLETE: &[u8] = b"complete\n";
 /// Why a transfer with missing pieces does not download them.
 const WAITING: &str = "Some pieces are missing; they download once downloads are on";
+/// The state file that keeps a torrent added to a folder seeding only.
+const SEED_ONLY: &str = "seedonly";
+/// Why a torrent added to seed only does not download its missing pieces.
+pub(super) const SEED_ONLY_MISSING: &str =
+    "Some pieces are missing; this torrent only seeds, so they never download";
 
 /// Where a transfer's files are and what is known of them.
 #[derive(Default)]
@@ -37,6 +42,9 @@ pub(super) struct State {
     /// Held only until checked: a complete torrent then seeds, and one with
     /// a missing piece stays paused, so it never downloads or writes.
     pub until_complete: bool,
+    /// Added to seed only what is already here: its missing pieces never
+    /// download, even once it is resumed or checked again.
+    pub seed_only: bool,
     /// Its pieces are known from a check, or a checkpoint that still matches.
     pub checked: bool,
     /// A check runs now.
@@ -327,7 +335,12 @@ pub(super) fn restore(config: &DownloadConfig, job: &mut Job, saved: &DownloadSt
     if job.check.folder.is_some() {
         job.needs_rehash = false;
         match point.filter(Checkpoint::finished) {
-            Some(point) => apply(job, &meta, &base, &point),
+            Some(point) => {
+                apply(job, &meta, &base, &point);
+                if !job.status.ready && job.check.seed_only {
+                    job.status.message = SEED_ONLY_MISSING.into();
+                }
+            }
             None => {
                 job.status.ready = false;
                 job.status.selected_ready = false;
@@ -358,10 +371,17 @@ pub(super) fn restore(config: &DownloadConfig, job: &mut Job, saved: &DownloadSt
     }
 }
 
+/// Whether the transfer may download its missing pieces: in a client that
+/// downloads, unless it was added to seed only.
+pub(super) fn fetches(job: &Job, fetch: bool) -> bool {
+    fetch && !job.check.seed_only
+}
+
 /// Whether the transfer's next run is a check: a torrent added to a folder
 /// until its pieces are known, and, in a client that does not download, a
 /// complete transfer whose checkpoint no longer matches its files.
 pub(super) fn due(job: &Job, fetch: bool) -> bool {
+    let fetch = fetches(job, fetch);
     job.meta.is_some()
         && job.cross_seed.is_none()
         && (job.check.held
@@ -494,8 +514,10 @@ fn finish(
     }
     apply(job, meta, base, point);
     if !job.status.ready {
-        job.status.message = if policy.mode.fetch {
+        job.status.message = if fetches(job, policy.mode.fetch) {
             "Files checked; downloading the missing pieces"
+        } else if job.check.seed_only {
+            SEED_ONLY_MISSING
         } else {
             WAITING
         }
@@ -601,7 +623,17 @@ pub(super) fn held(config: &DownloadConfig, id: &str) -> Result<Option<bool>> {
     Ok(Some(marker == UNTIL_COMPLETE))
 }
 
-/// Lets a transfer added paused run as any other.
+/// Whether a torrent was added to seed only what is already here.
+pub(super) fn seed_only(config: &DownloadConfig, id: &str) -> Result<bool> {
+    match fs::symlink_metadata(config.state_dir.join(format!("{id}.{SEED_ONLY}"))) {
+        Ok(metadata) => private_state_file(&metadata).map(|()| true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("Could not inspect the transfer state".into()),
+    }
+}
+
+/// Lets a transfer added paused run as any other. One added to seed only
+/// still never downloads.
 pub(super) fn release(config: &DownloadConfig, job: &mut Job) -> Result<()> {
     if !job.check.held {
         return Ok(());
@@ -630,14 +662,21 @@ impl Client {
     /// deletes its files, and never writes into a file that has other hard
     /// links. The torrent waits in the queue: this returns before its check.
     pub fn add(&self, metadata: &[u8], folder: &str, paused: bool) -> Result<DownloadStatus> {
-        self.add_held(metadata, folder, paused.then_some(HOLD))
+        self.add_held(metadata, folder, paused.then_some(HOLD), false)
     }
 
     /// Adds a torrent as [`Client::add`] does, to seed only if its check
     /// finds every piece. Until then it announces nothing and meets no peer;
     /// with a missing piece it stays paused, so it never downloads or writes.
-    pub fn add_if_complete(&self, metadata: &[u8], folder: &str) -> Result<DownloadStatus> {
-        self.add_held(metadata, folder, Some(UNTIL_COMPLETE))
+    /// `seed_only` keeps it so for good: its missing pieces never download,
+    /// even once it is resumed or checked again.
+    pub fn add_if_complete(
+        &self,
+        metadata: &[u8],
+        folder: &str,
+        seed_only: bool,
+    ) -> Result<DownloadStatus> {
+        self.add_held(metadata, folder, Some(UNTIL_COMPLETE), seed_only)
     }
 
     fn add_held(
@@ -645,6 +684,7 @@ impl Client {
         metadata: &[u8],
         folder: &str,
         hold: Option<&[u8]>,
+        seed_only: bool,
     ) -> Result<DownloadStatus> {
         let meta = Meta::parse(metadata)?;
         let v1 = meta
@@ -692,6 +732,17 @@ impl Client {
         atomic_write(&state("folder"), text.as_bytes())?;
         if let Some(hold) = hold {
             atomic_write(&state("hold"), hold)?;
+        }
+        // Written before the transfer is listed, so it never runs without it;
+        // one left by an earlier transfer of this torrent is not kept.
+        if seed_only {
+            atomic_write(&state(SEED_ONLY), b"seed only\n")?;
+        } else {
+            match fs::remove_file(state(SEED_ONLY)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err("Could not reset the transfer state".into()),
+            }
         }
         // Built from its state files, as when it is loaded again; the manager
         // loads it from the queue when the working set has room.

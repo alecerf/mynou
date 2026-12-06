@@ -344,17 +344,21 @@ impl Source {
 
 impl Engine {
     /// Queue an unverified candidate from the configured sender and channel.
+    /// A lookup indexer kept for seeding and cross-seeding only is not
+    /// searched: its candidate is ignored.
     pub(crate) fn irc_queue_candidate(
         &self,
         source: &Source,
         candidate: Candidate,
     ) -> Result<Value> {
         let _publication = self.source_publication(source.protection)?;
-        let queued = lock(&self.irc_lookup)?.push(&source.id, candidate.clone());
+        let ignored = !source.looks_up_from(&self.config.sources);
+        let queued = !ignored && lock(&self.irc_lookup)?.push(&source.id, candidate.clone());
         let mut v = Value::object();
         v.insert("source_id", source.id.clone());
         v.insert("candidate", candidate.to_json());
         v.insert("queued", queued);
+        v.insert("ignored", ignored);
         v.insert("identity_verified", false);
         v.insert("acquisition_started", false);
         Ok(v)
@@ -373,6 +377,11 @@ impl Engine {
             .as_ref()
             .ok_or("IRC: source has no announcement lookup")?;
         report.insert("candidate", p.candidate.to_json());
+        if !source.looks_up_from(&self.config.sources) {
+            report.insert("outcome", "downloads_off");
+            report.insert("retrying", false);
+            return Ok(report);
+        }
         let resolved = resolve(&self.config, lookup, &p.candidate, Instant::now() + BUDGET);
         let mut queue = lock(&self.irc_lookup)?;
         match resolved {
@@ -467,11 +476,12 @@ impl Engine {
         if refreshed(&path).map_err(|_| unavailable())? {
             return Ok(text);
         }
+        // An indexer kept for seeding and cross-seeding only gives nothing new.
         let source = self
             .config
             .sources
             .iter()
-            .find(|s| s.options.id.as_deref() == Some(&lookup.indexer))
+            .find(|s| s.options.id.as_deref() == Some(&lookup.indexer) && s.options.downloads)
             .ok_or_else(unavailable)?;
         let entries = crate::integrations::details_before(
             source,

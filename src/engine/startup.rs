@@ -217,6 +217,25 @@ impl Engine {
                 if !source.options.watched() {
                     feeds.suspend(&crate::indexers::feed::source_id(source))?;
                 }
+                // Harmless, but most likely not what was meant.
+                if !source.options.downloads && !source.options.cross_seed.enabled {
+                    crate::warn!(
+                        "Indexer {}: downloads and cross-seed discovery are both off, so it only keeps seeding",
+                        source.name
+                    );
+                }
+            }
+            let indexers = &self.config.sources;
+            let downloads = |indexer: &str| crate::indexers::downloads_from(indexers, indexer);
+            for source in &self.config.irc.sources {
+                let release = source.announcement_release.as_ref();
+                let released = release.is_some_and(|release| !downloads(&release.indexer));
+                if source.enabled && (released || !source.looks_up_from(indexers)) {
+                    crate::warn!(
+                        "IRC {}: its indexer does not download, so its announcements are ignored",
+                        source.id
+                    );
+                }
             }
         }
         drop(feeds);
