@@ -212,6 +212,31 @@ Gatekeeper enabled.
 </details>
 
 <details>
+<summary><strong>macOS asks whether Mynou may access a disk or a folder</strong></summary>
+
+macOS asks the first time Mynou opens files on an external or network disk,
+or in a protected folder such as Documents, and Mynou waits for your answer.
+For the service, macOS asks about Mynou itself; for `mynou serve` in a
+terminal, about the terminal app. Change your answer in **System Settings →
+Privacy & Security → Files & Folders**.
+
+macOS keeps that permission across updates. Releases are signed with Mynou's
+own code-signing identity, a self-signed certificate, and macOS recognizes
+each new version by it. It is not an Apple Developer ID, so Gatekeeper does
+not trust it more; it only tells macOS that the update is the same Mynou.
+`codesign -d -r- ~/.local/bin/mynou` shows it:
+
+```text
+designated => identifier "org.mynou.mynou" and certificate leaf = H"7ee5d5b53e3aefc1e65d52b3380220f353feb06f"
+```
+
+The first update to a signed release asks one last time, because macOS
+remembered earlier versions by their exact code: allow it again, and later
+updates keep it. A Mynou you build yourself is not signed with this identity,
+so macOS asks again for each new build.
+</details>
+
+<details>
 <summary><strong><code>command not found: mynou</code></strong></summary>
 
 `~/.local/bin` is not on your `PATH`. Add this line to `~/.zshrc`, then open a
@@ -583,7 +608,8 @@ Mynou updates itself, like Plex, unless you turn off **Update Mynou
 automatically** in **Settings → Library**. It checks for a new release once a
 day and installs it once no request is in progress, after backing up its
 storage. If the new version cannot start, Mynou goes back to the previous
-version and data. `mynou update` installs one now, the same way. For your own
+version and data. `mynou update` installs one now, the same way. Updates
+keep the access to disks and folders you gave Mynou in macOS. For your own
 backups, stop the service and copy the data directory (its `state/` and
 `downloads/` folders, which also hold your settings) and your library.
 </details>
