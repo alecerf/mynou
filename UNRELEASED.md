@@ -13,3 +13,7 @@ When a tracker refused an announcement, Mynou asked it again every 30 seconds, f
 ## Fixed: Mynou keeps its peer ID across restarts
 
 Mynou picked a new peer ID at each start and did not tell trackers it was leaving, so after a restart a private tracker listed it twice for each torrent until the old entry timed out. Some trackers refuse an account seen from too many places at once, so a few restarts could get every torrent on such a tracker refused. The random part of the peer ID is now kept in the transfer state folder, and a restarted Mynou announces as the same peer.
+
+## Fixed: Download links on another host of an indexer's site are fetched
+
+Some indexers link their downloads to another host of the same site, such as a Torznab API on `api.example` whose items link to `www.example/download/...`. Mynou refused every such `.torrent` download with "Indexer: request origin changed", logged about every 80 seconds while cross-seed discovery ran. Cross-seed discovery and IRC announce lookups now fetch these links. The source's credentials (authentication headers, cookies and its login) still go only to the exact origin of its URL, never to another host, even on the same domain: such links carry their own key. A link that would go from HTTPS to plain HTTP is still refused. A request the source builds itself never leaves its origin. When a request is refused for its origin, the message names both hosts and nothing else, and the indexer's status shows `origin_rejected`.

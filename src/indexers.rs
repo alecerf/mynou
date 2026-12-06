@@ -431,11 +431,44 @@ fn base64(bytes: &[u8]) -> String {
     }
     out
 }
+/// Where a request may go and what it may carry.
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    /// An address built from the source URL: its origin only.
+    Source,
+    /// A download link the source published: any origin. The source's
+    /// credentials still go to its own origin only.
+    Link,
+}
+
+/// One request to the source's own origin, with its credentials.
 pub(crate) fn fetch(
     source: &Source,
     url: &str,
     accept: &str,
     deadline: Instant,
+) -> Result<Response> {
+    fetch_scoped(source, url, accept, deadline, Scope::Source)
+}
+
+/// One download from a link the source published. A link on another origin,
+/// such as another host of the same site, is fetched without the source's
+/// authentication headers or cookies: such links carry their own key.
+pub(crate) fn fetch_link(
+    source: &Source,
+    url: &str,
+    accept: &str,
+    deadline: Instant,
+) -> Result<Response> {
+    fetch_scoped(source, url, accept, deadline, Scope::Link)
+}
+
+fn fetch_scoped(
+    source: &Source,
+    url: &str,
+    accept: &str,
+    deadline: Instant,
+    scope: Scope,
 ) -> Result<Response> {
     source
         .options
@@ -478,7 +511,7 @@ pub(crate) fn fetch(
         state.session = None;
     }
     let mut result = if generation == source.options.generation.load(Ordering::Acquire) {
-        fetch_before(source, url, accept, deadline, &mut state)
+        fetch_before(source, url, accept, deadline, scope, &mut state)
     } else {
         Err("Indexer: source policy changed during the request".into())
     };
@@ -529,21 +562,67 @@ fn source_client(source: &Source) -> Result<HttpClient> {
         },
     )
 }
+/// How the refusal of a download link to plain HTTP starts.
+pub(crate) const LINK_REFUSED: &str = "Indexer: download link";
+
+/// A host as an error may name it: never a path, a query or user information.
+fn host_name(url: &net::Url) -> String {
+    let default = if url.scheme == "https" { 443 } else { 80 };
+    if url.port == default {
+        url.host.clone()
+    } else {
+        format!("{} port {}", url.host, url.port)
+    }
+}
+
+/// Whether a request to `target` may go out, and the refusal when it may not.
+/// Credentials go only to the exact origin of the source: not to a parent or
+/// sibling host either, since telling a site's hosts from a shared domain's
+/// would need the public suffix list. Browsers drop credentials the same way
+/// when a request leaves its origin.
+fn reachable(home: &net::Url, target: &net::Url, scope: Scope) -> Result<()> {
+    if target.origin() == home.origin() {
+        return Ok(());
+    }
+    let (from, to) = (host_name(home), host_name(target));
+    if scope == Scope::Source {
+        let moved = if from == to {
+            format!("Indexer: request scheme changed on {to}")
+        } else {
+            format!("Indexer: request origin changed from {from} to {to}")
+        };
+        return Err(moved);
+    }
+    // A link may carry its own key: it never leaves HTTPS for plain HTTP.
+    if home.scheme == "https" && target.scheme != "https" {
+        return Err(format!(
+            "{LINK_REFUSED} on {to} uses HTTP while {from} uses HTTPS"
+        ));
+    }
+    Ok(())
+}
+
 fn fetch_before(
     source: &Source,
     url: &str,
     accept: &str,
     deadline: Instant,
+    scope: Scope,
     state: &mut Runtime,
 ) -> Result<Response> {
     state.last_error = None;
-    let origin = net::parse_url(&source.url)?.origin();
-    if net::parse_url(url)?.origin() != origin {
-        return Err("Indexer: request origin changed".into());
+    let home = net::parse_url(&source.url)?;
+    let target = net::parse_url(url)?;
+    if let Err(error) = reachable(&home, &target, scope) {
+        state.last_error = Some("origin_rejected");
+        return Err(error);
     }
+    // Elsewhere, no credential: the request goes out as an anonymous one.
+    let own = target.origin() == home.origin();
     for attempt in 0..2 {
         let mut headers = vec![("Accept".into(), accept.into())];
         match &source.options.authentication {
+            _ if !own => {}
             Authentication::None => {}
             Authentication::Bearer { token_env } => {
                 let value = secret(token_env)?;
@@ -611,14 +690,17 @@ fn fetch_before(
             })?;
         remaining(deadline)?;
         state.last_status = Some(response.status);
+        // A link elsewhere was sent without credentials: its 401 says
+        // nothing about the source's, so it is a plain rejection below.
         if response.status == 401
+            && own
             && attempt == 0
             && matches!(source.options.authentication, Authentication::Form(_))
         {
             state.session = None;
             continue;
         }
-        if response.status == 401 {
+        if response.status == 401 && own {
             state.session = None;
             state.last_error = Some("authentication_rejected");
             return Err("Indexer: authentication rejected".into());
