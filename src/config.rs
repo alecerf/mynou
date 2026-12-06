@@ -1,7 +1,7 @@
 use crate::{
     Result,
     json::Value,
-    torrent::{DownloadConfig, TransferPolicy},
+    torrent::{ClientIdentity, DownloadConfig, TransferPolicy},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -222,6 +222,9 @@ pub struct Config {
     pub downloads: DownloadConfig,
     pub download_policy: TransferPolicy,
     pub downloads_enabled: bool,
+    /// Identities shown to chosen trackers instead of Mynou's own; none by
+    /// default.
+    pub client_identities: Vec<ClientIdentity>,
     /// Bytes of missing small files (never video) a cross-seed may download.
     pub cross_seed_missing_bytes: u64,
     pub cross_seed_folders: CrossSeedFolders,
@@ -339,6 +342,7 @@ pub fn default_json() -> Value {
                 ("cross_seed_scan_interval_secs", Value::Null),
                 ("min_free_bytes", n(MIN_FREE_BYTES)),
                 ("check_limit_bps", n(0)),
+                ("client_identities", Value::Array(Vec::new())),
             ]),
         ),
         (
@@ -900,6 +904,7 @@ pub fn from_json(v: &Value, base: &Path) -> Result<Config> {
         cross_seed_folders,
         download_policy: download_policy(d)?,
         downloads_enabled: boolean(d, "enabled", true)?,
+        client_identities: ClientIdentity::list_from_json(d.get("client_identities"))?,
         cross_seed_missing_bytes: number(
             d,
             "cross_seed_missing_bytes",

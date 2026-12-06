@@ -73,6 +73,8 @@ impl TrackerEvent {
 pub struct TrackerRequest<'a> {
     pub hash: &'a [u8; 20],
     pub peer_id: &'a [u8; 20],
+    /// The `User-Agent` of an HTTP announce; `None` sends Mynou's own.
+    pub user_agent: Option<&'a str>,
     pub port: u16,
     pub left: u64,
     pub uploaded: u64,
@@ -360,7 +362,7 @@ fn announce_before(
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("Unsupported tracker protocol".into());
     }
-    let response = network
+    let mut client = network
         .http()
         .with_timeout(
             deadline
@@ -369,8 +371,11 @@ fn announce_before(
                 .ok_or("Tracker deadline exceeded")?
                 .min(Duration::from_secs(5)),
         )
-        .with_max_body(1024 * 1024)
-        .get(&query_url(url, request))?;
+        .with_max_body(1024 * 1024);
+    if let Some(agent) = request.user_agent {
+        client = client.with_user_agent(agent);
+    }
+    let response = client.get(&query_url(url, request))?;
     if response.status != 200 {
         // Some trackers explain a refusal in a bencoded body, as for a 200.
         let body = crate::bencode::parse(&response.body).ok();
@@ -1067,6 +1072,7 @@ mod tests {
         TrackerRequest {
             hash: &[7; 20],
             peer_id: &[9; 20],
+            user_agent: None,
             port: 6882,
             left: 23,
             downloaded: 17,
@@ -1841,6 +1847,7 @@ mod tests {
                 &TrackerRequest {
                     hash: &[7; 20],
                     peer_id: &[9; 20],
+                    user_agent: None,
                     port: 6882,
                     left: 54321,
                     uploaded: 9876,
@@ -1902,6 +1909,7 @@ mod tests {
                 &TrackerRequest {
                     hash: &[7; 20],
                     peer_id: &[9; 20],
+                    user_agent: None,
                     port: 6882,
                     left: 54321,
                     uploaded: 9876,
@@ -1956,6 +1964,7 @@ mod tests {
                 &TrackerRequest {
                     hash: &hash,
                     peer_id: &id,
+                    user_agent: None,
                     port: 6882,
                     left: 23,
                     downloaded: 17,

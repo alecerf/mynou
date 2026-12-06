@@ -802,7 +802,7 @@ const FETCH_STALL: Duration = Duration::from_secs(600);
 /// only those, before the cross-seed seeds.
 pub(super) fn verify(
     (config, jobs, stop, id): (&DownloadConfig, &Jobs, &AtomicBool, &str),
-    peer_id: &[u8; 20],
+    identity: &super::identity::Identity,
     policy: &PolicyRuntime,
 ) -> Result<()> {
     let (reuse, meta, counters) = {
@@ -859,7 +859,7 @@ pub(super) fn verify(
     if !missing.is_empty() {
         fetch_missing(
             (config, jobs, stop, id),
-            (peer_id, policy),
+            (identity, policy),
             &reuse,
             &meta,
             missing,
@@ -938,7 +938,7 @@ pub(super) fn verify(
 /// is verified before anything is written.
 fn fetch_missing(
     (config, jobs, stop, id): (&DownloadConfig, &Jobs, &AtomicBool, &str),
-    (peer_id, policy): (&[u8; 20], &PolicyRuntime),
+    (identity, policy): (&super::identity::Identity, &PolicyRuntime),
     reuse: &CrossSeed,
     meta: &Meta,
     mut missing: Vec<usize>,
@@ -1001,11 +1001,12 @@ fn fetch_missing(
             let Ok(mut peer) = wire::Peer::connect_cancellable(
                 address,
                 &hash,
-                peer_id,
+                &identity.peer_id,
                 wire::PeerSettings {
                     meta: Some(meta),
                     port: config.listen_port,
                     pex: false,
+                    client_name: &identity.client_name,
                     v2_wire: false,
                     counters: counters.clone(),
                     download_gate: policy.download.clone(),
@@ -1362,20 +1363,23 @@ mod tests {
             upload: Arc::new(RateGate::default()),
             network: super::super::transport::direct(),
             mode: ClientMode::default(),
+            identities: super::super::identity::Identities::new(&[], &[0; 12]),
         };
         let old = job.cancel.clone();
         let jobs: Jobs = Arc::new(Mutex::new(BTreeMap::from([(id.clone(), job)])));
         assert!(select_announce(&config, &jobs, &mut None).is_none());
         // Even an uncancelled old verifier must not publish into a replacement generation.
         jobs.lock().unwrap().get_mut(&id).unwrap().cancel = Arc::new(AtomicBool::new(false));
-        assert!(verify((&config, &jobs, &old, &id), &[0; 20], &policy).is_err());
+        let identity = policy.identities.own();
+        assert!(verify((&config, &jobs, &old, &id), identity, &policy).is_err());
         assert!(!jobs.lock().unwrap()[&id].status.ready);
         let current = jobs.lock().unwrap()[&id].cancel.clone();
-        verify((&config, &jobs, &current, &id), &[0; 20], &policy).unwrap();
+        verify((&config, &jobs, &current, &id), identity, &policy).unwrap();
         assert!(select_seed_dht(&config, &jobs, &mut None).is_none());
         let task = select_announce(&config, &jobs, &mut None).unwrap();
         retire_proof(jobs.lock().unwrap().get_mut(&id).unwrap());
-        announce(&super::super::transport::Direct, task, 6881, [0; 20], &jobs);
+        let network = &super::super::transport::Direct;
+        announce(network, task, 6881, &policy.identities, &jobs);
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock

@@ -230,6 +230,8 @@ pub struct HttpClient {
     redirects: usize,
     environment_proxy: bool,
     connector: Option<Arc<dyn HttpConnector>>,
+    /// Replaces Mynou's own `User-Agent`.
+    user_agent: Option<String>,
 }
 
 impl std::fmt::Debug for HttpClient {
@@ -240,6 +242,7 @@ impl std::fmt::Debug for HttpClient {
             .field("redirects", &self.redirects)
             .field("environment_proxy", &self.environment_proxy)
             .field("custom_connector", &self.connector.is_some())
+            .field("user_agent", &self.user_agent)
             .finish()
     }
 }
@@ -258,6 +261,7 @@ impl HttpClient {
             redirects: 5,
             environment_proxy: true,
             connector: None,
+            user_agent: None,
         }
     }
 
@@ -268,6 +272,12 @@ impl HttpClient {
 
     pub fn with_max_body(mut self, max_body: usize) -> Self {
         self.max_body = max_body;
+        self
+    }
+
+    /// Sends `agent` as the `User-Agent` instead of Mynou's own name.
+    pub fn with_user_agent(mut self, agent: &str) -> Self {
+        self.user_agent = Some(agent.to_owned());
         self
     }
 
@@ -311,6 +321,9 @@ impl HttpClient {
         }
         if headers.len() > 256 {
             return Err("Too many HTTP request headers".into());
+        }
+        if let Some(agent) = &self.user_agent {
+            validate_header("User-Agent", agent)?;
         }
         let mut header_size = 0usize;
         for (name, value) in headers {
@@ -479,10 +492,11 @@ impl HttpClient {
         } else {
             url.path.clone()
         };
+        let mynou = concat!("Mynou/", env!("CARGO_PKG_VERSION"));
         let mut head = format!(
-            "{method} {} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nUser-Agent: Mynou/{}\r\nContent-Length: {}\r\n",
+            "{method} {} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nUser-Agent: {}\r\nContent-Length: {}\r\n",
             target,
-            env!("CARGO_PKG_VERSION"),
+            self.user_agent.as_deref().unwrap_or(mynou),
             body.len()
         );
         if !headers

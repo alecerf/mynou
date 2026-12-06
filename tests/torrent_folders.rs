@@ -139,7 +139,7 @@ fn open(config: DownloadConfig, fetch: bool) -> Client {
         transport::direct(),
         ClientMode {
             fetch,
-            check_limit_bps: 0,
+            ..ClientMode::default()
         },
     )
     .unwrap()

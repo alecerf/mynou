@@ -272,7 +272,8 @@ struct PeerTask {
     ticket: u64,
     address: SocketAddr,
     hash: [u8; 20],
-    peer_id: [u8; 20],
+    /// What the transfer shows its peers.
+    identity: Arc<super::identity::Identity>,
     port: u16,
     pex: bool,
     v2_wire: bool,
@@ -422,6 +423,7 @@ fn peer_worker(mut task: PeerTask) {
             meta: Some(&task.meta),
             port: task.port,
             pex: task.pex,
+            client_name: &task.identity.client_name,
             v2_wire: task.v2_wire,
             counters: task.counters.clone(),
             download_gate: task.download_gate.clone(),
@@ -429,12 +431,13 @@ fn peer_worker(mut task: PeerTask) {
             network: &*task.network,
             serving: task.serving.clone(),
         };
+        let id = &task.identity.peer_id;
         let mut peer = match inbound {
-            Some(inbound) => wire::Peer::accept(inbound, &task.peer_id, settings, &task.stop)?,
+            Some(inbound) => wire::Peer::accept(inbound, id, settings, &task.stop)?,
             None => wire::Peer::connect_cancellable(
                 task.address,
                 &task.hash,
-                &task.peer_id,
+                id,
                 settings,
                 &task.stop,
             )?,
@@ -673,7 +676,7 @@ struct MetadataContext<'a> {
     jobs: &'a Jobs,
     stop: &'a AtomicBool,
     id: &'a str,
-    peer_id: &'a [u8; 20],
+    identity: &'a super::identity::Identity,
     policy: &'a PolicyRuntime,
     source: &'a Source,
     counters: &'a Arc<TransferCounters>,
@@ -685,7 +688,7 @@ fn metadata(context: MetadataContext<'_>, addresses: &mut BTreeSet<SocketAddr>) 
         jobs,
         stop,
         id,
-        peer_id,
+        identity,
         policy,
         source,
         counters,
@@ -745,11 +748,12 @@ fn metadata(context: MetadataContext<'_>, addresses: &mut BTreeSet<SocketAddr>) 
         let result = wire::Peer::connect_cancellable(
             address,
             &hash,
-            peer_id,
+            &identity.peer_id,
             wire::PeerSettings {
                 meta: None,
                 port: config.listen_port,
                 pex: false,
+                client_name: &identity.client_name,
                 v2_wire: source.v1.is_none(),
                 counters: counters.clone(),
                 download_gate: policy.download.clone(),
@@ -797,7 +801,7 @@ pub(super) fn download(
     jobs: &Jobs,
     stop: &AtomicBool,
     id: &str,
-    peer_id: &[u8; 20],
+    identity: &Arc<super::identity::Identity>,
     policy: &PolicyRuntime,
 ) -> Result<()> {
     let (source, cached, counters, local_gate, upload_gate) =
@@ -830,7 +834,7 @@ pub(super) fn download(
                 jobs,
                 stop,
                 id,
-                peer_id,
+                identity,
                 policy,
                 source: &source,
                 counters: &counters,
@@ -980,7 +984,7 @@ pub(super) fn download(
                     ticket,
                     address,
                     hash,
-                    peer_id: *peer_id,
+                    identity: identity.clone(),
                     port: config.listen_port,
                     pex: config.pex && !meta.private,
                     v2_wire,
