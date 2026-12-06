@@ -309,3 +309,125 @@ fn tracker_events_counters_and_interval_follow_real_transfer_and_pause() {
 fn selective_completion_reports_remaining_bytes_and_stops_without_a_completed_announcement() {
     tracker_scenario(true);
 }
+
+/// Applying settings drops the native client and opens another on the same
+/// state, as a restart does. A tracker that answered moments before is not
+/// asked again before its `min interval`, which some trackers enforce by
+/// refusing the announce.
+#[test]
+fn a_client_reopened_for_new_settings_waits_for_the_trackers_min_interval() {
+    let root = std::env::temp_dir().join(format!(
+        "mynou-tracker-reopen-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&root).expect("dir");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("tracker");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let address: SocketAddr = listener.local_addr().expect("address");
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let requests = requests.clone();
+        let stop = stop.clone();
+        thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(v) => v,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("timeout");
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("line");
+                requests.lock().expect("requests").push(line.clone());
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).expect("header");
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = encode(&d(&[
+                    (b"interval", Value::Int(1800)),
+                    (b"min interval", Value::Int(900)),
+                    (b"peers", Value::Bytes(Vec::new())),
+                ]));
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).expect("head");
+                stream.write_all(&body).expect("body");
+            }
+        })
+    };
+    let data: Vec<u8> = (0..32768 + 17).map(|n| (n % 251) as u8).collect();
+    let info = d(&[
+        (b"name", Value::Bytes(b"data.bin".to_vec())),
+        (b"piece length", Value::Int(16384)),
+        (b"length", Value::Int(data.len() as i64)),
+        (
+            b"pieces",
+            Value::Bytes(data.chunks(16384).flat_map(sha1).collect()),
+        ),
+        (b"private", Value::Int(1)),
+    ]);
+    let id = hex(&sha1(&encode(&info)));
+    let source = root.join("source.torrent");
+    fs::write(
+        &source,
+        encode(&d(&[
+            (
+                b"announce",
+                Value::Bytes(format!("http://{address}/announce").into_bytes()),
+            ),
+            (b"info", info),
+        ])),
+    )
+    .expect("torrent");
+    let home = root.join("client");
+    let file = home.join("downloads").join(&id).join("data.bin");
+    fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+    fs::write(&file, &data).expect("data");
+    // What the transfer says of its tracker: its status and next announce.
+    let tracker = |client: &Client| {
+        let transfer = client.transfer(&id).expect("transfer");
+        let field = |key: &str| {
+            let trackers = transfer.get("trackers").and_then(|t| t.as_array());
+            let value = trackers.and_then(|t| t.first()).and_then(|t| t.get(key));
+            let text = value.and_then(|v| v.as_str()).unwrap_or_default();
+            text.to_owned()
+        };
+        (field("status"), field("next_in_secs"))
+    };
+    let open = || Client::open(config(&home, true)).expect("client");
+
+    let client = open();
+    let path = source.to_str().expect("path");
+    client.ensure(path).expect("ensure");
+    wait(|| client.check(&id).expect("status").ready);
+    wait(|| tracker(&client).0 == "working");
+    assert!(requests.lock().unwrap()[0].contains("event=started"));
+    // Applying settings: the client is dropped and another one opened.
+    drop(client);
+    let client = open();
+    wait(|| client.check(&id).expect("status").ready);
+    let next = |client: &Client| tracker(client).1.parse::<u64>().unwrap_or(0);
+    wait(|| next(&client) > 800);
+    // Seeding again, it does not ask the tracker that answered moments ago.
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(tracker(&client).0, "waiting");
+    drop(client);
+    stop.store(true, Ordering::Release);
+    worker.join().expect("tracker");
+    fs::remove_dir_all(root).expect("cleanup");
+}
