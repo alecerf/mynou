@@ -185,6 +185,8 @@ struct AnnounceState {
     last_error: Option<String>,
     /// The tracker's warning beside a working answer.
     last_warning: Option<String>,
+    /// Refusals in a row since its last working answer.
+    refusals: u32,
     seeders: Option<u64>,
     leechers: Option<u64>,
     peers: usize,
@@ -202,6 +204,7 @@ impl Default for AnnounceState {
             last_at: 0,
             last_error: None,
             last_warning: None,
+            refusals: 0,
             seeders: None,
             leechers: None,
             peers: 0,
@@ -764,12 +767,37 @@ fn persisted_pause(config: &DownloadConfig, id: &str) -> Result<bool> {
         Err(_) => Err("Could not inspect persisted pause marker".into()),
     }
 }
-fn peer_id() -> Result<[u8; 20]> {
-    let random = crate::crypto::random_bytes::<12>()?;
+/// This client's peer ID: its prefix and a random part kept in the state
+/// directory, so that after a restart it announces as the same peer. With a
+/// new ID at each start, private trackers would list the old one until it
+/// timed out, and some refuse an account seen from too many places at once.
+fn peer_id(state_dir: &Path) -> Result<[u8; 20]> {
+    let path = state_dir.join("peer-id");
     let mut id = [0; 20];
     id[..8].copy_from_slice(b"-MY0600-");
+    if let Some(kept) = kept_peer_id(&path) {
+        id[8..].copy_from_slice(&kept);
+        return Ok(id);
+    }
+    let random = crate::crypto::random_bytes::<12>()?;
     id[8..].copy_from_slice(&random);
+    // Best effort: without the file, the next start picks a new ID, as before.
+    if let Err(error) = atomic_write(&path, &random) {
+        crate::debug!("Could not keep the peer ID: {error}");
+    }
     Ok(id)
+}
+/// The random part of the peer ID kept by an earlier start, if it is sound.
+fn kept_peer_id(path: &Path) -> Option<[u8; 12]> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    private_state_file(&metadata).ok()?;
+    let mut kept = Vec::new();
+    crate::store::open_inspected(path, &metadata)
+        .ok()?
+        .take(13)
+        .read_to_end(&mut kept)
+        .ok()?;
+    kept.try_into().ok()
 }
 
 fn piece_order(meta: &Meta, priorities: &BTreeMap<usize, FilePriority>) -> Vec<usize> {
@@ -1911,7 +1939,7 @@ impl Client {
         let map = BTreeMap::new();
         let jobs = Arc::new(Mutex::new(map));
         let stop = Arc::new(AtomicBool::new(false));
-        let id = peer_id()?;
+        let id = peer_id(&config.state_dir)?;
         // The same port over UDP, for uTP and the DHT node. Best effort:
         // without it peers use TCP only and lookups stay read-only.
         let hub = network
@@ -2977,6 +3005,20 @@ fn resume_job(config: &DownloadConfig, job: &mut Job) -> Result<()> {
 /// this often during the window after its first announce.
 const FAST_ANNOUNCE: Duration = Duration::from_secs(7);
 const FAST_ANNOUNCE_WINDOW: Duration = Duration::from_secs(600);
+/// The first wait after a failed announcement, and the longest a run of
+/// refusals makes it.
+const ANNOUNCE_RETRY: Duration = Duration::from_secs(30);
+const LONGEST_ANNOUNCE_RETRY: Duration = Duration::from_secs(3600);
+/// The wait before asking a tracker again after a failed announcement: 30
+/// seconds, doubled with each refusal in a row up to an hour, as common
+/// clients back off, and never less than the tracker asked for. Asking a
+/// refusing tracker every 30 seconds would only hammer it.
+fn announce_retry(refusals: u32, asked: Option<Duration>) -> Duration {
+    let doublings = refusals.saturating_sub(1).min(7);
+    let wait = ANNOUNCE_RETRY.saturating_mul(1 << doublings);
+    let asked = asked.unwrap_or_default();
+    wait.min(LONGEST_ANNOUNCE_RETRY).max(asked)
+}
 struct AnnounceTask {
     id: String,
     url: String,
@@ -3185,6 +3227,7 @@ fn announce(
                 state.retry_after = Instant::now();
                 state.next = Instant::now() + response.interval;
                 state.last_error = None;
+                state.refusals = 0;
                 if response.warning.is_some() && response.warning != state.last_warning {
                     notice = response
                         .warning
@@ -3218,23 +3261,27 @@ fn announce(
                     merge_peers(&mut job.tracker_peers, response.peers);
                 }
             }
-            Err(error) => {
+            Err(failure) => {
+                let error = crate::integrations::report_text(&failure.error, 256);
+                let refused = discovery::refused(&error);
                 // A private tracker may not know a new torrent yet: ask again
-                // soon for a while, then wait as usual.
+                // soon for a while, then back off.
                 let unknown = job.fresh
                     && !state.started
                     && state
                         .first
                         .is_some_and(|first| first.elapsed() < FAST_ANNOUNCE_WINDOW);
-                state.next = Instant::now()
-                    + if unknown {
-                        FAST_ANNOUNCE
-                    } else {
-                        Duration::from_secs(30)
-                    };
+                let wait = if unknown {
+                    FAST_ANNOUNCE
+                } else {
+                    if refused {
+                        state.refusals = state.refusals.saturating_add(1);
+                    }
+                    announce_retry(state.refusals, failure.retry)
+                };
+                state.next = Instant::now() + wait;
                 state.retry_after = state.next;
-                let error = crate::integrations::report_text(&error, 256);
-                if discovery::refused(&error) && state.last_error.as_ref() != Some(&error) {
+                if refused && state.last_error.as_ref() != Some(&error) {
                     notice = Some(format!("refused: {error}"));
                 }
                 state.last_warning = None;
@@ -5892,6 +5939,107 @@ mod control_runtime_tests {
         assert_eq!(error, None);
         assert_eq!(warning.as_deref(), Some("Slow down"));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_refusing_tracker_is_asked_again_later_and_later() {
+        use std::io::{Read as _, Write as _};
+        let config = discovery_configuration();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/announce", server.local_addr().unwrap());
+        let replies: [&'static [u8]; 4] = [
+            b"d14:failure reason7:Refusede",
+            b"d14:failure reason7:Refusede",
+            b"d14:failure reason7:Refused12:min intervali900ee",
+            b"d8:intervali1800ee",
+        ];
+        let worker = thread::spawn(move || {
+            for body in replies {
+                let (mut stream, _) = server.accept().unwrap();
+                crate::net::blocking(&stream).unwrap();
+                let timeout = Some(Duration::from_secs(5));
+                stream.set_read_timeout(timeout).unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                let length = body.len();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n").unwrap();
+                stream.write_all(b"Connection: close\r\n\r\n").unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        // Restored from an earlier run: no quick retries for a new torrent.
+        let mut job = discovery_job(7, 0);
+        job.fresh = false;
+        job.source.trackers = vec![url.clone()];
+        let state = AnnounceState::default();
+        job.announcements.insert(url.clone(), state);
+        let id = job.status.id.clone();
+        let jobs: Jobs = Arc::new(Mutex::new(BTreeMap::from([(id.clone(), job)])));
+        let ask = || {
+            if let Some(job) = jobs.lock().unwrap().get_mut(&id) {
+                let state = job.announcements.get_mut(&url).unwrap();
+                state.next = Instant::now() - Duration::from_secs(1);
+                state.retry_after = state.next;
+            }
+            let task = select_announce(&config, &jobs, &mut None).unwrap();
+            announce(&transport::Direct, task, 6881, [0; 20], &jobs);
+            let map = jobs.lock().unwrap();
+            let state = &map[&id].announcements[&url];
+            let wait = state.next.saturating_duration_since(Instant::now());
+            (wait, state.refusals)
+        };
+        let about = |wait: Duration, seconds: u64| {
+            wait <= Duration::from_secs(seconds) && wait > Duration::from_secs(seconds - 5)
+        };
+        let (wait, refusals) = ask();
+        assert!(about(wait, 30) && refusals == 1, "{wait:?}");
+        let (wait, refusals) = ask();
+        assert!(about(wait, 60) && refusals == 2, "{wait:?}");
+        // The tracker asked for a longer wait: it gets it.
+        let (wait, refusals) = ask();
+        assert!(about(wait, 900) && refusals == 3, "{wait:?}");
+        // A working answer ends the run.
+        let (wait, refusals) = ask();
+        assert!(about(wait, 1800) && refusals == 0, "{wait:?}");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn announce_retries_double_up_to_an_hour_and_honour_the_tracker() {
+        let secs = Duration::from_secs;
+        assert_eq!(announce_retry(0, None), secs(30));
+        assert_eq!(announce_retry(1, None), secs(30));
+        assert_eq!(announce_retry(3, None), secs(120));
+        assert_eq!(announce_retry(8, None), secs(3600));
+        assert_eq!(announce_retry(u32::MAX, None), secs(3600));
+        assert_eq!(announce_retry(1, Some(secs(300))), secs(300));
+        assert_eq!(announce_retry(9, Some(secs(7200))), secs(7200));
+    }
+
+    #[test]
+    fn the_peer_id_survives_a_restart() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "mynou-peer-id-{}",
+            hex(&crate::crypto::random_bytes::<8>().unwrap())
+        ));
+        mkdir_private(&dir).unwrap();
+        let first = peer_id(&dir).unwrap();
+        assert!(first.starts_with(b"-MY0600-"));
+        assert_eq!(peer_id(&dir).unwrap(), first);
+        let metadata = fs::metadata(dir.join("peer-id")).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        // A damaged record is replaced, and the new ID kept in turn.
+        fs::write(dir.join("peer-id"), b"short").unwrap();
+        let second = peer_id(&dir).unwrap();
+        assert_ne!(second, first);
+        assert!(second.starts_with(b"-MY0600-"));
+        assert_eq!(peer_id(&dir).unwrap(), second);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
