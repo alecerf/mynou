@@ -605,3 +605,55 @@ fn links_may_leave_the_source_origin_but_never_for_plain_http() {
     assert!(reachable(&scheme, &elsewhere, Scope::Link).is_ok());
     assert!(reachable(&home, &home, Scope::Source).is_ok());
 }
+
+#[test]
+fn a_network_failure_reports_its_phase_and_cause_without_text() {
+    let dir = Directory::new("failure");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let c = configuration("source-04", Family::Torznab, &url, &dir);
+    let server = thread::spawn(move || {
+        let mut streams = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                head.push(byte[0]);
+            }
+            // The first request gets a closed connection, the second no
+            // answer at all.
+            streams.push(stream);
+            if streams.len() == 1 {
+                streams.clear();
+            }
+        }
+        streams
+    });
+    let api = format!("{url}/api");
+    let fetch = |deadline: Instant| super::fetch(source(&c), &api, "text/plain", deadline);
+    let code = |row: &Value, key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
+    let number = |row: &Value, key: &str| row.get(key).and_then(Value::as_u64).unwrap();
+
+    let error = fetch(deadline()).unwrap_err();
+    assert_eq!(error, "Indexer: network request failed");
+    let closed = health(&c).get("last_failure").cloned().unwrap();
+    assert_eq!(code(&closed, "phase").as_deref(), Some("headers"));
+    assert_eq!(code(&closed, "cause").as_deref(), Some("closed"));
+    assert!(number(&closed, "after_ms") < number(&closed, "timeout_ms"));
+    assert!(number(&closed, "timeout_ms") <= 5_000);
+
+    let error = fetch(Instant::now() + Duration::from_millis(400)).unwrap_err();
+    assert_eq!(error, "Indexer: network request failed");
+    let late = health(&c).get("last_failure").cloned().unwrap();
+    assert_eq!(code(&late, "phase").as_deref(), Some("headers"));
+    assert_eq!(code(&late, "cause").as_deref(), Some("deadline"));
+    assert!(number(&late, "timeout_ms") <= 400);
+    assert!(number(&late, "after_ms") >= number(&late, "timeout_ms") - 50);
+    // Codes and numbers only: no address, path or message.
+    let row = json::stringify(&health(&c));
+    for text in ["127.0.0.1", "/api", "Unable", "connection"] {
+        assert!(!row.contains(text), "{row}");
+    }
+    drop(server.join().unwrap());
+}

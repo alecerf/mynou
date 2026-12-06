@@ -165,6 +165,40 @@ struct Runtime {
     last_status: Option<u16>,
     last_error: Option<&'static str>,
     last_parse: Option<bool>,
+    last_failure: Option<Failure>,
+}
+/// The last network failure of a source, in fixed codes and numbers only:
+/// the phase that failed, why, when, and how long after the request began
+/// against the time it was given.
+#[derive(Clone, Copy)]
+struct Failure {
+    phase: &'static str,
+    cause: &'static str,
+    after_ms: u64,
+    timeout_ms: u64,
+    at: u64,
+}
+impl Failure {
+    fn json(self) -> Value {
+        let ms = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+        let mut v = Value::object();
+        v.insert("phase", self.phase);
+        v.insert("cause", self.cause);
+        v.insert("after_ms", ms(self.after_ms));
+        v.insert("timeout_ms", ms(self.timeout_ms));
+        v.insert("at", self.at.to_string());
+        v
+    }
+    /// For the log: `: <phase> <cause> after <n> ms of <m> ms`.
+    fn describe(self) -> String {
+        let (phase, cause) = (self.phase, self.cause);
+        let (after, timeout) = (self.after_ms, self.timeout_ms);
+        format!(": {phase} {cause} after {after} ms of {timeout} ms")
+    }
+}
+const NETWORK_FAILED: &str = "Indexer: network request failed";
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 fn text(v: &Value, k: &str) -> Result<String> {
     v.get(k)
@@ -559,7 +593,12 @@ fn fetch_scoped(
             if state.last_error.is_none() {
                 state.last_error = Some("request_failed");
             }
-            crate::warn!("{error} ({})", source.name);
+            // A network failure says where it failed, in codes only.
+            let detail = match state.last_failure {
+                Some(failure) if error == NETWORK_FAILED => failure.describe(),
+                _ => String::new(),
+            };
+            crate::warn!("{error} ({}){detail}", source.name);
         }
     }
     result
@@ -699,14 +738,24 @@ fn fetch_before(
                 }
             }
         }
+        let timeout = remaining(deadline)?.min(Duration::from_secs(20));
+        let started = Instant::now();
         let response = source_client(source)?
-            .with_timeout(remaining(deadline)?.min(Duration::from_secs(20)))
+            .with_timeout(timeout)
             .with_max_body(8 * 1024 * 1024)
             .without_redirects()
             .request("GET", url, &headers, &[])
             .map_err(|error| {
                 crate::debug!("Indexer request failed ({}): {error}", source.name);
-                "Indexer: network request failed"
+                let (phase, cause) = net::failure_codes(&error);
+                state.last_failure = Some(Failure {
+                    phase,
+                    cause,
+                    after_ms: millis(started.elapsed()),
+                    timeout_ms: millis(timeout),
+                    at: crate::store::now(),
+                });
+                NETWORK_FAILED
             })?;
         remaining(deadline)?;
         state.last_status = Some(response.status);
@@ -808,6 +857,10 @@ pub fn report(sources: &[Source]) -> Value {
                         );
                         v.insert("last_error", s.last_error.map_or(Value::Null, Value::from));
                         v.insert("last_parse", s.last_parse.map_or(Value::Null, Value::from));
+                        v.insert(
+                            "last_failure",
+                            s.last_failure.map_or(Value::Null, Failure::json),
+                        );
                         v.insert(
                             "session_active",
                             !source.options.reset_pending.load(Ordering::Acquire)
