@@ -1,6 +1,6 @@
 [package]
 name = "mynou"
-version = "0.44.1"
+version = "0.44.2"
 edition = "2024"
 rust-version = "1.100"
 description = "Media library automation in Rust, using the standard library only"
