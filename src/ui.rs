@@ -47,6 +47,7 @@ const MODULES: &[(&str, &str)] = modules![
     "dom",
     "exclusions",
     "format",
+    "history",
     "jobs",
     "library",
     "link",
@@ -64,6 +65,8 @@ const MODULES: &[(&str, &str)] = modules![
     "storage",
     "store",
     "theme",
+    "title",
+    "titles",
     "transfers",
 ];
 
