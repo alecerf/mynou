@@ -26,6 +26,9 @@
   <link rel="modulepreload" href="/js/router.js">
   <link rel="modulepreload" href="/js/session.js">
   <link rel="modulepreload" href="/js/dashboard.js">
+  <link rel="modulepreload" href="/js/titles.js">
+  <link rel="modulepreload" href="/js/history.js">
+  <link rel="modulepreload" href="/js/title.js">
   <link rel="modulepreload" href="/js/library.js">
   <link rel="modulepreload" href="/js/jobs.js">
   <link rel="modulepreload" href="/js/transfers.js">
@@ -148,35 +151,111 @@
       </section>
 
       <section id="view-library" class="view" aria-labelledby="t-library" hidden>
-        <header class="page-heading">
-          <div>
-            <h1 id="t-library">Library</h1>
-            <p class="intro">The films and series Mynou keeps for you.</p>
-          </div>
-          <div class="heading-actions">
-            <a class="secondary button-link" href="#storage"><svg class="icon" aria-hidden="true"><use href="#i-storage"></use></svg><span>Free up space</span></a>
-            <a class="secondary button-link" href="#exclusions"><svg class="icon" aria-hidden="true"><use href="#i-block"></use></svg><span>Exclusions</span></a>
-            <a class="secondary button-link" href="#damaged"><svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg><span>Damaged files</span></a>
-            <button type="button" id="check-upgrades" class="secondary"><svg class="icon" aria-hidden="true"><use href="#i-sync"></use></svg><span>Check for upgrades</span></button>
-          </div>
-        </header>
-        <div class="collection-tools">
-          <div id="library-tabs" class="tabs" role="group" aria-label="Kind">
-            <button type="button" data-kind="" aria-pressed="true">Everything <span></span></button>
-            <button type="button" data-kind="movie" aria-pressed="false">Films <span></span></button>
-            <button type="button" data-kind="series" aria-pressed="false">Series <span></span></button>
-          </div>
-          <div class="tool-right">
-            <label class="filter-search"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><input id="library-filter" type="search" placeholder="Find a title…" aria-label="Find a title" spellcheck="false"></label>
-            <div class="view-toggle" role="group" aria-label="Layout">
-              <button type="button" class="icon-button" data-layout="grid" aria-pressed="true" aria-label="Grid"><svg class="icon" aria-hidden="true"><use href="#i-grid"></use></svg></button>
-              <button type="button" class="icon-button" data-layout="list" aria-pressed="false" aria-label="List"><svg class="icon" aria-hidden="true"><use href="#i-list"></use></svg></button>
+        <div id="library-list">
+          <header class="page-heading">
+            <div>
+              <h1 id="t-library">Library</h1>
+              <p class="intro">The films and series Mynou keeps for you.</p>
+            </div>
+            <div class="heading-actions">
+              <a class="secondary button-link" href="#storage"><svg class="icon" aria-hidden="true"><use href="#i-storage"></use></svg><span>Free up space</span></a>
+              <a class="secondary button-link" href="#exclusions"><svg class="icon" aria-hidden="true"><use href="#i-block"></use></svg><span>Exclusions</span></a>
+              <a class="secondary button-link" href="#damaged"><svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg><span>Damaged files</span></a>
+              <button type="button" id="check-upgrades" class="secondary"><svg class="icon" aria-hidden="true"><use href="#i-sync"></use></svg><span>Check for upgrades</span></button>
+            </div>
+          </header>
+          <div id="library-summary" class="library-summary" hidden></div>
+          <div class="collection-tools">
+            <div id="library-tabs" class="tabs" role="group" aria-label="Kind">
+              <button type="button" data-kind="" aria-pressed="true">Everything <span></span></button>
+              <button type="button" data-kind="movie" aria-pressed="false">Films <span></span></button>
+              <button type="button" data-kind="series" aria-pressed="false">Series <span></span></button>
+            </div>
+            <div class="tool-right">
+              <label class="filter-search"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><input id="library-filter" type="search" placeholder="Find a title or a year…" aria-label="Find a title or a year" spellcheck="false" maxlength="200"></label>
+              <div class="view-toggle" role="group" aria-label="Layout">
+                <button type="button" class="icon-button" data-layout="grid" aria-pressed="true" aria-label="Posters" title="Posters"><svg class="icon" aria-hidden="true"><use href="#i-grid"></use></svg></button>
+                <button type="button" class="icon-button" data-layout="table" aria-pressed="false" aria-label="Table" title="Table"><svg class="icon" aria-hidden="true"><use href="#i-list"></use></svg></button>
+              </div>
             </div>
           </div>
+          <div id="library-filters" class="library-filters">
+            <select data-filter="state" aria-label="State">
+              <option value="">Any state</option>
+              <option value="complete">Complete</option>
+              <option value="missing">Missing files or episodes</option>
+              <option value="upgrade">Below its profile's goal</option>
+              <option value="damaged">Damaged</option>
+              <option value="busy">In progress</option>
+              <option value="excluded">Excluded</option>
+            </select>
+            <select data-filter="resolution" aria-label="Resolution">
+              <option value="">Any resolution</option>
+              <option value="2160">4K</option>
+              <option value="1080">1080p</option>
+              <option value="720">720p</option>
+              <option value="sd">SD</option>
+              <option value="unknown">Unknown</option>
+            </select>
+            <select data-filter="profile" aria-label="Quality profile"><option value="">Any profile</option></select>
+            <select data-filter="followed" aria-label="Followed">
+              <option value="">Followed or not</option>
+              <option value="true">Followed</option>
+              <option value="false">Not followed</option>
+            </select>
+            <select data-filter="on_disk" aria-label="On disk">
+              <option value="">On disk or not</option>
+              <option value="true">On disk</option>
+              <option value="false">Not on disk</option>
+            </select>
+            <button type="button" id="library-reset" class="text-link" hidden>Clear the filters</button>
+            <a id="library-check" class="text-link" href="#damaged" hidden><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>A damage check is running</a>
+            <span class="sort-control">
+              <select data-filter="sort" aria-label="Sort by">
+                <option value="title">Title</option>
+                <option value="year">Year</option>
+                <option value="added">Date added</option>
+                <option value="imported">Last import</option>
+                <option value="size">Size</option>
+                <option value="quality">Quality</option>
+              </select>
+              <button type="button" id="library-order" class="icon-button" aria-label="Order"></button>
+            </span>
+            <p id="library-meta" class="collection-meta" role="status"></p>
+          </div>
+          <p id="library-keys" class="visually-hidden">Arrow keys move between titles, Space selects one, Enter opens it.</p>
+          <div id="library-empty" hidden></div>
+          <div id="library-items" class="collection-grid library-grid"></div>
+          <div id="library-table" class="library-table-wrap" hidden>
+            <table class="library-table">
+              <thead>
+                <tr>
+                  <th scope="col" class="pick"><input type="checkbox" id="library-pick-all" aria-label="Select every title shown"></th>
+                  <th scope="col" data-sort="title"><button type="button">Title</button></th>
+                  <th scope="col" data-sort="year" class="year"><button type="button">Year</button></th>
+                  <th scope="col" data-sort="quality" class="quality-cell"><button type="button">Quality</button></th>
+                  <th scope="col" data-sort="size" class="num size"><button type="button">Size</button></th>
+                  <th scope="col" class="episodes">Episodes</th>
+                  <th scope="col" class="profile">Profile</th>
+                  <th scope="col" class="state">State</th>
+                  <th scope="col" data-sort="added" class="added"><button type="button">Added</button></th>
+                </tr>
+              </thead>
+              <tbody id="library-rows"></tbody>
+            </table>
+          </div>
+          <div class="actions"><button type="button" id="library-more" hidden>Show more</button></div>
+          <div id="library-bulk" class="bulk-bar" role="region" aria-label="Selected titles" hidden>
+            <span id="library-bulk-count" role="status"></span>
+            <button type="button" id="library-bulk-all" class="text-link" data-bulk="all"></button>
+            <select id="library-bulk-profile" aria-label="Quality profile of the selected titles"><option value="">Set the profile…</option></select>
+            <button type="button" class="secondary small" data-bulk="exclude"><svg class="icon" aria-hidden="true"><use href="#i-block"></use></svg><span>Exclude</span></button>
+            <button type="button" class="secondary small" data-bulk="include"><svg class="icon" aria-hidden="true"><use href="#i-retry"></use></svg><span>Lift exclusions</span></button>
+            <button type="button" class="secondary small" data-bulk="check"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg><span>Check for damage</span></button>
+            <button type="button" class="icon-button" data-bulk="clear" aria-label="Clear the selection" title="Clear the selection"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+          </div>
         </div>
-        <p id="library-meta" class="collection-meta" role="status"></p>
-        <div id="library-items" class="collection-grid"></div>
-        <div class="actions"><button type="button" id="library-more" hidden>Load more</button></div>
+        <div id="library-title" class="title-page" hidden></div>
       </section>
 
       <section id="view-requests" class="view" aria-labelledby="t-request" hidden>
