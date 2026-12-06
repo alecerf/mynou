@@ -25,6 +25,8 @@ mod mse;
 mod parallel;
 #[path = "torrent/queue.rs"]
 mod queue;
+#[path = "torrent/schedule.rs"]
+mod schedule;
 #[path = "torrent/selection.rs"]
 mod selection;
 #[path = "torrent/transport.rs"]
@@ -178,6 +180,9 @@ struct AnnounceState {
     started: bool,
     completed: bool,
     stopped: bool,
+    /// The tracker still lists this peer from the last run: the next
+    /// announce goes on with that session rather than starting one.
+    listed: bool,
     in_flight: bool,
     next: Instant,
     retry_after: Instant,
@@ -193,6 +198,8 @@ struct AnnounceState {
     seeders: Option<u64>,
     leechers: Option<u64>,
     peers: usize,
+    /// What is kept of the answers for the next start.
+    record: schedule::Record,
 }
 impl Default for AnnounceState {
     fn default() -> Self {
@@ -200,6 +207,7 @@ impl Default for AnnounceState {
             started: false,
             completed: false,
             stopped: false,
+            listed: false,
             in_flight: false,
             next: Instant::now(),
             retry_after: Instant::now(),
@@ -211,6 +219,7 @@ impl Default for AnnounceState {
             seeders: None,
             leechers: None,
             peers: 0,
+            record: schedule::Record::default(),
         }
     }
 }
@@ -247,6 +256,8 @@ struct Job {
     tracker_peers: BTreeSet<SocketAddr>,
     counters: Arc<TransferCounters>,
     announcements: BTreeMap<String, AnnounceState>,
+    /// The trackers' schedule kept from the last run.
+    kept_announces: schedule::Kept,
     announce_hash: Option<[u8; 20]>,
     dht_next: Instant,
     dht_in_flight: bool,
@@ -926,6 +937,7 @@ fn forget(
     };
     for suffix in [
         "control", "torrent", "source", "paused", "seed", "folder", "check", "hold", "seedonly",
+        "announce",
     ] {
         absent(fs::remove_file(
             config.state_dir.join(format!("{id}.{suffix}")),
@@ -942,6 +954,7 @@ fn forget(
 }
 
 fn persist_control(config: &DownloadConfig, job: &mut Job) -> Result<()> {
+    schedule::save(config, job);
     let control = snapshot_control(job);
     let encoded = control.encode()?;
     if encoded != job.saved_control {
@@ -1631,6 +1644,7 @@ fn load_job(config: &DownloadConfig, id: &str) -> Result<Job> {
                 seed_partial: Duration::ZERO,
                 upload_reserved: 0,
                 saved_control: Vec::new(),
+                kept_announces: schedule::Kept::default(),
                 check,
             },
         );
@@ -1700,12 +1714,14 @@ fn load_job(config: &DownloadConfig, id: &str) -> Result<Job> {
                 seed_partial: Duration::ZERO,
                 upload_reserved: 0,
                 saved_control: Vec::new(),
+                kept_announces: schedule::Kept::default(),
                 check: check::State::default(),
             },
         );
     }
     restore_controls(config, &mut map)?;
     let mut job = map.remove(id).ok_or("Missing native transfer state")?;
+    job.kept_announces.records = schedule::load(config, id);
     if job.paused || job.control.user_paused {
         job.status.message = "Download paused".into();
     }
@@ -2271,6 +2287,7 @@ impl Client {
                 seed_partial: Duration::ZERO,
                 upload_reserved: 0,
                 saved_control: Vec::new(),
+                kept_announces: schedule::Kept::default(),
             },
         );
         if let Some(job) = jobs.get_mut(&id) {
@@ -3002,6 +3019,7 @@ impl Drop for Client {
         if let Ok(mut jobs) = self.jobs.lock() {
             for (id, job) in jobs.iter_mut() {
                 if quiet.contains(id) {
+                    schedule::save(&self.config, job);
                     continue;
                 }
                 if let Err(error) = persist_control(&self.config, job) {
@@ -3094,8 +3112,20 @@ fn select_announce_with(
             if let Some(meta) = &job.meta {
                 urls.extend(meta.trackers.iter().cloned());
             }
+            let unix = crate::store::now();
             for url in urls.into_iter().take(256) {
-                job.announcements.entry(url).or_default();
+                if job.announcements.contains_key(&url) {
+                    continue;
+                }
+                // A transfer restored from an earlier run waits for what each
+                // tracker allows, and its first announces are spread out.
+                let state = if job.fresh {
+                    AnnounceState::default()
+                } else {
+                    let record = job.kept_announces.records.get(&schedule::key(&url));
+                    schedule::restore(record, unix, schedule::jitter(ids.len()))
+                };
+                job.announcements.insert(url, state);
             }
         }
         let hash = *job
@@ -3156,10 +3186,12 @@ fn select_announce_with(
             {
                 None
             } else if !state.started || state.stopped {
-                if now >= state.next {
-                    Some(discovery::TrackerEvent::Started)
-                } else {
+                if now < state.next {
                     None
+                } else if state.listed {
+                    Some(discovery::TrackerEvent::None)
+                } else {
+                    Some(discovery::TrackerEvent::Started)
                 }
             } else if job.status.ready && downloaded > 0 && !state.completed {
                 Some(discovery::TrackerEvent::Completed)
@@ -3262,7 +3294,10 @@ fn announce(
         && let Some(state) = job.announcements.get_mut(&task.url)
     {
         state.in_flight = false;
-        state.last_at = crate::store::now();
+        state.listed = false;
+        let now = crate::store::now();
+        state.last_at = now;
+        job.kept_announces.changed = true;
         match result {
             Ok(response) => {
                 state.retry_after = Instant::now();
@@ -3289,8 +3324,18 @@ fn announce(
                         state.stopped = true;
                         state.next = Instant::now();
                     }
-                    discovery::TrackerEvent::None => {}
+                    // Also the first announce of a session kept from the last run.
+                    discovery::TrackerEvent::None => state.started = true,
                 }
+                state.record = schedule::Record {
+                    answered: now,
+                    interval: response.interval.as_secs(),
+                    min_interval: response.min_interval.map_or(0, |wait| wait.as_secs()),
+                    refusals: 0,
+                    retry_at: 0,
+                    completed: state.completed,
+                    stopped: state.stopped,
+                };
                 if task.event != discovery::TrackerEvent::Stopped
                     && Arc::ptr_eq(&job.cancel, &task.cancel)
                     && !task.cancel.load(Ordering::Acquire)
@@ -3322,6 +3367,8 @@ fn announce(
                 };
                 state.next = Instant::now() + wait;
                 state.retry_after = state.next;
+                state.record.refusals = state.refusals;
+                state.record.retry_at = now.saturating_add(wait.as_secs());
                 if refused && state.last_error.as_ref() != Some(&error) {
                     notice = Some(format!("refused: {error}"));
                 }
@@ -3956,6 +4003,23 @@ fn manager_loop(
                     job.failed = true;
                     job.cancel.store(true, Ordering::Release);
                     job.status.message = "Could not persist native transfer controls".into();
+                }
+            }
+            // A tracker's answer changes no control: a seed that moved no byte
+            // keeps its schedule for the next start without being saved whole.
+            let announced: Vec<String> = match jobs.lock() {
+                Ok(map) => map
+                    .iter()
+                    .filter(|(_, job)| job.kept_announces.changed)
+                    .map(|(id, _)| id.clone())
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+            for id in announced {
+                if let Ok(mut map) = jobs.lock()
+                    && let Some(job) = map.get_mut(&id)
+                {
+                    schedule::save(&config, job);
                 }
             }
             flushed = Instant::now();
@@ -5903,6 +5967,7 @@ mod control_runtime_tests {
             seed_partial: Duration::ZERO,
             upload_reserved: 0,
             saved_control: Vec::new(),
+            kept_announces: schedule::Kept::default(),
             check: check::State::default(),
         }
     }
@@ -6097,6 +6162,100 @@ mod control_runtime_tests {
             peer_id_prefix: "-XX1234-".into(),
             client_name: None,
         }
+    }
+
+    #[test]
+    fn the_announce_schedule_survives_a_restart() {
+        use std::io::{Read as _, Write as _};
+        let mut config = discovery_configuration();
+        config.state_dir = std::env::temp_dir().join(format!(
+            "mynou-schedule-{}",
+            hex(&crate::crypto::random_bytes::<8>().unwrap())
+        ));
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let url = format!("http://{address}/announce?passkey=secret");
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            crate::net::blocking(&stream).unwrap();
+            let timeout = Some(Duration::from_secs(5));
+            stream.set_read_timeout(timeout).unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let body = b"d8:intervali1800e12:min intervali900e5:peers0:e";
+            let length = body.len();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n").unwrap();
+            stream.write_all(b"Connection: close\r\n\r\n").unwrap();
+            stream.write_all(body).unwrap();
+            String::from_utf8_lossy(&head).into_owned()
+        });
+        // The transfer as a start finds it: added in this run, or restored.
+        let start = |fresh: bool| -> (Jobs, String) {
+            let mut job = discovery_job(7, 0);
+            job.fresh = fresh;
+            job.source.trackers = vec![url.clone()];
+            job.kept_announces.records = schedule::load(&config, &job.status.id);
+            let id = job.status.id.clone();
+            (
+                Arc::new(Mutex::new(BTreeMap::from([(id.clone(), job)]))),
+                id,
+            )
+        };
+        // A manager's first turn lists the trackers; the next asks those due.
+        let ask = |jobs: &Jobs| {
+            select_announce(&config, jobs, &mut None)
+                .or_else(|| select_announce(&config, jobs, &mut None))
+        };
+        let (jobs, id) = start(true);
+        let task = ask(&jobs).unwrap();
+        assert_eq!(task.event, discovery::TrackerEvent::Started);
+        announce(&transport::Direct, task, 6881, &mynou(), &jobs);
+        assert!(worker.join().unwrap().contains("event=started"));
+        // Saved with the transfer, without the tracker's address or passkey.
+        {
+            let mut map = jobs.lock().unwrap();
+            let job = map.get_mut(&id).unwrap();
+            assert!(job.kept_announces.changed);
+            persist_control(&config, job).unwrap();
+            assert!(!job.kept_announces.changed);
+        }
+        let kept = fs::read(config.state_dir.join(format!("{id}.announce"))).unwrap();
+        let leaked = |text: &[u8]| kept.windows(text.len()).any(|part| part == text);
+        assert!(!leaked(b"secret") && !leaked(b"127.0.0.1"));
+
+        // Restarted at once: the tracker is not asked before its min interval.
+        let (jobs, id) = start(false);
+        assert!(ask(&jobs).is_none());
+        {
+            let mut map = jobs.lock().unwrap();
+            let job = map.get_mut(&id).unwrap();
+            let state = job.announcements.get_mut(&url).unwrap();
+            let wait = state.next.saturating_duration_since(Instant::now());
+            let secs = Duration::from_secs;
+            assert!(wait > secs(890) && wait <= secs(900), "{wait:?}");
+            // Not started in this run: removing it would wait for nothing.
+            assert!(state.listed && !state.started);
+            state.next = Instant::now();
+            state.retry_after = state.next;
+        }
+        // Then it hears from the peer it still lists, not from a new one.
+        let task = select_announce(&config, &jobs, &mut None).unwrap();
+        assert_eq!(task.event, discovery::TrackerEvent::None);
+
+        // Restarted after the tracker forgot the peer: `started`, at once.
+        let (jobs, id) = start(false);
+        if let Some(job) = jobs.lock().unwrap().get_mut(&id) {
+            for record in job.kept_announces.records.values_mut() {
+                record.answered -= 7200;
+            }
+        }
+        let task = ask(&jobs).unwrap();
+        assert_eq!(task.event, discovery::TrackerEvent::Started);
+        fs::remove_dir_all(&config.state_dir).unwrap();
     }
 
     #[test]
