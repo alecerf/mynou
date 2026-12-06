@@ -472,7 +472,8 @@ impl Engine {
             if self.stopped.load(Ordering::Acquire) {
                 break;
             }
-            submitted.push(jobs.submit(request)?);
+            let origin = crate::activity::Origin::new("series");
+            submitted.push(jobs.submit_from(request, origin)?);
         }
         drop(jobs);
         // The catalog refresh cleared the series problem; a failed pack

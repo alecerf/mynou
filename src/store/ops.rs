@@ -639,6 +639,7 @@ impl Db<'_> {
         }
         for pair in &pairs {
             self.stage_job(pair, &mut staged)?;
+            self.stage_story(pair, message, &mut staged)?;
             counts = adjust(counts, pair)?;
         }
         let library = counts.library;
@@ -712,6 +713,35 @@ impl Db<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Adds the milestones the change of a job tells to its story. Most
+    /// changes, such as a lease taken or renewed, tell none and read nothing.
+    fn stage_story(&mut self, pair: &Pair, message: &str, staged: &mut Staged) -> Result<()> {
+        let steps = crate::activity::milestones(pair.previous.as_ref(), &pair.job, message);
+        if steps.is_empty() {
+            return Ok(());
+        }
+        let key = story_key(&id_bytes(&pair.job.id)?);
+        let stored = match staged.get(&key) {
+            Some(Some(Entry::File(bytes) | Entry::Inline(bytes))) => Some(bytes.clone()),
+            Some(None) => None,
+            None => self.0.get(&key)?,
+        };
+        let mut story = stored
+            .map(|bytes| crate::activity::decode_story(&bytes))
+            .unwrap_or_default();
+        for step in steps {
+            crate::activity::extend(&mut story, step);
+        }
+        let entry = Entry::File(crate::activity::encode_story(&story));
+        staged.insert(key, Some(entry));
+        Ok(())
+    }
+
+    pub(super) fn story(&mut self, id: &[u8; 16]) -> Result<Option<Vec<crate::activity::Step>>> {
+        let stored = self.0.get(&story_key(id))?;
+        Ok(stored.map(|bytes| crate::activity::decode_story(&bytes)))
     }
 
     fn stage_event(&mut self, event: &Event, staged: &mut Staged) -> Result<()> {

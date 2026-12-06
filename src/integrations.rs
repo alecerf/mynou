@@ -2475,6 +2475,9 @@ struct SearchResult {
     /// The candidate an operator chose, retained whatever its assessment.
     pick: Option<String>,
     picked: Option<Candidate>,
+    /// Candidates the profile accepted, and why the others were refused.
+    accepted: u64,
+    refusals: BTreeMap<String, u64>,
 }
 
 impl SearchResult {
@@ -2484,6 +2487,7 @@ impl SearchResult {
             self.picked = Some(candidate.clone());
         }
         if candidate.assessment.accepted {
+            self.accepted = self.accepted.saturating_add(1);
             if self.pack_limit > 0 {
                 self.packs.insert(position, candidate.clone());
                 if self.packs.len() > self.pack_limit {
@@ -2493,6 +2497,8 @@ impl SearchResult {
             if self.best.as_ref().is_none_or(|(best, _)| position < *best) {
                 self.best = Some((position, candidate.clone()));
             }
+        } else {
+            crate::activity::tally(&mut self.refusals, &candidate.assessment.reasons);
         }
         if self.limit > 0 && self.after.is_none_or(|after| position > after) {
             self.window.insert(position, candidate);
@@ -2500,6 +2506,17 @@ impl SearchResult {
                 self.window.pop_last();
             }
         }
+    }
+
+    /// What the search found, for the activity page.
+    fn summary(&self) -> crate::activity::SearchSummary {
+        let counts = [
+            self.total,
+            self.accepted,
+            self.configured as u64,
+            self.successful as u64,
+        ];
+        crate::activity::SearchSummary::tallied(crate::store::now(), counts, &self.refusals)
     }
 
     fn report(&self) -> Value {
@@ -2765,6 +2782,8 @@ fn search_candidates_mode(
         successful: 0,
         pick: choice.candidate.map(str::to_owned),
         picked: None,
+        accepted: 0,
+        refusals: BTreeMap::new(),
     };
     let mut used_sources = Vec::new();
     for source in &config.sources {
@@ -3083,6 +3102,30 @@ pub(crate) fn select_release_refusing(
     request: &Request,
     refused: &[String],
 ) -> Result<SelectedRelease> {
+    select_release_reporting(config, request, refused).0
+}
+
+/// [`select_release_refusing`] with what the search found: how many
+/// releases, how many the profile accepted and why it refused the others. A
+/// search that could not run has no summary.
+pub(crate) fn select_release_reporting(
+    config: &Config,
+    request: &Request,
+    refused: &[String],
+) -> (
+    Result<SelectedRelease>,
+    Option<crate::activity::SearchSummary>,
+) {
+    match search_for(config, request, refused) {
+        Ok(result) => {
+            let summary = result.summary();
+            (selected_release(result), Some(summary))
+        }
+        Err(error) => (Err(error), None),
+    }
+}
+
+fn search_for(config: &Config, request: &Request, refused: &[String]) -> Result<SearchResult> {
     let deadline = Instant::now()
         .checked_add(SEARCH_BUDGET)
         .ok_or("Search: invalid search time budget")?;
@@ -3091,7 +3134,7 @@ pub(crate) fn select_release_refusing(
     if request.source_path.is_some() || request.source_url.is_some() {
         return Err("Search: manual sources do not have a verified release assessment".into());
     }
-    selected_release(search_candidates_mode(
+    search_candidates_mode(
         config,
         request,
         deadline,
@@ -3102,7 +3145,7 @@ pub(crate) fn select_release_refusing(
             refused,
             ..SearchChoice::default()
         },
-    )?)
+    )
 }
 
 /// Applies an existing monitoring-pass deadline to all indexer requests and
