@@ -655,6 +655,58 @@ to 500 at a time; `pause` and `recheck` work the same way.
 </details>
 
 <details>
+<summary><strong>Can a tracker see another client identity than Mynou's?</strong></summary>
+
+Yes, for the trackers you name. Some private trackers accept only the clients
+they list. Each entry of **Settings → Downloads → Client identity**, or of
+`downloads.client_identities`, names tracker hosts and the identity those
+trackers, and the peers of their torrents, see instead of Mynou's own:
+
+```json
+"client_identities": [
+  {
+    "trackers": ["tracker.example"],
+    "user_agent": "ExampleClient/1.0",
+    "peer_id_prefix": "-XX1234-",
+    "client_name": "ExampleClient 1.0"
+  }
+]
+```
+
+- `trackers`: 1 to 64 host names, without scheme, port or path. A name also
+  covers its subdomains: `tracker.example` matches `announce.tracker.example`.
+- `user_agent`: the HTTP `User-Agent` of announces, 1 to 128 printable ASCII
+  characters.
+- `peer_id_prefix`: the start of the peer ID, 1 to 12 printable ASCII
+  characters without spaces. Mynou completes its 20 bytes with letters and
+  digits drawn from the random part it keeps in its state folder, so the peer
+  ID stays the same across restarts.
+- `client_name`, optional: the client name of the extension handshake (`v`);
+  the user agent when it is absent.
+
+Mynou ships no other client's identity: every value comes from this setting,
+and the list is empty by default, so nothing changes until you fill it. A
+torrent uses an entry as soon as one of its trackers matches: all its
+announces, HTTP and UDP, and all its peer handshakes then carry that identity,
+so a torrent never shows two peer IDs. When several entries match, the first
+in the list wins and the log says so once. Other torrents keep Mynou's
+identity. The list holds at most 16 entries, and saving refuses an invalid one
+with the reason. A saved change applies without a restart, from the next
+announce and the next peer connections; a tracker may still list the previous
+peer ID until it times out. `GET /api/transfers/{id}` gives the
+`client_identity` a transfer uses: `null` for Mynou's own, else the `index` of
+its entry, from 0, and that entry's `trackers`.
+
+Only these values change. The rest of an announce stays as Mynou sends it: the
+order of its query parameters, `numwant=100`, a `key` of 8 hexadecimal digits
+derived from the peer ID and the info hash, and its request headers and their
+order. So do the extension handshake's other fields, such as `reqq` and the
+extensions offered. Reading a magnet's metadata before its transfer exists
+still uses Mynou's identity, and an announce URL whose host is an IPv6 address
+never matches an entry.
+</details>
+
+<details>
 <summary><strong>The VPN server stopped answering</strong></summary>
 
 Open **Settings → VPN**. With several profiles, when a server stops answering
