@@ -7,6 +7,7 @@ import { createMediaCard, paintCover, coverTone } from './library.js';
 import { openReleases, requestSearch } from './releases.js';
 import { profilePicker, pickedProfile, remember, savedProfiles, bindTitle } from './quality.js';
 import { covering, exclusionButton, titleExclusions } from './exclusions.js';
+import { titleHref } from './titles.js';
 
 // New request: find the title on TMDB, then add the film or follow the series.
 // Mynou then searches the indexers by itself; a release can also be chosen by hand.
@@ -184,7 +185,7 @@ async function openTitle(title) {
     actions.append(picker, scope, follow);
     note.textContent = 'Mynou downloads each episode once it has aired. Pick a release for one episode from its series in the Library.';
   } else {
-    actions.append(h('a', { class: 'secondary', href: '#library', onclick: () => $('#detail').close() }, icon('library'), 'Open the library'));
+    actions.append(h('a', { class: 'secondary', href: titleHref(title.kind, title.tmdb_id) ?? '#library', onclick: () => $('#detail').close() }, icon('library'), 'Open in the library'));
   }
   // Excluding the title, or lifting its exclusion, from its sheet.
   if (title.tmdb_id != null) {

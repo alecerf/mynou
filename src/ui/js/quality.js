@@ -555,6 +555,9 @@ async function bind(kind, tmdbId, profile) {
 /** Gives one title its own profile, or the default one again with null. */
 export const bindTitle = (kind, tmdbId, profile) => bind(kind, Number(tmdbId), profile);
 
+/** Forgets the profiles of titles read so far, after a change made elsewhere. */
+export const forgetBindings = () => { bindings = null; };
+
 /** Notes a profile chosen when a title was added, so its sheet shows it at once. */
 export function remember(kind, tmdbId, profile) {
   if (profile) bindings?.set(`${kind}:${tmdbId}`, profile);
