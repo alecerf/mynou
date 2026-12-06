@@ -276,6 +276,31 @@ or `runtime_mismatch`, still fail and follow the usual retries.
 </details>
 
 <details>
+<summary><strong>Who asked for a title, and why is it still waiting?</strong></summary>
+
+**Activity** opens on what needs you, grouped by what holds each title back:
+no release yet, every release refused (with the main reasons), not out yet, an
+indexer that refused the download, a failed import, a retry ahead or a full
+disk. Each group says what Mynou does next; each title can be searched now,
+given a release chosen by hand, given up or excluded. The other tabs show what
+is on its way, what arrived day by day (an upgrade shows the quality it
+replaced) and the whole history. Every row names who or what asked: you, a
+Plex friend's watchlist, a followed series, an IRC rule, a feed, an upgrade, a
+replacement, a season pack or an import. Requests made before Mynou recorded
+this show the most likely origin, drawn with a dashed outline.
+
+Through the API, `GET /api/activity` takes `view` (`attention`, `progress`,
+`arrived` or `all`), and optionally `group`, `origin`, `requester` (an account
+ID), `kind` (`movie` or `episode`), `state`, `since` and `until` (Unix
+seconds), `q` (text), `internal=1` (imports and other bookkeeping, left out by
+default), `limit` (up to 500) and `offset`. It answers the rows with the
+figures of each tab, group and origin, and what became of each requester's
+titles. `GET /api/activity/timeline?job=ID`, or `?kind=movie&tmdb_id=N`,
+`?kind=episode&tmdb_id=N&season=S&episode=E` or `?kind=series&tmdb_id=N`,
+tells each version of a title from its request to the library.
+</details>
+
+<details>
 <summary><strong>An IRC announce channel is invite-only</strong></summary>
 
 Some private trackers invite you to their announce channel when you ask their
