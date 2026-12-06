@@ -563,7 +563,7 @@ impl Engine {
                     job
                 }
             } else {
-                jobs.submit_requester(
+                jobs.submit_requester_from(
                     demand.request.clone(),
                     Provenance {
                         account_id: demand.account_id.clone(),
@@ -571,6 +571,7 @@ impl Engine {
                         policy_revision: demand.revision,
                         capture: demand.capture.clone(),
                     },
+                    Some(crate::activity::demand_origin(&demand.origins)),
                 )?
             };
             demand.job_id = Some(job.id.clone());

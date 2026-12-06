@@ -873,7 +873,7 @@ impl Engine {
             title: candidate.title.clone(),
             profile: candidate.profile.clone(),
         });
-        jobs.update(next)?;
+        jobs.update_as(next, crate::activity::FEED_RELEASE)?;
         Ok(Attach::Routed)
     }
 
@@ -963,7 +963,8 @@ impl Engine {
             profile: candidate.profile,
         };
         let before = jobs.sequence()?;
-        match jobs.submit_upgrade(&current.id, request, release) {
+        let origin = crate::activity::Origin::from_source("feed", &feed::source_id(source));
+        match jobs.submit_upgrade_from(&current.id, request, release, origin) {
             Ok(_) => Ok(if jobs.sequence()? != before {
                 Attach::Upgraded
             } else {

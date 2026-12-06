@@ -125,6 +125,11 @@ pub struct Job {
     pub searched_at: u64,
     /// When a film can be found, read from TMDB before its first search.
     pub availability: Option<crate::wanted::Availability>,
+    /// Who or what asked for it, recorded when it was created; absent from
+    /// older records, whose origin [`crate::activity::origin_of`] derives.
+    pub origin: Option<crate::activity::Origin>,
+    /// What the last automatic search found.
+    pub search: Option<crate::activity::SearchSummary>,
 }
 
 /// Bounds a job's subtitles, import notes and refused releases.
@@ -207,6 +212,8 @@ fn fresh_job(
         searched_at: 0,
         replacement: false,
         availability: None,
+        origin: None,
+        search: None,
     })
 }
 
@@ -641,6 +648,12 @@ impl Job {
         if let Some(availability) = &self.availability {
             value.insert("availability", availability.to_json());
         }
+        if let Some(origin) = &self.origin {
+            value.insert("origin", origin.to_json());
+        }
+        if let Some(search) = &self.search {
+            value.insert("search", search.to_json());
+        }
         value
     }
 
@@ -718,6 +731,13 @@ impl Job {
                 None | Some(Value::Null) => None,
                 Some(value) => Some(crate::wanted::Availability::from_json(value)?),
             },
+            // Both are only shown: one this version cannot read is dropped.
+            origin: map
+                .get("origin")
+                .and_then(crate::activity::Origin::from_json),
+            search: map
+                .get("search")
+                .and_then(crate::activity::SearchSummary::from_json),
         };
         if [&job.subtitles, &job.import_notes, &job.rejected_releases]
             .iter()
@@ -1933,6 +1953,14 @@ impl Store {
         }
     }
 
+    /// A job's story, or `None` for a job recorded before stories were.
+    pub fn story(&mut self, id: &str) -> Result<Option<Vec<crate::activity::Step>>> {
+        let Ok(raw) = layout::id_bytes(id) else {
+            return Ok(None);
+        };
+        self.read(None, |db| db.story(&raw))
+    }
+
     /// Retained history of one job, or of every job when `id` is empty (the
     /// first page-sized window of the global sequence).
     pub fn events(&mut self, id: &str) -> Result<Vec<Event>> {
@@ -2283,7 +2311,18 @@ impl Store {
         request: Request,
         release: RecordedRelease,
     ) -> Result<Job> {
-        self.record_upgrade(parent_id, request, release, false)
+        self.record_upgrade(parent_id, request, release, false, None)
+    }
+
+    /// An upgrade a feed or another named source found.
+    pub(crate) fn submit_upgrade_from(
+        &mut self,
+        parent_id: &str,
+        request: Request,
+        release: RecordedRelease,
+        origin: crate::activity::Origin,
+    ) -> Result<Job> {
+        self.record_upgrade(parent_id, request, release, false, Some(origin))
     }
 
     /// Records the replacement the owner asked for of the damaged current
@@ -2296,7 +2335,7 @@ impl Store {
         request: Request,
         release: RecordedRelease,
     ) -> Result<Job> {
-        self.record_upgrade(parent_id, request, release, true)
+        self.record_upgrade(parent_id, request, release, true, None)
     }
 
     fn record_upgrade(
@@ -2305,6 +2344,7 @@ impl Store {
         request: Request,
         release: RecordedRelease,
         replacement: bool,
+        origin: Option<crate::activity::Origin>,
     ) -> Result<Job> {
         request.validate()?;
         release.validate()?;
@@ -2390,6 +2430,8 @@ impl Store {
                 searched_at: 0,
                 replacement,
                 availability: None,
+                origin,
+                search: None,
             };
             db.commit_jobs(vec![job.clone()], "library upgrade recorded")?;
             Ok(job)
@@ -2638,13 +2680,24 @@ impl Store {
             job.imports = vec![file];
             job.release = Some(release);
             job.monitored = monitored;
+            job.origin = Some(crate::activity::Origin::new("import"));
             db.commit_jobs(vec![job.clone()], "library file adopted")?;
             Ok((job, true))
         })
     }
 
     pub fn submit(&mut self, request: Request) -> Result<Job> {
-        self.submit_with_mapping(request, None, None, None)
+        self.submit_with_mapping(request, None, None, None, None)
+    }
+
+    /// Records a request with who or what asked for it. An existing request
+    /// keeps its own origin.
+    pub fn submit_from(
+        &mut self,
+        request: Request,
+        origin: crate::activity::Origin,
+    ) -> Result<Job> {
+        self.submit_with_mapping(request, None, None, None, Some(origin))
     }
 
     /// Records the release an operator chose for a request, creating the
@@ -2673,7 +2726,8 @@ impl Store {
                 let mut job = fresh_job(key, request, None, None, None)?;
                 job.acquisition_url = Some(url);
                 job.release = Some(release);
-                db.commit_jobs(vec![job.clone()], "release chosen manually")?;
+                job.origin = Some(crate::activity::Origin::new("manual"));
+                db.commit_jobs(vec![job.clone()], crate::activity::MANUAL_RELEASE)?;
                 return Ok(job);
             };
             if job.state == "ready" || !job.imports.is_empty() {
@@ -2714,18 +2768,30 @@ impl Store {
             job.files.clear();
             job.progress = 0.0;
             job.updated_at = at;
-            db.commit_jobs(vec![job.clone()], "release chosen manually")?;
+            db.commit_jobs(vec![job.clone()], crate::activity::MANUAL_RELEASE)?;
             Ok(job)
         })
     }
 
+    /// A requester's request whose origin is read from its provenance.
+    #[cfg(test)]
     pub(crate) fn submit_requester(
         &mut self,
         request: Request,
         provenance: crate::requesters::Provenance,
     ) -> Result<Job> {
+        self.submit_requester_from(request, provenance, None)
+    }
+
+    /// A requester's request, with the watchlist or IRC rule that asked.
+    pub(crate) fn submit_requester_from(
+        &mut self,
+        request: Request,
+        provenance: crate::requesters::Provenance,
+        origin: Option<crate::activity::Origin>,
+    ) -> Result<Job> {
         crate::requesters::Provenance::from_json(&provenance.to_json())?;
-        self.submit_with_mapping(request, None, None, Some(provenance))
+        self.submit_with_mapping(request, None, None, Some(provenance), origin)
     }
 
     pub fn submit_pack(&mut self, request: Request, path: String) -> Result<Job> {
@@ -2736,7 +2802,7 @@ impl Store {
         {
             return Err("Pack mapping requires an episode torrent request".into());
         }
-        self.submit_with_mapping(request, Some(path), None, None)
+        self.submit_with_mapping(request, Some(path), None, None, None)
     }
 
     pub(crate) fn submit_auto_pack(
@@ -2754,7 +2820,7 @@ impl Store {
         {
             return Err("Automatic pack provenance requires its mapped catalog season".into());
         }
-        self.submit_with_mapping(request, Some(path), Some(origin), None)
+        self.submit_with_mapping(request, Some(path), Some(origin), None, None)
     }
 
     fn submit_with_mapping(
@@ -2763,6 +2829,7 @@ impl Store {
         pack_file: Option<String>,
         pack_origin: Option<crate::pack::PackOrigin>,
         requester: Option<crate::requesters::Provenance>,
+        origin: Option<crate::activity::Origin>,
     ) -> Result<Job> {
         request.validate()?;
         let key = request.canonical_key();
@@ -2788,7 +2855,8 @@ impl Store {
             if db.exists(&layout::shared_media_key(&media))? {
                 return Err("Episode already belongs to immutable shared-file ownership".into());
             }
-            let job = fresh_job(key, request, pack_file, pack_origin, requester)?;
+            let mut job = fresh_job(key, request, pack_file, pack_origin, requester)?;
+            job.origin = origin;
             db.commit_jobs(vec![job.clone()], "request recorded")?;
             Ok(job)
         })
@@ -2908,6 +2976,8 @@ impl Store {
                 searched_at: 0,
                 replacement: false,
                 availability: None,
+                origin: None,
+                search: None,
             });
         }
         self.mutate(|db| {
@@ -2946,7 +3016,17 @@ impl Store {
         })
     }
 
-    pub fn update(&mut self, mut job: Job) -> Result<()> {
+    pub fn update(&mut self, job: Job) -> Result<()> {
+        self.update_with(job, None)
+    }
+
+    /// An update whose history message says what it is, such as a release
+    /// a feed routed.
+    pub(crate) fn update_as(&mut self, job: Job, message: &str) -> Result<()> {
+        self.update_with(job, Some(message))
+    }
+
+    fn update_with(&mut self, mut job: Job, message: Option<&str>) -> Result<()> {
         self.mutate(|db| {
             let current = db.get(&job.id)?.ok_or_else(|| "unknown job".to_owned())?;
             // The original language may be learnt once; a stale copy keeps it.
@@ -2964,6 +3044,7 @@ impl Store {
                 || current.requester != job.requester
                 || current.irc_origin != job.irc_origin
                 || current.replacement != job.replacement
+                || current.origin != job.origin
             {
                 return Err("job identity is immutable".to_owned());
             }
@@ -3021,10 +3102,8 @@ impl Store {
                 job.lease_id = None;
                 job.lease_until = 0;
             }
-            let message = job
-                .last_error
-                .clone()
-                .unwrap_or_else(|| "state updated".to_owned());
+            let fallback = job.last_error.as_deref().unwrap_or("state updated");
+            let message = message.unwrap_or(fallback).to_owned();
             if job.shared_upgrade.is_some() && job.state == "ready" && current.state != "ready" {
                 return db.finish_group_owner(job);
             }

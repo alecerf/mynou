@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 pub mod access;
+pub mod activity;
 pub mod bencode;
 pub mod config;
 pub mod crypto;
