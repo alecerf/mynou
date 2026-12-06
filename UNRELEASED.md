@@ -1,6 +1,6 @@
 ## Fixed: The log says why a TLS connection failed
 
-When a server ended a TLS connection with an alert, the log only said "IRC: read failed or timed out" or "Unable to read HTTP response or deadline exceeded". It now names the alert, such as a server that requires a client certificate, and tells a timeout from a server that closed the connection. A TLS 1.2 warning no longer breaks the connection, as TLS allows.
+When a server ended a TLS connection with an alert, the log only said "TLS alert from server" for an IRC source, and "Unable to read HTTP response or deadline exceeded" for an HTTPS request. It now names the alert, such as a server that requires a client certificate, and an HTTPS request tells a timeout from a server that closed the connection, as IRC sources already do. A TLS 1.2 warning no longer breaks the connection, as TLS allows.
 
 ## Fixed: IRC connections no longer announce HTTP
 
