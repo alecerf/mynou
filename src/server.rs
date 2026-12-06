@@ -1411,12 +1411,21 @@ pub(crate) fn route(
                 let paused = optional_boolean(&value, "paused")?.unwrap_or(false);
                 return Ok((200, engine.add_transfer(&metadata, folder, paused)?));
             }
+            if method == "GET"
+                && (path == "/api/transfers/rows" || path.starts_with("/api/transfers/rows?"))
+            {
+                let query = crate::torrent::rows::RowQuery::parse(
+                    path.split_once('?').map_or("", |(_, query)| query),
+                )?;
+                return Ok((200, engine.transfer_rows(&query)?));
+            }
             if method == "POST" && path == "/api/transfers/control" {
-                let value = control_body(body, &["action", "ids"], false)?;
+                let value = control_body(body, &["action", "ids", "delete_files"], false)?;
                 let action = value
                     .get("action")
                     .and_then(Value::as_str)
-                    .ok_or("action must be pause, resume or recheck")?;
+                    .ok_or("action must be pause, resume, recheck or remove")?;
+                let delete_files = optional_boolean(&value, "delete_files")?.unwrap_or(false);
                 let ids = value
                     .get("ids")
                     .and_then(Value::as_array)
@@ -1436,7 +1445,7 @@ pub(crate) fn route(
                             .ok_or("ids must be a list of transfer identities")
                     })
                     .collect::<std::result::Result<Vec<_>, _>>()?;
-                return Ok((200, engine.control_transfers(action, &ids)?));
+                return Ok((200, engine.control_transfers(action, &ids, delete_files)?));
             }
             if let Some(tail) = path.strip_prefix("/api/transfers/") {
                 let (tail, query) = tail.split_once('?').unwrap_or((tail, ""));

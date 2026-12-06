@@ -671,7 +671,20 @@ torrents** off; missing pieces download only while it is on. Mynou never
 writes into a file that has other hard links, and never deletes these files.
 Add `"paused": true` to check a torrent without seeding it, then resume it
 with `POST /api/transfers/control` and `{"action": "resume", "ids": […]}`, up
-to 500 at a time; `pause` and `recheck` work the same way.
+to 500 at a time; `pause`, `recheck` and `remove` work the same way, and
+`remove` deletes the downloaded files too with `"delete_files": true`.
+</details>
+
+<details>
+<summary><strong>Can I see every transfer at once, as in a torrent client?</strong></summary>
+
+Yes: **Transfers** lists them all in one table that sorts on any column and
+filters by status, category or tracker, with the transfers whose tracker
+reports an error in a group of their own. Select rows to pause, resume, check
+or remove them together, and press `?` for the keyboard shortcuts. Scripts read
+the same rows with `GET /api/transfers/rows`, which takes `state`, `tracker`,
+`tracker_status`, `category`, `q`, `sort`, `order`, `offset` and `limit`.
+Tracker hosts never include the announce path, so passkeys stay private.
 </details>
 
 <details>

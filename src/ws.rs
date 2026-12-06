@@ -60,10 +60,112 @@ enum Watch {
     /// The records written to the log from the subscription on, each once,
     /// with what the log takes on disk.
     Log { cursor: u64 },
+    /// Every transfer as a row of the transfer table: all of them first,
+    /// then every `FAST` only the rows that changed and those that left.
+    Rows { due: Instant, sent: Sent },
 }
 
-/// A fixed topic, `transfer:ID` for the details of one native transfer, or
-/// `logs` for the log as it is written.
+/// The transfer rows a socket sent, to send next only what changed.
+#[derive(Default)]
+struct Sent {
+    started: bool,
+    /// Each row as last sent, by transfer identity.
+    rows: BTreeMap<String, String>,
+    /// The counts and speeds over every transfer, as last sent.
+    totals: Option<String>,
+    error: Option<String>,
+}
+
+/// Bytes of rows in one message: what changed at once, such as every row of
+/// a first push, goes in as many messages as it takes.
+const ROWS_BUDGET: usize = MAX_MESSAGE / 2;
+/// The fields of the transfer table that hold over every transfer.
+const TOTALS: [&str; 6] = [
+    "total",
+    "truncated",
+    "counts",
+    "down_bps",
+    "up_bps",
+    "free_bytes",
+];
+
+/// The messages that bring a page from what `sent` holds to `table`, the
+/// reply of `GET /api/transfers/rows`. The first message of a first push
+/// says `reset`: the page then forgets the rows it held. The last says
+/// `done`, with the identities that left and the counts and speeds over
+/// every transfer. Nothing is sent when nothing changed.
+fn row_messages(name: &str, table: &Value, sent: &mut Sent, budget: usize) -> Vec<String> {
+    let reset = !sent.started;
+    let mut rows = BTreeMap::new();
+    let mut changed = Vec::new();
+    let listed = table.get("rows").and_then(Value::as_array);
+    for row in listed.unwrap_or_default() {
+        let Some(id) = row.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let text = json::stringify(row);
+        if reset || sent.rows.get(id) != Some(&text) {
+            changed.push(text.clone());
+        }
+        rows.insert(id.to_owned(), text);
+    }
+    let removed: Vec<Value> = sent
+        .rows
+        .keys()
+        .filter(|id| !rows.contains_key(*id))
+        .map(|id| Value::String(id.clone()))
+        .collect();
+    let mut totals = Value::object();
+    for key in TOTALS {
+        totals.insert(key, table.get(key).cloned().unwrap_or(Value::Null));
+    }
+    let totals_text = json::stringify(&totals);
+    let same = sent.totals.as_deref() == Some(totals_text.as_str());
+    if !reset && changed.is_empty() && removed.is_empty() && same {
+        return Vec::new();
+    }
+    let mut chunks = vec![Vec::new()];
+    let mut bytes = 0;
+    for text in changed {
+        if bytes > 0 && bytes + text.len() > budget {
+            chunks.push(Vec::new());
+            bytes = 0;
+        }
+        bytes += text.len() + 1;
+        if let Some(chunk) = chunks.last_mut() {
+            chunk.push(text);
+        }
+    }
+    let last = chunks.len() - 1;
+    let mut messages = Vec::with_capacity(chunks.len());
+    for (at, chunk) in chunks.into_iter().enumerate() {
+        let mut rest = if at == last {
+            totals.clone()
+        } else {
+            Value::object()
+        };
+        rest.insert("reset", reset && at == 0);
+        rest.insert("done", at == last);
+        if at == last {
+            rest.insert("removed", Value::Array(removed.clone()));
+        }
+        let rest = json::stringify(&rest);
+        let rest = rest.strip_prefix('{').unwrap_or(&rest);
+        let rows = chunk.join(",");
+        messages.push(format!(
+            "{{\"topic\":\"{name}\",\"status\":200,\"data\":{{\"rows\":[{rows}],{rest}}}"
+        ));
+    }
+    sent.started = true;
+    sent.rows = rows;
+    sent.totals = Some(totals_text);
+    sent.error = None;
+    messages
+}
+
+/// A fixed topic, `transfer:ID` for the details of one native transfer,
+/// `transfer-rows` for the transfer table, or `logs` for the log as it is
+/// written.
 fn topic(name: &str) -> Option<Watch> {
     let route = |path: String, every| Watch::Route {
         path,
@@ -77,6 +179,12 @@ fn topic(name: &str) -> Option<Watch> {
     if name == "logs" {
         return Some(Watch::Log {
             cursor: logs::cursor(),
+        });
+    }
+    if name == "transfer-rows" {
+        return Some(Watch::Rows {
+            due: Instant::now(),
+            sent: Sent::default(),
         });
     }
     let id = name.strip_prefix("transfer:")?;
@@ -442,6 +550,32 @@ pub fn serve(
                         send(stream, 1, text.as_bytes())?;
                     }
                 }
+                Watch::Rows { due, sent } => {
+                    if now < *due {
+                        continue;
+                    }
+                    *due = now + FAST;
+                    let query = crate::torrent::rows::RowQuery::default();
+                    let messages = match engine.transfer_rows(&query) {
+                        Ok(table) => row_messages(name, &table, sent, ROWS_BUDGET),
+                        Err(e) if sent.error.as_deref() == Some(e.as_str()) => Vec::new(),
+                        Err(e) => {
+                            let text = format!(
+                                "{{\"topic\":\"{name}\",\"status\":400,\"data\":{}}}",
+                                failure(&e)
+                            );
+                            // Rows sent again in full once the table is back.
+                            *sent = Sent {
+                                error: Some(e),
+                                ..Sent::default()
+                            };
+                            vec![text]
+                        }
+                    };
+                    for text in messages.iter().filter(|text| text.len() <= MAX_MESSAGE) {
+                        send(stream, 1, text.as_bytes())?;
+                    }
+                }
             }
         }
         if now.duration_since(heard) > IDLE_LIMIT {
@@ -541,6 +675,89 @@ mod tests {
         assert!(offers_subprotocol("other, mynou.v1"));
         assert!(!offers_subprotocol(""));
         assert!(!offers_subprotocol("mynou.v2"));
+    }
+
+    fn rows_table(rows: &[(&str, u32)], up: u32) -> Value {
+        let mut list = Vec::new();
+        for (id, speed) in rows {
+            let mut row = Value::object();
+            row.insert("id", *id);
+            row.insert("up_bps", *speed);
+            list.push(row);
+        }
+        let mut table = Value::object();
+        table.insert("rows", Value::Array(list));
+        table.insert("total", rows.len() as u32);
+        table.insert("up_bps", up);
+        table
+    }
+
+    /// What a message of the transfer table says.
+    struct Delta {
+        reset: bool,
+        done: bool,
+        rows: Vec<String>,
+        removed: Vec<String>,
+        total: Option<u64>,
+        up: Option<u64>,
+    }
+
+    fn delta(text: &str) -> Delta {
+        let message = json::parse(text).unwrap();
+        assert_eq!(message.get("topic").and_then(Value::as_str), Some("rows"));
+        assert_eq!(message.get("status").and_then(Value::as_u64), Some(200));
+        let content = message.get("data").cloned().unwrap();
+        let flag = |key: &str| content.get(key).and_then(Value::as_bool).unwrap();
+        let list = |key: &str| -> Vec<String> {
+            let values = content.get(key).and_then(Value::as_array);
+            let ids = values.unwrap_or_default().iter();
+            ids.filter_map(|value| value.get("id").unwrap_or(value).as_str())
+                .map(str::to_owned)
+                .collect()
+        };
+        Delta {
+            reset: flag("reset"),
+            done: flag("done"),
+            rows: list("rows"),
+            removed: list("removed"),
+            total: content.get("total").and_then(Value::as_u64),
+            up: content.get("up_bps").and_then(Value::as_u64),
+        }
+    }
+
+    #[test]
+    fn transfer_rows_go_whole_then_only_as_they_change() {
+        let mut sent = Sent::default();
+        let all = rows_table(&[("a", 1), ("b", 2), ("c", 3)], 6);
+        let first = row_messages("rows", &all, &mut sent, 1_000);
+        assert_eq!(first.len(), 1);
+        let first = delta(&first[0]);
+        assert!(first.reset && first.done);
+        assert_eq!(first.rows, ["a", "b", "c"]);
+        assert!(first.removed.is_empty());
+        assert_eq!(first.total, Some(3));
+        // Nothing changed: nothing goes.
+        assert!(row_messages("rows", &all, &mut sent, 1_000).is_empty());
+        // A row changed and another left.
+        let fewer = rows_table(&[("a", 1), ("b", 5)], 6);
+        let next = delta(&row_messages("rows", &fewer, &mut sent, 1_000)[0]);
+        assert!(!next.reset && next.done);
+        assert_eq!(next.rows, ["b"]);
+        assert_eq!(next.removed, ["c"]);
+        assert_eq!(next.total, Some(2));
+        // Only the speed over every transfer changed.
+        let faster = rows_table(&[("a", 1), ("b", 5)], 7);
+        let next = delta(&row_messages("rows", &faster, &mut sent, 1_000)[0]);
+        assert!(next.rows.is_empty() && next.removed.is_empty());
+        assert_eq!(next.up, Some(7));
+        // A first push beyond the budget is split: reset first, done last.
+        let mut fresh = Sent::default();
+        let split = row_messages("rows", &faster, &mut fresh, 10);
+        assert_eq!(split.len(), 2);
+        let (head, tail) = (delta(&split[0]), delta(&split[1]));
+        assert!(head.reset && !head.done && !tail.reset && tail.done);
+        assert_eq!((head.rows, head.total), (vec!["a".into()], None));
+        assert_eq!((tail.rows, tail.total), (vec!["b".into()], Some(2)));
     }
 
     #[test]

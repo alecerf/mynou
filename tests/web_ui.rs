@@ -255,6 +255,18 @@ fn calls_and_subscriptions_use_the_existing_routes(server: &Server) {
     topics.sort();
     assert_eq!(topics, ["jobs", "status"]);
 
+    // Without native downloads, the transfer table says why, once.
+    send(&mut socket, r#"{"subscribe":["transfer-rows"]}"#);
+    let push = loop {
+        let push = next_json(&mut socket);
+        if push.get("topic").and_then(json::Value::as_str) == Some("transfer-rows") {
+            break push;
+        }
+    };
+    assert_eq!(push.get("status").and_then(json::Value::as_u64), Some(400));
+    let error = push.get("data").and_then(|data| data.get("error"));
+    assert!(error.and_then(json::Value::as_str).is_some());
+
     // An unmasked client frame is a protocol violation: the server closes.
     socket.write_all(&[0x81, 0x01, b'x']).unwrap();
     loop {
