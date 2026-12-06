@@ -363,6 +363,10 @@ impl Engine {
                 }
                 state.consecutive_failures = 0;
                 state.last = tally;
+            } else if outcome == "busy" {
+                // Another request holds the source: this round is skipped and
+                // tried again soon. Nothing failed, so no backoff builds up.
+                crate::debug!("Feed {}: source busy, polling again soon", source.name);
             } else {
                 state.failures = state.failures.saturating_add(1);
                 state.consecutive_failures = state.consecutive_failures.saturating_add(1);

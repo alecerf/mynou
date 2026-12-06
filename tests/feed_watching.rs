@@ -791,6 +791,50 @@ fn a_search_never_waits_for_a_polling_source_and_both_finish() {
 }
 
 #[test]
+fn a_poll_that_finds_its_source_busy_skips_the_round_without_failing() {
+    let dir = Directory::new();
+    let feed = Feed::open(rss(&[item("Fixture.Movie.2024.1080p.WEB-DL", 1, 5)]));
+    let engine = open(&dir, vec![source("feed-a", &feed, "rss")]);
+    feed.hold.store(true, Ordering::Release);
+    let search = {
+        let engine = engine.clone();
+        thread::spawn(move || {
+            let _ = integrations::search(&engine.config, &movie("Fixture Movie", 7));
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while feed.requests() == 0 {
+        assert!(Instant::now() < deadline, "No search reached the feed");
+        thread::sleep(Duration::from_millis(2));
+    }
+    // The search holds the source: the poll skips this round.
+    for _ in 0..3 {
+        let report = engine.feeds_poll(None, true).unwrap();
+        assert_eq!(outcome(first(&report)), "busy");
+    }
+    assert_eq!(feed.requests(), 1);
+    let row = status(&engine, 0);
+    assert_eq!(text(&row, "last_outcome"), "busy");
+    assert_eq!(text(&row, "failures"), "0");
+    assert_eq!(num(&row, "consecutive_failures"), 0);
+    assert!(num(&row, "next_poll_in_secs") <= 10);
+    feed.respond(503, "", "unavailable".into());
+    feed.hold.store(false, Ordering::Release);
+    search.join().unwrap();
+    // The busy rounds built no backoff: a real failure next is the first one.
+    let report = engine.feeds_poll(None, true).unwrap();
+    assert_eq!(outcome(first(&report)), "source_unavailable");
+    let row = status(&engine, 0);
+    assert_eq!(num(&row, "consecutive_failures"), 1);
+    assert!(num(&row, "next_poll_in_secs") <= 30);
+    feed.set(rss(&[item("Fixture.Movie.2024.1080p.WEB-DL", 1, 5)]));
+    assert_eq!(
+        outcome(first(&engine.feeds_poll(None, true).unwrap())),
+        "ok"
+    );
+}
+
+#[test]
 fn irc_and_feed_share_one_selection_and_the_later_path_cannot_replace_it() {
     let dir = Directory::new();
     let feed = Feed::open(rss(&[item("Fixture.Movie.2024.1080p.WEB-DL", 1, 5)]));
