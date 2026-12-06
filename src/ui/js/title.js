@@ -193,7 +193,7 @@ function paint(first) {
   if (film()) part('files', [d.versions, d.replacements, d.damaged], () => paintFiles(d));
   else part('seasons', [d.episodes, d.versions, d.series, d.exclusions, d.damaged, d.title?.seasons], () => paintSeasons(d));
   part('settings', [d.series, d.versions.map((v) => [v.id, v.monitored]), tmdbOf(d)], () => paintSettings(d));
-  part('history', [d.history], () => paintHistory(d));
+  part('history', d.kind === 'series' ? [d.kind, tmdbOf(d)] : [tmdbOf(d), d.history.map((job) => [job.id, job.state])], () => paintHistory(d));
   part('earlier', [d.versions.map((v) => v.id)], () => paintEarlier(d));
   reveal(first);
 }
@@ -562,7 +562,8 @@ function episodeRow(d, episode, version, rows) {
 
 /** An episode's file, tracks and history, read when it is opened. */
 function episodeMore(d, episode, version, into) {
-  const history = h('div', {}, skeleton('lines', 2));
+  const tmdb = tmdbOf(d);
+  const subject = tmdb != null ? { kind: 'episode', tmdb_id: tmdb, season: episode.season, episode: episode.episode } : version ? { job: version.id } : null;
   const share = titleHref('series', d.id, episode.season, episode.episode);
   into.replaceChildren(
     version ? versionFacts(version) : null,
@@ -570,11 +571,8 @@ function episodeMore(d, episode, version, into) {
     version?.release_title ? h('p', { class: 'release-title' }, version.release_title) : null,
     version?.present ? (() => { const tracks = h('div', { class: 'tracks' }); readTracks(version.id, tracks); return tracks; })() : null,
     h('h3', { class: 'episode-history-title' }, 'History'),
-    history,
+    titleHistory(subject, { empty: 'Mynou has not looked for this episode yet.' }),
     share ? h('a', { class: 'text-link', href: share }, 'Link to this episode') : null);
-  link.call('GET', `/api/library/titles/series/${encodeURIComponent(d.id)}?season=${episode.season}&episode=${episode.episode}`)
-    .then((answer) => history.replaceChildren(titleHistory(answer.history, { empty: 'Mynou has not looked for this episode yet.' })),
-      (error) => history.replaceChildren(h('p', { class: 'error' }, error.message)));
 }
 
 /** Looks for a pack of the whole season and, once the owner agrees, downloads it. */
@@ -729,12 +727,18 @@ function paintSettings(d) {
 
 function paintHistory(d) {
   const section = page.sections.history;
+  const tmdb = tmdbOf(d);
   if (d.kind === 'series') {
-    section.replaceChildren(heading('History', 'Where each episode came from: open an episode to see its requests, downloads and upgrades.'));
+    const hint = 'Where each episode came from: who asked for it, the release and each step to the library. An episode shows its own when opened.';
+    if (tmdb == null) { section.replaceChildren(heading('History', hint)); return; }
+    const show = h('button', { type: 'button', class: 'secondary' }, icon('jobs'), 'Show every episode');
+    show.addEventListener('click', () => show.replaceWith(titleHistory({ kind: 'series', tmdb_id: tmdb }, { episodes: true, empty: 'Mynou has no record of how these episodes arrived.' })));
+    section.replaceChildren(heading('History', hint), show);
     return;
   }
-  section.replaceChildren(heading('History', 'Where it came from: each request, upgrade and replacement, newest first.'),
-    titleHistory(d.history, { empty: 'Mynou has no record of how this title arrived.' }));
+  const subject = tmdb != null && d.kind === 'movie' ? { kind: 'movie', tmdb_id: tmdb } : d.history[0] ? { job: d.history[0].id } : null;
+  section.replaceChildren(heading('History', 'Where it came from: who asked for it, the release and each step to the library, for every version.'),
+    titleHistory(subject, { empty: 'Mynou has no record of how this title arrived.' }));
 }
 
 // ------------------------------------------------------ earlier versions --
