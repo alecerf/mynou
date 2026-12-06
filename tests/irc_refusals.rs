@@ -83,7 +83,10 @@ fn secretless(what: &str, text: &str) {
     for name in ["MYNOU_TEST_SECRET_A", "MYNOU_TEST_SECRET_B"] {
         assert!(!text.contains(&secret(name)), "{what} exposed {name}");
     }
-    assert!(!text.contains("invite mynou-"), "{what} exposed the command");
+    assert!(
+        !text.contains("invite mynou-"),
+        "{what} exposed the command"
+    );
 }
 fn greeted(stream: &mut TcpStream) {
     assert_eq!(line(stream), "NICK mynou");
