@@ -1296,6 +1296,13 @@ fn shared_requests_expose_one_transfer_and_apply_controls_to_both_requests() {
     redacted(&snapshot);
 }
 
+/// Deterministic synthetic bytes for the table test's one complete transfer.
+fn table_bytes(length: usize) -> Vec<u8> {
+    (0..length)
+        .map(|index| ((index * 131 + 7) % 251) as u8)
+        .collect()
+}
+
 fn names(table: &Value) -> Vec<String> {
     let rows = table.get("rows").unwrap().as_array().unwrap();
     rows.iter()
@@ -1314,7 +1321,7 @@ fn the_transfer_table_sorts_filters_pages_and_removes_every_transfer() {
     let root = scratch.0.join("engine");
     let cfg = engine_config(&root);
     let client = Client::open(cfg.downloads.clone()).unwrap();
-    let torrent = Torrent::single(&scratch.0.join("source"), a, payload(3 * BLOCK, 7));
+    let torrent = Torrent::single(&scratch.0.join("source"), a, table_bytes(3 * BLOCK));
     let alpha = client.ensure(torrent.path.to_str().unwrap()).unwrap().id;
     // A tracker whose path carries a private key, which no row may show.
     let tracker = "http%3A%2F%2F127.0.0.1%3A1%2Fprivate-key%2Fannounce";
