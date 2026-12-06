@@ -1,6 +1,8 @@
 //! Imports that finish together: the episodes of one season pack take turns
 //! for the library folder instead of failing, and a replacement that failed
-//! once its download was complete imports that download when asked again.
+//! once its download was complete imports that download when asked again,
+//! whether a single release or a season pack, without refusing its release
+//! or looking for another one.
 //! Synthetic titles, a synthetic catalog and indexer, and local peers only.
 use crate::automatic_pack_support::{Provider, configure, release};
 use crate::library_support::{Directory, demo_lasting, library_ids, run_until};
@@ -16,7 +18,10 @@ use mynou::{
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -311,4 +316,255 @@ fn a_replacement_that_failed_after_its_download_imports_it_when_asked_again() {
     assert_eq!(fs::read(&placed).unwrap(), DEMO);
     assert!(!broken.exists());
     assert_eq!(text(&last_replacement(&engine), "status"), "replaced");
+}
+
+/// The replacement of the damaged files of season 1.
+const SEASON: &str = concat!(
+    r#"{"action":"replace","items":[{"kind":"season","tmdb_id":42,"season":1,"#,
+    r#""title":"Fixture Series","year":2024}]}"#
+);
+
+/// Three damaged episodes a season pack replaces, each new version waiting
+/// for the library folder another import holds once its download is done.
+struct PackReplacement {
+    engine: Arc<Engine>,
+    seed: Option<Seeder>,
+    busy: fs::File,
+    provider: Provider,
+    /// The damaged files, by episode.
+    broken: Vec<PathBuf>,
+    /// The new versions, by episode.
+    children: Vec<String>,
+    _catalog: Catalog,
+    _pack: Torrent,
+    // Dropped last: the temporary folder the others use.
+    _directory: Directory,
+}
+
+impl PackReplacement {
+    fn start() -> Self {
+        let directory = Directory::new();
+        let catalog = catalog(3);
+        let provider = Provider::open();
+        let files = (1..=3)
+            .map(|n| (PathBuf::from(format!("S01E{n:02}.mp4")), DEMO.to_vec()))
+            .collect();
+        let pack = Torrent::multiple(&directory.0.join("pack"), "Fixture.Series.S01", files);
+        let seed = Seeder::open(&directory.0.join("seed"), &[&pack]);
+        provider.releases(vec![release(
+            PACK,
+            &pack.magnet(seed.client.listen_port()),
+            5,
+        )]);
+        let cfg = config(&directory, &catalog, &provider);
+        let engine = Engine::open(cfg.clone()).unwrap();
+        engine
+            .track_series_with_policy(&request(), false, false, false)
+            .unwrap();
+        // Where Mynou's own layout puts the season: the replacement finds the
+        // files of a title it knows nothing of there.
+        let folder = cfg.series_root.join("Fixture Series/Season 01");
+        fs::create_dir_all(&folder).unwrap();
+        let broken: Vec<PathBuf> = (1..=3)
+            .map(|n| {
+                let path = folder.join(format!("Fixture Series - S01E{n:02}.mkv"));
+                fs::write(&path, damaged()).unwrap();
+                path
+            })
+            .collect();
+        let asked = control(&engine, SEASON);
+        let listed = asked
+            .get("items")
+            .and_then(Value::as_array)
+            .map_or(0, <[Value]>::len);
+        assert_eq!(listed, 3, "{}", json::stringify(&asked));
+        settle_replacements(&engine);
+        let children = broken
+            .iter()
+            .map(|path| {
+                let entry = entry_for(&engine, path);
+                assert_eq!(
+                    text(&entry, "detail"),
+                    "A season pack replaces it",
+                    "{}",
+                    json::stringify(&entry)
+                );
+                text(&entry, "replacement_job_id").to_owned()
+            })
+            .collect::<Vec<_>>();
+
+        // Another import holds the series folder while the three episodes of
+        // the pack finish, each on its own worker.
+        let busy = hold_library(&cfg.series_root);
+        let done = AtomicBool::new(false);
+        let waiting = thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Acquire) {
+                        engine.tick().unwrap();
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                });
+            }
+            let waiting = wait_until(Duration::from_secs(90), || {
+                children
+                    .iter()
+                    .all(|id| job(&engine, id).state == "importing")
+            });
+            done.store(true, Ordering::Release);
+            waiting
+        });
+        assert!(waiting, "the new versions did not reach their import");
+        Self {
+            engine,
+            seed: Some(seed),
+            busy,
+            provider,
+            broken,
+            children,
+            _catalog: catalog,
+            _pack: pack,
+            _directory: directory,
+        }
+    }
+
+    /// Records the new version `id` as failed with `error` and its one
+    /// attempt spent, as imports that lost the library folder were before
+    /// they took turns; without `keep_files`, as one that failed before its
+    /// files were verified.
+    fn fail(&self, id: &str, error: &str, keep_files: bool) {
+        let mut lost = job(&self.engine, id);
+        lost.state = "failed".into();
+        lost.attempts = 1;
+        lost.next_attempt_at = 0;
+        lost.last_error = Some(error.into());
+        if !keep_files {
+            lost.files.clear();
+        }
+        lock(&self.engine.store).unwrap().update(lost).unwrap();
+    }
+
+    /// Lets the library folder go and imports the new versions still queued.
+    fn import(&self, ready: &[usize]) {
+        let _ = self.busy.unlock();
+        for &at in ready {
+            let child = run_until(&self.engine, &self.children[at], "ready");
+            assert_eq!(fs::read(&child.imports[0]).unwrap(), DEMO);
+            assert!(!self.broken[at].exists());
+        }
+    }
+
+    fn jobs(&self) -> usize {
+        lock(&self.engine.store).unwrap().list().unwrap().len()
+    }
+
+    fn searches(&self) -> usize {
+        self.provider.calls.lock().unwrap().len()
+    }
+}
+
+/// The newest entry of the replacement list for the file at `path`.
+fn entry_for(engine: &Engine, path: &Path) -> Value {
+    let page = engine.replacements("limit=200").unwrap();
+    page.get("items")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .rev()
+                .find(|entry| text(entry, "path") == path.to_str().unwrap())
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("{}: {}", path.display(), json::stringify(&page)))
+}
+
+#[test]
+fn a_pack_whose_imports_lost_the_library_imports_the_rest_from_its_transfer_when_asked_again() {
+    let mut fixture = PackReplacement::start();
+    let lost = format!("{BUSY}: lock acquisition failed because the operation would block");
+    // Two of the three imports lost the library folder and failed, as they
+    // did before imports took turns; the first one imports.
+    fixture.fail(&fixture.children[1], &lost, true);
+    fixture.fail(&fixture.children[2], &lost, true);
+    fixture.import(&[0]);
+    let engine = &fixture.engine;
+    let first = job(engine, &fixture.children[0]);
+    for (at, broken) in fixture.broken.iter().enumerate().skip(1) {
+        let failed = job(engine, &fixture.children[at]);
+        assert_eq!(failed.state, "failed");
+        assert_eq!(failed.download_id, first.download_id, "one transfer");
+        assert_eq!(text(&entry_for(engine, broken), "status"), "failed");
+        // A busy library refuses no release, and the damaged file's own
+        // release is still the one it came from, not the pack.
+        let parent = job(engine, failed.upgrade_parent.as_deref().unwrap());
+        assert!(failed.rejected_releases.is_empty());
+        assert!(parent.rejected_releases.is_empty());
+        assert_ne!(parent.release.as_ref().unwrap().title, PACK);
+        assert_eq!(fs::read(broken).unwrap(), damaged());
+    }
+
+    // Asked again with no peer left: the sound episode is kept, the other
+    // two import what the transfer holds, with no search and no new version.
+    drop(fixture.seed.take());
+    let (searches, jobs) = (fixture.searches(), fixture.jobs());
+    control(engine, SEASON);
+    settle_replacements(engine);
+    let sound = entry_for(engine, &fixture.broken[0].with_extension("mp4"));
+    assert_eq!(text(&sound, "status"), "sound");
+    for (at, broken) in fixture.broken.iter().enumerate().skip(1) {
+        let entry = entry_for(engine, broken);
+        assert_eq!(
+            text(&entry, "status"),
+            "queued",
+            "{}",
+            json::stringify(&entry)
+        );
+        assert_eq!(text(&entry, "replacement_job_id"), fixture.children[at]);
+    }
+    assert_eq!(fixture.searches(), searches);
+    assert_eq!(fixture.jobs(), jobs);
+    fixture.import(&[1, 2]);
+    for (at, broken) in fixture.broken.iter().enumerate() {
+        let ready = job(engine, &fixture.children[at]);
+        assert_eq!(ready.download_id, first.download_id);
+        assert_eq!(text(&entry_for(engine, broken), "status"), "replaced");
+    }
+}
+
+#[test]
+fn a_season_pack_an_earlier_replacement_failed_with_is_taken_again() {
+    let fixture = PackReplacement::start();
+    // One new version failed before its files were verified, for a reason
+    // that is not its release; the two others import.
+    fixture.fail(
+        &fixture.children[2],
+        "the transfer stopped before its files were verified",
+        false,
+    );
+    fixture.import(&[0, 1]);
+    let engine = &fixture.engine;
+    let first = job(engine, &fixture.children[0]);
+
+    // Asked again: the season pack is searched for, and the pack of the
+    // earlier attempt is neither used up nor refused. The earlier attempt
+    // goes on with its transfer: no new version is recorded.
+    let jobs = fixture.jobs();
+    control(engine, SEASON);
+    settle_replacements(engine);
+    let entry = entry_for(engine, &fixture.broken[2]);
+    assert_eq!(
+        text(&entry, "detail"),
+        "A season pack replaces it",
+        "{}",
+        json::stringify(&entry)
+    );
+    assert_eq!(text(&entry, "replacement_job_id"), fixture.children[2]);
+    assert_eq!(fixture.jobs(), jobs);
+    fixture.import(&[2]);
+    let ready = job(engine, &fixture.children[2]);
+    assert_eq!(ready.download_id, first.download_id);
+    assert_eq!(
+        text(&entry_for(engine, &fixture.broken[2]), "status"),
+        "replaced"
+    );
 }
