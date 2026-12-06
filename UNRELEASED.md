@@ -13,3 +13,7 @@ TLS 1.3 servers without ChaCha20-Poly1305 fell back to TLS 1.2 or refused Mynou:
 ## Changed: Trust anchors are read once
 
 Mynou read and parsed its certificate bundle for every HTTPS and IRC connection. It now keeps the parsed certificates and reads the file again only when it changes.
+
+## Added: Client identities for chosen trackers
+
+Some private trackers accept only the clients they list. **Settings → Downloads → Client identity**, or `downloads.client_identities`, now names tracker hosts and the identity they see instead of Mynou's own: a user agent for announces, a peer ID prefix and, optionally, the client name of the extension handshake. A torrent with any matching tracker uses that identity in all its HTTP and UDP announces and its peer handshakes, so it never shows two peer IDs; when several entries match, the first wins. The rest of the peer ID comes from the random part Mynou keeps, so it stays the same across restarts. The list is empty by default and every value comes from it. A change applies from the next announce and new peer connections, and `GET /api/transfers/{id}` says which entry a transfer uses. The README's question on client identities lists what stays as Mynou sends it, such as the announce's other parameters.
