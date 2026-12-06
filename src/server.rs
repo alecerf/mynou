@@ -956,6 +956,30 @@ pub(crate) fn route(
             let entries = crate::library::Adoption::list(value.get("entries"))?;
             Ok((200, engine.adopt(&entries, apply)?))
         }
+        ("GET", path)
+            if path == "/api/library/check" || path.starts_with("/api/library/check?") =>
+        {
+            let query = path.split_once('?').map_or("", |(_, query)| query);
+            Ok((200, engine.library_check(query)?))
+        }
+        ("POST", "/api/library/check/control") => {
+            let value = control_body(
+                body,
+                &["action", "kind", "tmdb_id", "season", "title", "year"],
+                false,
+            )?;
+            Ok((200, engine.library_check_control(&value)?))
+        }
+        ("GET", path)
+            if path == "/api/library/replace" || path.starts_with("/api/library/replace?") =>
+        {
+            let query = path.split_once('?').map_or("", |(_, query)| query);
+            Ok((200, engine.replacements(query)?))
+        }
+        ("POST", "/api/library/replace/control") => {
+            let value = control_body(body, &["action", "items", "ids"], false)?;
+            Ok((200, engine.replacement_control(&value)?))
+        }
         ("POST", path) if path == "/api/search" || path.starts_with("/api/search?") => {
             let page = integrations::SearchPage::parse(
                 path.split_once('?').map_or("", |(_, query)| query),

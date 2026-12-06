@@ -711,17 +711,17 @@ impl Profile {
         if !self.is_upgrade(candidate, current, candidate_title, current_title) {
             return false;
         }
-        // Resolution, then source; an unknown resolution ranks lowest.
-        let quality = |assessment: &Assessment| {
-            let attributes = &assessment.attributes;
-            (
-                attributes.resolution.unwrap_or(0),
-                source_quality(attributes.source.as_deref()),
-            )
-        };
         let rest = |a: &Assessment| (a.rank.custom_score, a.rank.revision);
         let (offered, kept) = (quality(candidate), quality(current));
         offered > kept || (offered == kept && rest(candidate) > rest(current))
+    }
+
+    /// Whether a release assessed as `candidate` may replace a damaged file
+    /// assessed as `current`: the profile accepts it and its quality, as
+    /// [`Self::is_quality_upgrade`] compares it, is not lower. The same
+    /// quality is enough, as the file is broken rather than outdated.
+    pub fn keeps_quality(&self, candidate: &Assessment, current: &Assessment) -> bool {
+        candidate.accepted && quality(candidate) >= quality(current)
     }
 
     fn assess_title(
@@ -1508,6 +1508,15 @@ fn resolution_marker(token: &str, issues: &mut Vec<String>) -> Option<u32> {
     } else {
         None
     }
+}
+/// The quality every profile shares: resolution, then source; an unknown
+/// resolution ranks lowest.
+fn quality(assessment: &Assessment) -> (u32, usize) {
+    let attributes = &assessment.attributes;
+    (
+        attributes.resolution.unwrap_or(0),
+        source_quality(attributes.source.as_deref()),
+    )
 }
 /// A source's place on the quality scale every profile shares, from 1 up:
 /// WEB-DL and WEBRip are one quality, and an unknown source ranks 0.

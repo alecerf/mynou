@@ -129,6 +129,10 @@ pub struct Engine {
     /// An upgrade that could not delete the file it replaced: the earlier
     /// version's id and what to tell. It stays until that version is deleted.
     pub(crate) earlier_kept: Mutex<Option<(String, String)>>,
+    /// Leaf lock: the owner's check of the library for damaged files.
+    pub(crate) library_check: Mutex<crate::library::Check>,
+    /// Leaf lock: the replacements of damaged files the owner asked for.
+    pub(crate) replacements: Mutex<crate::library::Replacements>,
     pub last_series_error: Mutex<Option<String>>,
     /// The saved settings document, so that reading it never waits for storage.
     pub(crate) saved_settings: Mutex<Option<crate::json::Value>>,
@@ -395,6 +399,8 @@ impl Engine {
             stats: Mutex::new(stats::Cache::default()),
             last_upgrade_error: Mutex::new(None),
             earlier_kept: Mutex::new(None),
+            library_check: Mutex::default(),
+            replacements: Mutex::default(),
             last_series_error: Mutex::new(None),
             saved_settings: Mutex::new(saved_settings),
             pending_settings: Mutex::new(None),
@@ -1130,6 +1136,7 @@ impl Engine {
         crate::indexers::watch::start(self, handles);
         crate::indexers::cross_seed::start(self, handles);
         crate::wanted::start(self, handles);
+        crate::library::start_damage_work(self, handles);
         if self.config.updates_automatic && crate::update::executable().is_ok() {
             let engine = self.clone();
             handles.push(thread::spawn(move || {
@@ -1303,7 +1310,9 @@ impl Engine {
             } else {
                 0
             };
-            if error.starts_with(organizer::RUNTIME_MISMATCH) {
+            if error.starts_with(organizer::RUNTIME_MISMATCH)
+                || error.starts_with(crate::library::DAMAGED_DOWNLOAD)
+            {
                 // The same file would be refused again: no automatic retry.
                 // The release is refused for this title; a retry searches
                 // for another one.
@@ -1732,6 +1741,17 @@ impl Engine {
             )?
         };
         add_notes(&mut job.import_notes, &[runtime]);
+        // A replacement never trades a damaged file for another damaged one:
+        // the download is checked before it takes the file's place.
+        if job.replacement
+            && let Some(damage) = crate::media::integrity::check(source)?
+        {
+            return Err(format!(
+                "{}: the download is damaged too: {}",
+                crate::library::DAMAGED_DOWNLOAD,
+                damage.reason()
+            ));
+        }
         let root = if pack || job.request.kind == "episode" {
             &config.series_root
         } else {

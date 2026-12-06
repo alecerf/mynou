@@ -16,7 +16,7 @@ pub(crate) use automatic::NO_PACK;
 pub(crate) use automatic::season_title_matches;
 pub use automatic::{AutoPackRequest, PackOrigin};
 pub use shared::{SharedFile, SharedFileRequest};
-pub(crate) use upgrade::{FeedPack, Inspected};
+pub(crate) use upgrade::{Damaged, FeedPack, Inspected};
 
 pub const MAX_PACK_EPISODES: usize = 64;
 
