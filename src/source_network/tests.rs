@@ -669,10 +669,8 @@ fn protected_irc_tls_reports_a_server_that_requires_a_client_certificate() {
     // The server's alert reaches the IRC log, instead of a bare read failure.
     let source = &engine.config.irc.sources[0];
     let error = crate::irc::client::connected(&engine, source).unwrap_err();
-    assert!(
-        error.starts_with("IRC: read failed: TLS server requires a client certificate"),
-        "{error}"
-    );
+    let expected = "IRC: read failed: TLS server requires a client certificate";
+    assert!(error.starts_with(expected));
     worker.join().unwrap().unwrap();
 }
 #[test]
