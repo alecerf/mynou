@@ -1,9 +1,9 @@
-//! AES-128 (FIPS 197) in GCM mode (NIST SP 800-38D), for TLS 1.2 servers that
+//! AES-128 (FIPS 197) in GCM mode (NIST SP 800-38D), for TLS servers that
 //! offer no ChaCha20-Poly1305.
 //!
 //! The S-box is computed as an inversion in GF(2^8) followed by the affine map,
 //! and GHASH multiplies bit by bit with masks: no table is indexed by secret
-//! data. That costs speed; TLS 1.2 here carries tracker and indexer traffic.
+//! data. That costs speed, so TLS offers ChaCha20-Poly1305 first.
 
 use crate::Result;
 
