@@ -263,7 +263,7 @@ impl Protocol {
                 .is_some_and(|p| p == "*" || p.eq_ignore_ascii_case(&self.source.nickname))
     }
     /// A user message to this client from the invite bot, before the join.
-    fn from_invite_bot(&self, m: &Message) -> bool {
+    fn by_invite_bot(&self, m: &Message) -> bool {
         let Some(invite) = &self.source.invite else {
             return false;
         };
@@ -418,7 +418,7 @@ impl Protocol {
             {
                 Ok(Event::Stranger(m.prefix.clone().unwrap_or_default()))
             }
-            "NOTICE" | "PRIVMSG" if self.from_invite_bot(m) => {
+            "NOTICE" | "PRIVMSG" if self.by_invite_bot(m) => {
                 let reply = super::diagnosis::sanitize(&m.params[1], &self.secrets);
                 Ok(Event::BotReply(reply))
             }
