@@ -649,7 +649,10 @@ fn api_pages_library_titles_with_their_health_and_opens_each_one() {
     let (status, started) = server.call("POST", route, Some(TOKEN), Some(&body));
     assert_eq!(status, 200, "{}", json::stringify(&started));
     let (_, check) = server.call("GET", "/api/library/check", Some(TOKEN), None);
-    let scopes = check.get("scopes").and_then(Value::as_array).map(Vec::len);
+    let scopes = check
+        .get("scopes")
+        .and_then(Value::as_array)
+        .map(<[Value]>::len);
     assert_eq!(scopes, Some(2), "{}", json::stringify(&check));
 
     // The owner picks a release from a search: it upgrades the film.
