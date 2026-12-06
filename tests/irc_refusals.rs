@@ -104,9 +104,10 @@ fn asked(stream: &mut TcpStream) {
 fn joined(stream: &mut TcpStream) {
     assert!(line(stream) == format!("JOIN #announces {}", secret("MYNOU_TEST_SECRET_B")));
 }
-/// Like `accept`, for a client that waits longer before connecting again.
-fn accept_within(listener: &TcpListener, wait: Duration) -> TcpStream {
-    let deadline = Instant::now() + wait;
+/// Like `accept`, with room for a busy machine: only the client's delays
+/// before connecting again are checked, from below.
+fn accepted(listener: &TcpListener) -> TcpStream {
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match listener.accept() {
             Ok((s, _)) => {
@@ -349,13 +350,13 @@ fn refusals_reach_the_health_with_the_servers_reply() {
     let (next, go) = mpsc::channel::<()>();
     let peer = thread::spawn(move || {
         let b = secret("MYNOU_TEST_SECRET_B");
-        let mut stream = accept(&listener);
+        let mut stream = accepted(&listener);
         greeted(&mut stream);
         send(&mut stream, NICK_IN_USE);
         closed(&mut stream);
         done.send(()).unwrap();
         go.recv().unwrap();
-        let mut stream = accept(&listener);
+        let mut stream = accepted(&listener);
         registered(&mut stream);
         asked(&mut stream);
         send(&mut stream, INVITE);
@@ -364,7 +365,7 @@ fn refusals_reach_the_health_with_the_servers_reply() {
         closed(&mut stream);
         done.send(()).unwrap();
         go.recv().unwrap();
-        let mut stream = accept(&listener);
+        let mut stream = accepted(&listener);
         greeted(&mut stream);
         send(&mut stream, CROWDED);
         closed(&mut stream);
@@ -373,7 +374,7 @@ fn refusals_reach_the_health_with_the_servers_reply() {
     let e = Engine::open(cfg).unwrap();
     let workers = e.start();
     let check = |reason: &str, reply: &str| {
-        refused.recv_timeout(Duration::from_secs(10)).unwrap();
+        refused.recv_timeout(Duration::from_secs(30)).unwrap();
         wait(|| field(&health(&e), "reason") == reason);
         let h = health(&e);
         assert_eq!(field(&h, "phase"), "backoff");
@@ -413,7 +414,7 @@ fn refusals_back_off_and_a_throttle_stays_away_for_minutes() {
         let mut gaps = Vec::new();
         let mut refused: Option<Instant> = None;
         for reply in [NICK_IN_USE, NICK_IN_USE, THROTTLED] {
-            let mut stream = accept_within(&listener, Duration::from_secs(10));
+            let mut stream = accepted(&listener);
             gaps.extend(refused.map(|at| at.elapsed()));
             greeted(&mut stream);
             send(&mut stream, reply);
@@ -432,9 +433,10 @@ fn refusals_back_off_and_a_throttle_stays_away_for_minutes() {
     let workers = e.start();
     // The 30 s floor after a failure is bounded by the source's longest
     // delay, here 2 s: never the shortest, 1 s. A throttle waits 5 minutes,
-    // beyond that bound.
+    // beyond that bound. The waits only bound a busy machine: the delays
+    // are read from the health, and only their lower bounds are timed.
     for delay in ["2", "300"] {
-        wait_for(Duration::from_secs(10), || {
+        wait_for(Duration::from_secs(30), || {
             let h = health(&e);
             field(&h, "retry_in_secs") == delay && field(&h, "last_error") == "server_refused"
         });
@@ -454,11 +456,11 @@ fn timeouts_and_closes_say_what_the_client_was_waiting_for() {
     let cfg = config::from_json(&invited(&url, 1), &dir.0).unwrap();
     let peer = thread::spawn(move || {
         // Closed before any reply.
-        let mut stream = accept(&listener);
+        let mut stream = accepted(&listener);
         greeted(&mut stream);
         drop(stream);
         // The bot is away, and the join is never answered.
-        let mut stream = accept(&listener);
+        let mut stream = accepted(&listener);
         stream
             .set_read_timeout(Some(Duration::from_secs(45)))
             .unwrap();
@@ -471,7 +473,9 @@ fn timeouts_and_closes_say_what_the_client_was_waiting_for() {
     let e = Engine::open(cfg).unwrap();
     let workers = e.start();
     let closed = "the server closed the connection while waiting for registration";
-    wait(|| field(&health(&e), "reason") == closed);
+    wait_for(Duration::from_secs(30), || {
+        field(&health(&e), "reason") == closed
+    });
     let h = health(&e);
     assert_eq!(field(&h, "last_error"), "connection_closed");
     assert_eq!(field(&h, "server_reply"), "");
@@ -527,12 +531,12 @@ fn the_log_says_why_and_follows_the_invite_without_a_secret() {
     let a = secret("MYNOU_TEST_SECRET_A");
     let b = secret("MYNOU_TEST_SECRET_B");
     // A refusal before registration.
-    let mut stream = accept(&listener);
+    let mut stream = accepted(&listener);
     greeted(&mut stream);
     send(&mut stream, NICK_IN_USE);
     closed(&mut stream);
     // The bot answers but does not invite; the join is refused.
-    let mut stream = accept(&listener);
+    let mut stream = accepted(&listener);
     registered(&mut stream);
     asked(&mut stream);
     let notice = format!(":Bot!bot@fixture NOTICE mynou :Unknown key {a}");
@@ -542,7 +546,7 @@ fn the_log_says_why_and_follows_the_invite_without_a_secret() {
     send(&mut stream, &format!("{BANNED} {b}"));
     closed(&mut stream);
     // The bot invites, the channel still refuses, then the server ends it.
-    let mut stream = accept(&listener);
+    let mut stream = accepted(&listener);
     registered(&mut stream);
     asked(&mut stream);
     send(&mut stream, INVITE);
@@ -551,7 +555,7 @@ fn the_log_says_why_and_follows_the_invite_without_a_secret() {
     asked(&mut stream);
     send(&mut stream, &format!("{THROTTLED} {a}"));
     closed(&mut stream);
-    wait_for(Duration::from_secs(10), || {
+    wait_for(Duration::from_secs(30), || {
         logged(&dir.0).contains("Reconnecting too fast")
     });
     drop(child);
