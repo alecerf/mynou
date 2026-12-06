@@ -2729,8 +2729,7 @@ pub(crate) mod tests {
                 .with_connector(connector.clone())
                 .get(&format!("https://{host}/private"));
             if let Some(message) = expected {
-                let error = result.unwrap_err();
-                assert!(error.contains(message), "{error}");
+                assert!(result.unwrap_err().contains(message));
             } else {
                 assert_eq!(result.unwrap().body, b"pong");
             }
@@ -3492,6 +3491,9 @@ pub(crate) mod tests {
             // A warning before the Finished is ignored; an alert in its
             // place is reported by name, or as the refusal of the empty
             // certificate when one was asked for.
+            let key_bytes = crate::crypto::random_bytes::<32>().unwrap();
+            let iv_bytes = crate::crypto::random_bytes::<12>().unwrap();
+            let keys = || LegacyKeys::new(suite, &key_bytes[..key], &iv_bytes[..iv]).unwrap();
             for (alert, requested, expected) in [
                 ([1, 112], false, None),
                 (
@@ -3506,8 +3508,7 @@ pub(crate) mod tests {
                     Some("TLS alert from server: handshake_failure"),
                 ),
             ] {
-                let mut send = LegacyKeys::new(suite, &vec![7; key], &vec![8; iv]).unwrap();
-                let mut receive = LegacyKeys::new(suite, &vec![7; key], &vec![8; iv]).unwrap();
+                let (mut send, mut receive) = (keys(), keys());
                 let mut records = send.seal(21, &alert).unwrap();
                 records.extend(send.seal(22, &finished).unwrap());
                 let result = read_legacy_finished(&mut records.as_slice(), &mut receive, requested);
