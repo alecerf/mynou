@@ -1296,6 +1296,124 @@ fn shared_requests_expose_one_transfer_and_apply_controls_to_both_requests() {
     redacted(&snapshot);
 }
 
+fn names(table: &Value) -> Vec<String> {
+    let rows = table.get("rows").unwrap().as_array().unwrap();
+    rows.iter()
+        .map(|row| row.get("name").unwrap().as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn the_transfer_table_sorts_filters_pages_and_removes_every_transfer() {
+    let (a, b, c) = (
+        "Synthetic Table Alpha.bin",
+        "Synthetic Table Bravo",
+        "Synthetic Table Charlie",
+    );
+    let scratch = Scratch::new();
+    let root = scratch.0.join("engine");
+    let cfg = engine_config(&root);
+    let client = Client::open(cfg.downloads.clone()).unwrap();
+    let torrent = Torrent::single(&scratch.0.join("source"), a, payload(3 * BLOCK, 7));
+    let alpha = client.ensure(torrent.path.to_str().unwrap()).unwrap().id;
+    // A tracker whose path carries a private key, which no row may show.
+    let tracker = "http%3A%2F%2F127.0.0.1%3A1%2Fprivate-key%2Fannounce";
+    let hash = "1".repeat(40);
+    let bravo = format!("magnet:?xt=urn:btih:{hash}&dn=Synthetic%20Table%20Bravo&tr={tracker}");
+    let bravo = client.ensure(&bravo).unwrap().id;
+    let hash = "2".repeat(40);
+    let charlie = format!("magnet:?xt=urn:btih:{hash}&dn=Synthetic+Table+Charlie");
+    let charlie = client.ensure(&charlie).unwrap().id;
+    for id in [&alpha, &bravo, &charlie] {
+        client.pause(id).unwrap();
+    }
+    drop(client);
+    let server = Server::open(cfg);
+    let call = |query: &str| {
+        let route = format!("/api/transfers/rows{query}");
+        server.call("GET", &route, Some(TOKEN), None)
+    };
+    let get = |query: &str| {
+        let (status, table) = call(query);
+        assert_eq!(status, 200, "{table:?}");
+        table
+    };
+    let all = get("");
+    let text = json::stringify(&all);
+    for forbidden in ["private-key", "announce", "http://", "magnet:"] {
+        assert!(!text.contains(forbidden), "The table shows {forbidden}");
+    }
+    let number = |value: &Value, key: &str| value.get(key).and_then(Value::as_u64);
+    assert_eq!(number(&all, "total"), Some(3));
+    assert_eq!(number(&all, "matched"), Some(3));
+    assert_eq!(all.get("truncated"), Some(&Value::Bool(false)));
+    assert_eq!(number(all.get("counts").unwrap(), "paused"), Some(3));
+    let free = all.get("free_bytes").and_then(Value::as_str).unwrap();
+    assert!(free.bytes().all(|byte| byte.is_ascii_digit()));
+    let rows = all.get("rows").unwrap().as_array().unwrap();
+    let row = |id: &str| {
+        let matches = |row: &&Value| row.get("id").and_then(Value::as_str) == Some(id);
+        rows.iter().find(matches).unwrap().clone()
+    };
+    let field = |row: &Value, key: &str| row.get(key).cloned().unwrap_or(Value::Null);
+    let first = row(&alpha);
+    let size = (3 * BLOCK).to_string();
+    assert_eq!(field(&first, "name"), Value::from(a));
+    assert_eq!(field(&first, "size_bytes"), Value::from(size));
+    assert_eq!(field(&first, "state"), Value::from("paused"));
+    assert_eq!(field(&first, "paused"), Value::Bool(true));
+    assert_eq!(field(&first, "tracker"), Value::Null);
+    assert_eq!(field(&first, "tracker_status"), Value::from("none"));
+    assert_eq!(field(&first, "eta_secs"), Value::Null);
+    assert!(number(&first, "added_at").unwrap() > 0);
+    let second = row(&bravo);
+    assert_eq!(field(&second, "name"), Value::from(b));
+    assert_eq!(field(&second, "tracker"), Value::from("127.0.0.1"));
+    assert_eq!(field(&second, "tracker_status"), Value::from("idle"));
+    assert_eq!(field(&second, "size_bytes"), Value::from("0"));
+    assert_eq!(field(&row(&charlie), "name"), Value::from(c));
+
+    assert_eq!(names(&get("?sort=name&order=desc")), [c, b, a]);
+    // Equal sizes fall back to the name.
+    assert_eq!(names(&get("?sort=size")), [b, c, a]);
+    assert_eq!(names(&get("?tracker=127.0.0.1")), [b]);
+    assert_eq!(names(&get("?tracker_status=none&sort=name")), [a, c]);
+    assert_eq!(names(&get("?q=CHARLIE")), [c]);
+    assert!(names(&get("?state=seeding")).is_empty());
+    let page = get("?state=paused&sort=name&offset=1&limit=1");
+    assert_eq!(names(&page), [b]);
+    assert_eq!(number(&page, "matched"), Some(3));
+    assert_eq!(number(&page, "next"), Some(2));
+    for query in [
+        "?sort=bogus",
+        "?order=up",
+        "?limit=0",
+        "?state=bogus",
+        "?unknown=1",
+        "?limit=1&limit=2",
+    ] {
+        assert_eq!(call(query).0, 400, "{query}");
+    }
+
+    let control = |body: &str| {
+        let body = json::parse(body).unwrap();
+        server.call("POST", "/api/transfers/control", Some(TOKEN), Some(&body))
+    };
+    for body in [
+        r#"{"action":"explode","ids":[]}"#,
+        r#"{"action":"pause","ids":[],"delete_files":true}"#,
+        r#"{"action":"remove","ids":[],"delete_files":"yes"}"#,
+    ] {
+        assert_eq!(control(body).0, 400, "{body}");
+    }
+    let body = format!(r#"{{"action":"remove","ids":["{charlie}"],"delete_files":true}}"#);
+    let (status, removed) = control(&body);
+    assert_eq!(status, 200, "{removed:?}");
+    assert_eq!(number(&removed, "changed"), Some(1));
+    wait(|| number(&get(""), "total") == Some(2));
+    assert_eq!(names(&get("?sort=name")), [a, b]);
+}
+
 #[test]
 fn retained_transfer_pages_and_point_controls_reach_beyond_the_resident_window() {
     let scratch = Scratch::new();

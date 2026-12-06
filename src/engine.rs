@@ -2,6 +2,7 @@
 #[cfg(test)]
 mod import_tests;
 mod readings;
+mod rows;
 mod startup;
 #[cfg(test)]
 mod startup_tests;
@@ -130,6 +131,8 @@ pub struct Engine {
     stats: Mutex<stats::Cache>,
     /// Leaf lock: the counters status last read from each store.
     readings: Mutex<readings::Readings>,
+    /// Leaf lock: what the requests of each transfer say of it, read lately.
+    transfer_labels: Mutex<rows::Labels>,
     pub last_upgrade_error: Mutex<Option<String>>,
     /// An upgrade that could not delete the file it replaced: the earlier
     /// version's id and what to tell. It stays until that version is deleted.
@@ -457,6 +460,7 @@ impl Engine {
             last_sync_at: AtomicU64::new(0),
             stats: Mutex::new(stats::Cache::default()),
             readings: Mutex::new(readings),
+            transfer_labels: Mutex::new(rows::Labels::default()),
             last_upgrade_error: Mutex::new(None),
             earlier_kept: Mutex::new(None),
             library_check: Mutex::default(),
@@ -876,11 +880,20 @@ impl Engine {
         self.transfer(id)
     }
 
-    /// Pauses, resumes or checks again many transfers. Each one that cannot
-    /// change is reported with its error; the others still change.
-    pub fn control_transfers(&self, action: &str, ids: &[String]) -> Result<Value> {
-        if !matches!(action, "pause" | "resume" | "recheck") {
-            return Err("action must be pause, resume or recheck".into());
+    /// Pauses, resumes, checks again or removes many transfers. Each one
+    /// that cannot change is reported with its error; the others still
+    /// change. A removal deletes the downloaded files only when asked.
+    pub fn control_transfers(
+        &self,
+        action: &str,
+        ids: &[String],
+        delete_files: bool,
+    ) -> Result<Value> {
+        if !matches!(action, "pause" | "resume" | "recheck" | "remove") {
+            return Err("action must be pause, resume, recheck or remove".into());
+        }
+        if delete_files && action != "remove" {
+            return Err("delete_files goes only with remove".into());
         }
         let client = self.native_client()?;
         let mut changed = 0_u32;
@@ -889,7 +902,8 @@ impl Engine {
             let result = match action {
                 "pause" => client.pause(id),
                 "resume" => client.resume(id).map(drop),
-                _ => client.recheck(id).map(drop),
+                "recheck" => client.recheck(id).map(drop),
+                _ => self.remove_transfer(id, delete_files).map(drop),
             };
             match result {
                 Ok(()) => changed += 1,

@@ -13,3 +13,9 @@ TLS 1.3 servers without ChaCha20-Poly1305 fell back to TLS 1.2 or refused Mynou:
 ## Changed: Trust anchors are read once
 
 Mynou read and parsed its certificate bundle for every HTTPS and IRC connection. It now keeps the parsed certificates and reads the file again only when it changes.
+
+## Added: A Transfers table for hundreds of torrents
+
+**Transfers** is now one dense table of every transfer, as in a desktop torrent client, instead of cards loaded 50 at a time. Sort on any column, choose and resize the columns (name, size, progress, status, download and upload speed, time left, ratio, uploaded, seeds, peers, tracker status, tracker, added, category, save folder), and the table remembers them. A side rail filters by status, category and tracker, with a group for tracker errors, and the search filters as you type. Select rows with a click, Shift or Cmd, or every row of the filter, then pause, resume, check or remove them together; only removing asks first. A details pane under the table shows the general facts, every tracker with its full error, the peers and the files of the transfer you pick, and `#transfers/ID` opens it directly. The status bar adds up the speeds and shows the transfers by state, the free disk space and the VPN with its forwarded port. Press `?` for the keyboard shortcuts. On a phone the rows become cards.
+
+`GET /api/transfers/rows` gives every transfer as one compact row, with its name, the title it was downloaded for, its sizes, speeds measured by the service, ratio, seeds and peers, tracker host and status, added date and folder, and takes `state`, `tracker`, `tracker_status`, `category`, `q`, `sort`, `order`, `offset` and `limit`. Tracker hosts never include the announce path, so passkeys stay private. The `transfer-rows` WebSocket topic sends every row once, then only what changed. `POST /api/transfers/control` also takes `remove`, with `"delete_files": true` to delete the downloaded files.

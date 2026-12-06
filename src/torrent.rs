@@ -23,6 +23,8 @@ mod mse;
 mod parallel;
 #[path = "torrent/queue.rs"]
 mod queue;
+#[path = "torrent/rows.rs"]
+pub(crate) mod rows;
 #[path = "torrent/selection.rs"]
 mod selection;
 #[path = "torrent/transport.rs"]
@@ -302,6 +304,8 @@ pub struct Client {
     /// uTP and the DHT node on the BitTorrent UDP port.
     hub: Option<Arc<utp::Hub>>,
     policy: Arc<PolicyRuntime>,
+    /// What the transfer table read last, to read again only what changed.
+    rows: Mutex<rows::Cache>,
 }
 
 fn hex(input: &[u8]) -> String {
@@ -2009,6 +2013,7 @@ impl Client {
             listener: Some(listener),
             hub,
             policy,
+            rows: Mutex::new(rows::Cache::default()),
         })
     }
     pub fn ensure(&self, source: &str) -> Result<DownloadStatus> {

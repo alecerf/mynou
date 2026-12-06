@@ -386,6 +386,17 @@ impl TransferIndex {
         }
         Ok(Some(record))
     }
+    /// The digest of a transfer's snapshot, which changes with the snapshot.
+    pub fn snapshot_digest(&mut self, id: &str) -> Result<Option<[u8; 32]>> {
+        let Some(digest) = self.index.get(&id_key(PRIMARY, id)?)? else {
+            return Ok(None);
+        };
+        let digest: [u8; 32] = digest
+            .as_slice()
+            .try_into()
+            .map_err(|_| "Invalid transfer snapshot reference")?;
+        Ok(Some(digest))
+    }
     pub fn alias(&mut self, v1: Option<[u8; 20]>, v2: Option<[u8; 32]>) -> Result<Option<String>> {
         let mut found = None;
         for hash in [v1.map(|v| v.to_vec()), v2.map(|v| v.to_vec())]
