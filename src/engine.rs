@@ -1,10 +1,13 @@
 //! Durable orchestration. Locks never cover imports or Plex requests.
 #[cfg(test)]
 mod import_tests;
+mod readings;
 mod startup;
 #[cfg(test)]
 mod startup_tests;
 mod stats;
+#[cfg(test)]
+mod status_tests;
 
 use crate::{
     Result,
@@ -125,6 +128,8 @@ pub struct Engine {
     /// When the watchlist was last read whole without an error; 0 before.
     pub(crate) last_sync_at: AtomicU64,
     stats: Mutex<stats::Cache>,
+    /// Leaf lock: the counters status last read from each store.
+    readings: Mutex<readings::Readings>,
     pub last_upgrade_error: Mutex<Option<String>>,
     /// An upgrade that could not delete the file it replaced: the earlier
     /// version's id and what to tell. It stays until that version is deleted.
@@ -157,6 +162,49 @@ pub(crate) fn try_lock<T>(mutex: &Mutex<T>) -> Result<Option<MutexGuard<'_, T>>>
         Err(std::sync::TryLockError::WouldBlock) => Ok(None),
         Err(std::sync::TryLockError::Poisoned(_)) => Err("Internal lock poisoned".to_owned()),
     }
+}
+
+/// Why the library unit looks for no better version, if it does not: its
+/// worker runs only with monitoring, its search and downloads all on.
+fn library_upgrades_off(config: &Config) -> Option<&'static str> {
+    if !config.monitoring.enabled {
+        Some("Looking for better versions is off (monitoring.enabled)")
+    } else if !config.monitoring.search {
+        Some("Searching indexers for better versions is off (monitoring.search)")
+    } else if !config.downloads_enabled {
+        Some("Downloads are off, so no better version is searched for")
+    } else {
+        None
+    }
+}
+
+/// The library unit: the scan that searches indexers for better versions of
+/// the films and episodes in the library, and why it is off when it is.
+fn library_upgrades(mut value: Value, off: Option<&str>) -> Value {
+    let state = value.get("state").and_then(Value::as_str);
+    let disabled = state == Some("disabled");
+    if disabled || state == Some("ready") {
+        value.insert("unit", "library_upgrade_scan");
+    }
+    if let Some(reason) = off.filter(|_| disabled) {
+        value.insert("reason", reason);
+    }
+    value
+}
+
+/// The transfer unit. A transfer stays due until it completes, even while it
+/// runs or waits for peers, so its due age does not measure the scan's delay.
+fn transfer_queue(mut value: Value) -> Value {
+    if value.get("unit").is_some() {
+        value.insert(
+            "due_description",
+            "Unfinished transfers, whether running, checking or waiting for peers. \
+             Each stays due until it completes, so oldest_due_age_secs is how long \
+             the oldest has been unfinished; last_completed_pass_age_secs says \
+             whether the scan is late.",
+        );
+    }
+    value
 }
 
 /// Logs the step a job just took: a download, an import, a failure. A job
@@ -339,7 +387,7 @@ impl Engine {
             crate::indexers::policy::SourceStore::open(&config.store_dir, &config, read_only)?;
         let feed_store =
             crate::indexers::feed::FeedStore::open(&config.store_dir, &config, read_only)?;
-        let series_store = crate::series::SeriesStore::open(&config.store_dir, read_only)?;
+        let mut series_store = crate::series::SeriesStore::open(&config.store_dir, read_only)?;
         let title_profiles = crate::profiles::TitleProfiles::open(&config.store_dir, read_only)?;
         let exclusions = crate::exclusions::Exclusions::open(&config.store_dir, read_only)?;
         let cross_seed_store =
@@ -348,6 +396,17 @@ impl Engine {
             crate::requesters::RequesterStore::open(&config.store_dir, &config, read_only)?;
         let irc_store =
             crate::irc::AnnouncementStore::open(&config.store_dir, &config.irc, read_only)?;
+        // Status shows these until it reads the stores itself.
+        let mut readings = readings::Readings::default();
+        let at = store::now();
+        if let Ok(counts) = store.counts() {
+            readings.jobs.keep(counts, at);
+        }
+        let maintenance = store.maintenance_error().map(str::to_owned);
+        readings.maintenance.keep(maintenance, at);
+        if let Ok(counts) = series_store.counts() {
+            readings.series.keep(counts.monitored, at);
+        }
         let saved_settings = store.settings()?;
         let store = Arc::new(Mutex::new(store));
         let irc_runtime = crate::irc::client::Runtime::new(&config.irc.sources);
@@ -397,6 +456,7 @@ impl Engine {
             last_sync_error: Mutex::new(None),
             last_sync_at: AtomicU64::new(0),
             stats: Mutex::new(stats::Cache::default()),
+            readings: Mutex::new(readings),
             last_upgrade_error: Mutex::new(None),
             earlier_kept: Mutex::new(None),
             library_check: Mutex::default(),
@@ -873,49 +933,80 @@ impl Engine {
         self.transfer(id)
     }
 
-    /// Service status. Readings of a store that a long operation holds, or
-    /// whose index failed, are null instead of waiting or failing the whole
-    /// report; `storage` says why and `storage_errors` lists the failures.
+    /// Service status. It never waits for a store that a long operation
+    /// holds: the counters read from it show their last reading, which
+    /// `stale_fields` names, and its other readings say `busy`. Readings of an
+    /// index that failed are null instead of failing the whole report;
+    /// `storage` says why and `storage_errors` lists the failures.
     pub fn status(&self) -> Result<Value> {
+        use readings::Fresh;
         let mut errors = Vec::new();
+        let at = store::now();
+        let upgrades_off = library_upgrades_off(&self.config);
         let (counts, maintenance_error, library_backlog, job_backlog) = match try_lock(&self.store)? {
             Some(mut store) => (
-                store.counts().map_err(|error| errors.push(error)).ok(),
-                store.maintenance_error().map(str::to_owned),
+                Fresh::of(store.counts(), &mut errors),
+                Fresh::Read(store.maintenance_error().map(str::to_owned)),
                 store
                     .library_backlog(
-                        store::now(),
+                        at,
                         self.config.monitoring.interval_secs,
-                        self.config.monitoring.enabled && self.config.monitoring.search,
+                        upgrades_off.is_none(),
                     )
                     .unwrap_or_else(|_| {
                         let mut value = crate::inventory::report("unavailable", None);
                         value.insert("error", "Library backlog unavailable; restart with write access to prepare index counts or recover storage");
                         value
                     }),
-                store.job_backlog(store::now()).unwrap_or_else(|_| {
+                store.job_backlog(at).unwrap_or_else(|_| {
                     let mut value = crate::inventory::report("unavailable", None);
                     value.insert("error", "Job backlog unavailable; restart with write access to prepare index counts or recover storage");
                     value
                 }),
             ),
-            None => (None, None, crate::inventory::report("busy", None), crate::inventory::report("busy", None)),
+            None => (Fresh::Busy, Fresh::Busy, crate::inventory::report("busy", None), crate::inventory::report("busy", None)),
         };
-        let count = |read: fn(&store::Counts) -> u64| {
-            counts
-                .as_ref()
-                .map_or(Value::Null, |counts| Value::Number(read(counts) as f64))
+        let (monitored, series_storage, series_backlog) = match try_lock(&self.series_store)? {
+            Some(mut series) => (
+                Fresh::of(series.counts().map(|counts| counts.monitored), &mut errors),
+                series.describe(),
+                series.backlog(at).unwrap_or_else(|_| {
+                    // A status read never publishes record contents or raw I/O
+                    // errors. Other status fields remain available on failure.
+                    let mut value = crate::inventory::report("unavailable", None);
+                    value.insert("error", "Series backlog unavailable; restart with write access to prepare index counts or recover storage");
+                    value
+                }),
+            ),
+            None => (
+                Fresh::Busy,
+                crate::inventory::report("busy", None),
+                crate::inventory::report("busy", None),
+            ),
         };
+        let transfers = self
+            .downloads
+            .get()
+            .map(|client| Fresh::found(client.try_aggregate_stats(), &mut errors));
+        // A busy store's counters show their last reading.
+        let mut stale = readings::Stale::default();
+        let mut kept = lock(&self.readings)?;
+        let counts = kept.jobs.settle(counts, at, &mut stale);
+        let maintenance = kept.maintenance.settle(maintenance_error, at, &mut stale);
+        let monitored = kept.series.settle(monitored, at, &mut stale);
+        let transfers = transfers.map(|fresh| kept.transfers.settle(fresh, at, &mut stale));
+        drop(kept);
+        let number = |n: Option<u64>| n.map_or(Value::Null, |n| Value::Number(n as f64));
         let mut v = Value::object();
         v.insert("vpn", self.vpn_status());
         v.insert("version", env!("CARGO_PKG_VERSION"));
         v.insert("downloads_enabled", self.config.downloads_enabled);
         v.insert("update", crate::update::report());
-        v.insert("jobs", count(|counts| counts.jobs));
-        v.insert("active", count(|counts| counts.active));
-        v.insert("ready", count(|counts| counts.ready));
+        v.insert("jobs", number(counts.map(|counts| counts.jobs)));
+        v.insert("active", number(counts.map(|counts| counts.active)));
+        v.insert("ready", number(counts.map(|counts| counts.ready)));
         // Films and episodes Mynou filed itself.
-        v.insert("library", count(|counts| counts.library));
+        v.insert("library", number(counts.map(|counts| counts.library)));
         v.insert(
             "last_sync_at",
             match self.last_sync_at.load(Ordering::Acquire) {
@@ -927,7 +1018,7 @@ impl Engine {
         v.insert("startup", self.startup_status()?);
         v.insert(
             "maintenance_error",
-            maintenance_error.map_or(Value::Null, Value::String),
+            maintenance.flatten().map_or(Value::Null, Value::String),
         );
         v.insert(
             "last_sync_error",
@@ -937,34 +1028,12 @@ impl Engine {
         );
         v.insert("monitoring_enabled", self.config.monitoring.enabled);
         v.insert("monitoring_search", self.config.monitoring.search);
-        let (monitored, series_storage, series_backlog) = match try_lock(&self.series_store)? {
-            Some(mut series) => (
-                series
-                    .counts()
-                    .map_err(|error| errors.push(error))
-                    .map_or(Value::Null, |counts| Value::Number(counts.monitored as f64)),
-                series.describe(),
-                series.backlog(store::now()).unwrap_or_else(|_| {
-                    // A status read never publishes record contents or raw I/O
-                    // errors. Other status fields remain available on failure.
-                    let mut value = crate::inventory::report("unavailable", None);
-                    value.insert("error", "Series backlog unavailable; restart with write access to prepare index counts or recover storage");
-                    value
-                }),
-            ),
-            None => (
-                Value::Null,
-                crate::inventory::report("busy", None),
-                crate::inventory::report("busy", None),
-            ),
-        };
-        v.insert("monitored_series", monitored);
+        v.insert("monitored_series", number(monitored));
         v.insert("series_storage", series_storage);
         let mut inventory = Value::object();
         inventory.insert("series", series_backlog);
-        inventory.insert("library", library_backlog);
+        inventory.insert("library", library_upgrades(library_backlog, upgrades_off));
         inventory.insert("jobs", job_backlog);
-        let at = store::now();
         let requesters = match try_lock(&self.requester_store)? {
             Some(ledger) => ledger
                 .backlog(at)
@@ -993,7 +1062,7 @@ impl Engine {
             None => crate::inventory::report("busy", None),
         };
         inventory.insert("requesters", requesters);
-        inventory.insert("irc", irc);
+        inventory.insert("irc", crate::irc::routing::describe(&self.config, irc));
         inventory.insert(
             "feeds",
             self.feed_backlog(at)
@@ -1004,9 +1073,10 @@ impl Engine {
             "transfers",
             self.downloads.get().map_or_else(
                 || crate::inventory::report("not_started", None),
-                |client| client.backlog(at),
+                |client| transfer_queue(client.backlog(at)),
             ),
         );
+        crate::inventory::backlog::pass_ages(&mut inventory, at);
         v.insert("inventory", inventory);
         v.insert(
             "series_unreadable",
@@ -1033,13 +1103,8 @@ impl Engine {
         v.insert("storage", self.storage()?);
         if let Some(client) = self.downloads.get() {
             v.insert("peer_port", client.listen_port() as u32);
-            let stats = client
-                .try_aggregate_stats()
-                .map_err(|error| errors.push(error))
-                .ok()
-                .flatten();
-            let total = stats.map_or(Value::Null, |(total, _, _)| Value::Number(total as f64));
-            v.insert("torrents", total);
+            let stats = transfers.flatten();
+            v.insert("torrents", number(stats.map(|(total, _, _)| total)));
             for (name, bytes) in [
                 ("downloaded_bytes", stats.map(|(_, down, _)| down)),
                 ("uploaded_bytes", stats.map(|(_, _, up)| up)),
@@ -1050,6 +1115,7 @@ impl Engine {
                 );
             }
         }
+        stale.insert(&mut v);
         v.insert(
             "storage_errors",
             Value::Array(errors.into_iter().map(Value::String).collect()),

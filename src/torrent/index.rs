@@ -991,6 +991,33 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_transfer_keeps_the_time_it_became_due_until_it_completes() {
+        use crate::json::Value as Json;
+        let mut fixture = Fixture::new();
+        let id = fixture.source(1, Some(1));
+        let mut index = TransferIndex::open(&mut fixture.config).unwrap();
+        fixture.add(&mut index, &id);
+        let value = index.backlog(u64::MAX).unwrap();
+        let since = value.get("oldest_due_at").cloned();
+        assert!(since.as_ref().and_then(Json::as_str).is_some());
+        // Saved again later, as a transfer that runs or waits for peers is, it
+        // stays due from the same time: the queue does not take it in again.
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        let mut record = index.get(&id).unwrap().unwrap();
+        record.status.progress = 0.5;
+        index.save_record(&record).unwrap();
+        let value = index.backlog(u64::MAX).unwrap();
+        assert_eq!(value.get("due"), Some(&Json::from("1")));
+        assert_eq!(value.get("oldest_due_at").cloned(), since);
+        record.status.ready = true;
+        index.save_record(&record).unwrap();
+        assert_eq!(
+            index.backlog(u64::MAX).unwrap().get("due"),
+            Some(&Json::from("0"))
+        );
+    }
+
+    #[test]
     fn published_snapshot_save_recovers_without_dangling_reference() {
         for fault in [
             crate::inventory::Fault::Staged,

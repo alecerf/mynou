@@ -314,6 +314,48 @@ fn a_release_format_needs_a_watched_indexer_and_takes_no_rules() {
     }
 }
 
+/// The routing scan's own report, for status.
+fn routing_scan(engine: &Engine) -> Value {
+    let status = engine.status().unwrap();
+    let inventory = status.get("inventory").unwrap();
+    inventory.get("irc").unwrap().clone()
+}
+
+#[test]
+fn reports_say_that_a_release_source_acquires_through_the_feed_watch() {
+    let dir = Directory::new();
+    let feed = Feed::open();
+    let mut value = configuration(&feed, release(&["Films"]));
+    let engine = open(&dir, &value);
+    let sources = engine.irc_sources().unwrap();
+    assert!(flag(&sources, "automatic_acquisition"));
+    assert!(flag(&sources, "release_acquisition"));
+    assert!(!flag(&sources, "rule_routing"));
+    let acquisition = first(&sources).get("acquisition");
+    assert_eq!(acquisition, Some(&Value::from("feed_watch")));
+    // No rule routes announcements, so the routing scan itself stays off.
+    let scan = routing_scan(&engine);
+    assert_eq!(scan.get("unit"), Some(&Value::from("irc_routing_scan")));
+    assert_eq!(scan.get("state"), Some(&Value::from("disabled")));
+    assert_eq!(scan.get("feed_watch_sources"), Some(&Value::from("1")));
+    let reason = scan.get("reason").and_then(Value::as_str).unwrap();
+    assert!(reason.contains("feed watch"), "{reason}");
+    drop(engine);
+
+    let downloads = value.get_mut("downloads").unwrap();
+    downloads.insert("enabled", false);
+    let engine = open(&dir, &value);
+    let sources = engine.irc_sources().unwrap();
+    assert!(!flag(&sources, "automatic_acquisition"));
+    assert!(!flag(&sources, "release_acquisition"));
+    let acquisition = first(&sources).get("acquisition");
+    assert_eq!(acquisition, Some(&Value::from("none")));
+    let scan = routing_scan(&engine);
+    assert_eq!(scan.get("feed_watch_sources"), Some(&Value::from("0")));
+    let reason = scan.get("reason").and_then(Value::as_str);
+    assert_eq!(reason, Some("Downloads are off"));
+}
+
 fn set_sender(value: &mut Value, sender: Value) {
     let irc = value.get_mut("irc").unwrap();
     let Some(Value::Array(sources)) = irc.get_mut("sources") else {

@@ -22,9 +22,11 @@ function paintOnce(el, value, build) {
 }
 
 const note = (text, tone) => h('p', { class: 'panel-note', dataset: { tone: tone ?? '' } }, text);
+/** Rows of a name, a value, a tone, and whether the value is an earlier reading. */
 function figures(rows) {
-  return h('dl', { class: 'figures' }, rows.filter(Boolean).map(([name, value, tone]) =>
-    h('div', { class: 'figure' }, h('dt', {}, name), h('dd', { dataset: { tone: tone ?? '' } }, value))));
+  return h('dl', { class: 'figures' }, rows.filter(Boolean).map(([name, value, tone, stale]) =>
+    h('div', { class: 'figure' }, h('dt', {}, name),
+      h('dd', { dataset: { tone: tone ?? '' }, 'data-stale': stale, title: stale ? 'Updating…' : undefined }, value))));
 }
 
 export function paintStats() {
@@ -85,8 +87,10 @@ function paintWatchlist(stats) {
 }
 
 // Upload speed comes from the service's running total between two pushes.
+// An earlier or unknown total says nothing new: the last speed stays.
 let uploads = null;
-function uploadRate(status) {
+function uploadRate(status, stale) {
+  if (stale || status?.uploaded_bytes === null) return uploads?.rate ?? 0;
   const bytes = Number(status?.uploaded_bytes) || 0;
   const at = Date.now();
   if (!uploads || bytes < uploads.bytes) { uploads = { bytes, at, rate: 0 }; return 0; }
@@ -103,16 +107,21 @@ function paintDownloads(status) {
   const transfers = itemsOf(data.get('transfers')?.data);
   const running = transfers.filter((t) => t.running).length;
   const down = transfers.reduce((sum, t) => sum + rateOf(t), 0);
-  const up = uploadRate(status);
-  const downloaded = Number(status.downloaded_bytes) || 0;
-  const uploaded = Number(status.uploaded_bytes) || 0;
-  paintOnce(el, [running, transfers.length, Math.round(down / 1024), Math.round(up / 1024), downloaded, uploaded], () => figures([
+  // While a long operation holds the transfers, the totals are the last ones
+  // read; before the first reading they are unknown (null), not zero.
+  const stale = (status.stale_fields ?? []).includes('uploaded_bytes');
+  const up = uploadRate(status, stale);
+  const total = (value) => (value === null ? null : Number(value) || 0);
+  const downloaded = total(status.downloaded_bytes);
+  const uploaded = total(status.uploaded_bytes);
+  const bytes = (value) => (value === null ? '–' : formatBytes(value));
+  paintOnce(el, [running, transfers.length, Math.round(down / 1024), Math.round(up / 1024), downloaded, uploaded, stale], () => figures([
     ['Transfers running', `${count(running)} of ${count(transfers.length)}`],
     ['Download speed', `${formatBytes(down)}/s`],
-    ['Upload speed', `${formatBytes(up)}/s`],
-    ['Downloaded', formatBytes(downloaded)],
-    ['Uploaded', formatBytes(uploaded)],
-    ['Share ratio', downloaded ? (uploaded / downloaded).toFixed(2) : '–'],
+    ['Upload speed', `${formatBytes(up)}/s`, '', stale],
+    ['Downloaded', bytes(downloaded), '', stale],
+    ['Uploaded', bytes(uploaded), '', stale],
+    ['Share ratio', downloaded && uploaded !== null ? (uploaded / downloaded).toFixed(2) : '–', '', stale],
   ]));
 }
 
