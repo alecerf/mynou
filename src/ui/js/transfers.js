@@ -207,7 +207,8 @@ function paintPage(t) {
       const [text, tone] = TRACKER_STATES[tracker.status] ?? [tracker.status, 'warn'];
       const count = (value) => (value === null || value === undefined ? '–' : value);
       return h('tr', {}, cell(tracker.host, 'mono'),
-        h('td', {}, h('span', { class: 'badge', dataset: { tone } }, text), tracker.error ? h('div', { class: 'hint bad' }, tracker.error) : null),
+        h('td', {}, h('span', { class: 'badge', dataset: { tone } }, text), tracker.error ? h('div', { class: 'hint bad' }, tracker.error) : null,
+          tracker.warning ? h('div', { class: 'hint' }, tracker.warning) : null),
         cell(count(tracker.seeders), 'num'), cell(count(tracker.leechers), 'num'),
         cell(relativeTime(tracker.last_at)));
     }), 'This torrent names no tracker: peers come from the DHT and peer exchange.'));

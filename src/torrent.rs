@@ -183,6 +183,8 @@ struct AnnounceState {
     /// What the last answer said, for the transfer details.
     last_at: u64,
     last_error: Option<String>,
+    /// The tracker's warning beside a working answer.
+    last_warning: Option<String>,
     seeders: Option<u64>,
     leechers: Option<u64>,
     peers: usize,
@@ -199,6 +201,7 @@ impl Default for AnnounceState {
             first: None,
             last_at: 0,
             last_error: None,
+            last_warning: None,
             seeders: None,
             leechers: None,
             peers: 0,
@@ -1200,6 +1203,10 @@ fn transfer_details(job: &Job, config: &DownloadConfig, value: &mut crate::json:
                 tracker.insert(
                     "error",
                     state.last_error.clone().map_or(Json::Null, Json::String),
+                );
+                tracker.insert(
+                    "warning",
+                    state.last_warning.clone().map_or(Json::Null, Json::String),
                 );
             }
             tracker
@@ -3163,6 +3170,9 @@ fn announce(
         publication.as_ref().map_err(Clone::clone)?;
         Ok(reply)
     });
+    // What the tracker said that only its owner can act on, logged once the
+    // jobs lock is released, and only when it changes.
+    let mut notice = None;
     if let Ok(mut jobs) = jobs.lock()
         && let Some(job) = jobs.get_mut(&task.id)
         && (job.cross_seed.is_none() || Arc::ptr_eq(&job.cancel, &task.cancel))
@@ -3175,6 +3185,13 @@ fn announce(
                 state.retry_after = Instant::now();
                 state.next = Instant::now() + response.interval;
                 state.last_error = None;
+                if response.warning.is_some() && response.warning != state.last_warning {
+                    notice = response
+                        .warning
+                        .as_ref()
+                        .map(|warning| format!("warns: {warning}"));
+                }
+                state.last_warning = response.warning;
                 state.seeders = response.seeders;
                 state.leechers = response.leechers;
                 state.peers = response.peers.len();
@@ -3216,9 +3233,21 @@ fn announce(
                         Duration::from_secs(30)
                     };
                 state.retry_after = state.next;
-                state.last_error = Some(crate::integrations::report_text(&error, 256));
+                let error = crate::integrations::report_text(&error, 256);
+                if discovery::refused(&error) && state.last_error.as_ref() != Some(&error) {
+                    notice = Some(format!("refused: {error}"));
+                }
+                state.last_warning = None;
+                state.last_error = Some(error);
             }
         }
+    }
+    if let Some(notice) = notice {
+        crate::warn!(
+            "Tracker {} for transfer {} {notice}",
+            tracker_host(&task.url),
+            task.id
+        );
     }
 }
 
@@ -5797,6 +5826,72 @@ mod control_runtime_tests {
         config.min_free_bytes = u64::MAX;
         let short = download_room(&config, 0).unwrap();
         assert!(short.contains("free in the download folder"), "{short}");
+    }
+
+    #[test]
+    fn a_tracker_refusal_and_warning_reach_the_transfer_details() {
+        use std::io::{Read as _, Write as _};
+        let config = discovery_configuration();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/announce", server.local_addr().unwrap());
+        let replies: [&'static [u8]; 3] = [
+            b"d14:failure reason20:Unregistered torrente",
+            b"d14:failure reason20:Unregistered torrente",
+            b"d8:intervali1800e15:warning message9:Slow downe",
+        ];
+        let worker = thread::spawn(move || {
+            for body in replies {
+                let (mut stream, _) = server.accept().unwrap();
+                crate::net::blocking(&stream).unwrap();
+                let timeout = Some(Duration::from_secs(5));
+                stream.set_read_timeout(timeout).unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                let length = body.len();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n").unwrap();
+                stream.write_all(b"Connection: close\r\n\r\n").unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        let mut job = discovery_job(7, 0);
+        job.source.trackers = vec![url.clone()];
+        let state = AnnounceState::default();
+        job.announcements.insert(url.clone(), state);
+        let id = job.status.id.clone();
+        let jobs: Jobs = Arc::new(Mutex::new(BTreeMap::from([(id.clone(), job)])));
+        let ask = || {
+            if let Some(job) = jobs.lock().unwrap().get_mut(&id) {
+                let state = job.announcements.get_mut(&url).unwrap();
+                state.next = Instant::now() - Duration::from_secs(1);
+                state.retry_after = state.next;
+            }
+            let task = select_announce(&config, &jobs, &mut None).unwrap();
+            announce(&transport::Direct, task, 6881, [0; 20], &jobs);
+            let map = jobs.lock().unwrap();
+            let mut value = crate::json::Value::object();
+            transfer_details(&map[&id], &config, &mut value);
+            let trackers = value.get("trackers").and_then(|t| t.as_array());
+            let tracker = trackers.unwrap()[0].clone();
+            let field = |key| tracker.get(key).and_then(|v| v.as_str()).map(String::from);
+            (field("status"), field("error"), field("warning"))
+        };
+        let reason = "Tracker rejected announcement: Unregistered torrent";
+        // The same refusal twice: it stays as it is.
+        for _ in 0..2 {
+            let (status, error, warning) = ask();
+            assert_eq!(status.as_deref(), Some("error"));
+            assert_eq!(error.as_deref(), Some(reason));
+            assert_eq!(warning, None);
+        }
+        let (status, error, warning) = ask();
+        assert_eq!(status.as_deref(), Some("working"));
+        assert_eq!(error, None);
+        assert_eq!(warning.as_deref(), Some("Slow down"));
+        worker.join().unwrap();
     }
 
     #[test]
