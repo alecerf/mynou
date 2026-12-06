@@ -12,7 +12,9 @@
 //! try a season pack first. The new version downloads, is checked again,
 //! and is imported as any upgrade: it takes the old file's place only once
 //! it is complete and verified, and a failure or a cancel leaves the old
-//! file as it is.
+//! file as it is. A new version that failed once its download was complete,
+//! for a reason other than its release, is queued again instead of a search:
+//! it imports what it already downloaded.
 use super::check::file_json;
 use super::files::{self, File, Media, Title};
 use crate::{
@@ -38,6 +40,8 @@ const MAX_ITEMS: usize = 100;
 const MAX_ENTRIES: usize = 2_000;
 /// Time one search, or one season pack search, may take.
 const SEARCH_TIME: Duration = Duration::from_secs(90);
+/// Pages of 200 jobs of one title read for a new version to retry.
+const MAX_MEDIA_PAGES: usize = 50;
 /// Fields an item may hold.
 const ITEM_FIELDS: [&str; 9] = [
     "job_id",
@@ -785,6 +789,17 @@ impl Engine {
                         Some("Another new version of this title is already on its way".into()),
                     );
                 }
+                Ok(Parent::Retried(child)) => {
+                    if let Some(entry) = list.get(id) {
+                        entry.parent_id = child.upgrade_parent.clone();
+                    }
+                    queued(
+                        &mut list,
+                        id,
+                        &child,
+                        "The new version was already downloaded: it is imported again",
+                    );
+                }
                 Err(error) => list.settle(id, FAILED, Some(error)),
             }
         }
@@ -888,6 +903,13 @@ impl Engine {
         let (profile_name, _) = config.selection.profile(&target.request.kind)?;
         let mut store = lock(&self.store)?;
         if let Some(pending) = store.pending_for(&media)? {
+            drop(store);
+            // One that failed after its download imports it now.
+            if downloaded(&pending)
+                && let Ok(retried) = self.retry(&pending.id)
+            {
+                return Ok(Parent::Retried(retried));
+            }
             return Ok(Parent::Pending(pending));
         }
         if let Some(job) = store.current_media_job(&media)?
@@ -899,6 +921,15 @@ impl Engine {
                 .any(|import| Path::new(import) == target.path);
             if !holds || job.shared_file.is_some() || !store.is_library_tip(&job.id)? {
                 return Err("The library keeps another file for this title".into());
+            }
+            drop(store);
+            // A new version that failed after its download, such as one whose
+            // import found the library busy, imports what it already holds
+            // instead of a search and a download of another one.
+            if let Some(child) = self.failed_download(&job)?
+                && let Ok(retried) = self.retry(&child.id)
+            {
+                return Ok(Parent::Retried(retried));
             }
             return Ok(Parent::Current(job));
         }
@@ -921,6 +952,32 @@ impl Engine {
         request.source_path = Some(target.path.to_string_lossy().into_owned());
         let (job, _) = store.adopt(request, release, true)?;
         Ok(Parent::Current(job))
+    }
+
+    /// The newest new version of `parent` that failed after its download
+    /// (see [`downloaded`]).
+    fn failed_download(&self, parent: &Job) -> Result<Option<Job>> {
+        let media = parent.request.media_key();
+        let mut newest: Option<Job> = None;
+        let mut after = None;
+        for _ in 0..MAX_MEDIA_PAGES {
+            let (jobs, next) = lock(&self.store)?.media_page(&media, after.take(), 200)?;
+            for job in jobs {
+                if job.upgrade_parent.as_deref() == Some(parent.id.as_str())
+                    && downloaded(&job)
+                    && newest
+                        .as_ref()
+                        .is_none_or(|found| job.created_at >= found.created_at)
+                {
+                    newest = Some(job);
+                }
+            }
+            after = next;
+            if after.is_none() {
+                break;
+            }
+        }
+        Ok(newest)
     }
 
     /// Searches for the release that replaces the file of `parent` and
@@ -959,6 +1016,25 @@ impl Engine {
 enum Parent {
     Current(Job),
     Pending(Job),
+    /// A new version that had failed after its download, queued again.
+    Retried(Job),
+}
+
+/// Whether `job`, a new version of a library entry, failed once its download
+/// was complete and verified, and not because its release was refused for
+/// the title: queued again, it imports that download without fetching it
+/// again.
+fn downloaded(job: &Job) -> bool {
+    job.state == "failed"
+        && job.upgrade_parent.is_some()
+        && job.shared_upgrade.is_none()
+        && job.download_id.is_some()
+        && !job.files.is_empty()
+        && job.imports.is_empty()
+        && job
+            .release
+            .as_ref()
+            .is_some_and(|release| !integrations::refused(&job.rejected_releases, &release.title))
 }
 
 fn queued(list: &mut Replacements, id: u64, child: &Job, detail: &str) {
