@@ -55,7 +55,9 @@ pub(super) fn key(url: &str) -> String {
 /// A tracker's state when a restored transfer is first asked about, from its
 /// kept record, at `now`. The next announce waits for what the tracker
 /// allows, then for `jitter`. While the tracker still lists this peer, it is
-/// a regular announce rather than `started`.
+/// a regular announce rather than `started`. Nothing counts as started in
+/// this run until then, so pausing or removing the transfer never waits for
+/// a `stopped` held back by that schedule.
 pub(super) fn restore(record: Option<&Record>, now: u64, jitter: Duration) -> AnnounceState {
     let mut state = AnnounceState::default();
     let mut due = now;
@@ -78,7 +80,7 @@ pub(super) fn restore(record: Option<&Record>, now: u64, jitter: Duration) -> An
             };
             due = due.max(answered + allowed);
             // A tracker forgets a peer some time after its interval.
-            state.started = !record.stopped && due <= answered + interval;
+            state.listed = !record.stopped && due <= answered + interval;
         }
     }
     let wait = Duration::from_secs(due.saturating_sub(now).min(LONGEST_WAIT));
@@ -227,11 +229,11 @@ mod tests {
         assert!(about(wait(&state), 633), "{:?}", wait(&state));
         assert_eq!(state.retry_after, state.next);
         // The tracker still lists this peer: a regular announce, not `started`.
-        assert!(state.started && !state.stopped);
+        assert!(state.listed && !state.started && !state.stopped);
         // A shorter `min interval` is all it waits for.
         let state = restore(Some(&answer(100, 1800, 900)), NOW, Duration::ZERO);
         assert!(about(wait(&state), 800), "{:?}", wait(&state));
-        assert!(state.started);
+        assert!(state.listed);
         // A clock set back since does not make it wait longer than that.
         let later = Record {
             answered: NOW + 3600,
@@ -253,7 +255,7 @@ mod tests {
         for kept in [Some(answer(7200, 1800, 900)), Some(stopped), None] {
             let state = restore(kept.as_ref(), NOW, Duration::ZERO);
             assert!(wait(&state).is_zero(), "{kept:?}");
-            assert!(!state.started && !state.stopped, "{kept:?}");
+            assert!(!state.listed && !state.started, "{kept:?}");
         }
         // A stopped peer still waits for the tracker's `min interval`.
         let stopped = Record {
@@ -262,7 +264,7 @@ mod tests {
         };
         let state = restore(Some(&stopped), NOW, Duration::ZERO);
         assert!(about(wait(&state), 840), "{:?}", wait(&state));
-        assert!(!state.started);
+        assert!(!state.listed);
     }
 
     #[test]
@@ -275,7 +277,7 @@ mod tests {
         let state = restore(Some(&refused), NOW, Duration::ZERO);
         assert!(about(wait(&state), 600), "{:?}", wait(&state));
         assert_eq!(state.refusals, 3);
-        assert!(!state.started);
+        assert!(!state.listed);
         // Either way, a tracker that took `completed` is not told again.
         for ago in [100, 7200] {
             let done = Record {

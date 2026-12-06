@@ -177,6 +177,9 @@ struct AnnounceState {
     started: bool,
     completed: bool,
     stopped: bool,
+    /// The tracker still lists this peer from the last run: the next
+    /// announce goes on with that session rather than starting one.
+    listed: bool,
     in_flight: bool,
     next: Instant,
     retry_after: Instant,
@@ -201,6 +204,7 @@ impl Default for AnnounceState {
             started: false,
             completed: false,
             stopped: false,
+            listed: false,
             in_flight: false,
             next: Instant::now(),
             retry_after: Instant::now(),
@@ -3156,10 +3160,12 @@ fn select_announce_with(
             {
                 None
             } else if !state.started || state.stopped {
-                if now >= state.next {
-                    Some(discovery::TrackerEvent::Started)
-                } else {
+                if now < state.next {
                     None
+                } else if state.listed {
+                    Some(discovery::TrackerEvent::None)
+                } else {
+                    Some(discovery::TrackerEvent::Started)
                 }
             } else if job.status.ready && downloaded > 0 && !state.completed {
                 Some(discovery::TrackerEvent::Completed)
@@ -3258,6 +3264,7 @@ fn announce(
         && let Some(state) = job.announcements.get_mut(&task.url)
     {
         state.in_flight = false;
+        state.listed = false;
         let now = crate::store::now();
         state.last_at = now;
         job.kept_announces.changed = true;
@@ -3287,7 +3294,8 @@ fn announce(
                         state.stopped = true;
                         state.next = Instant::now();
                     }
-                    discovery::TrackerEvent::None => {}
+                    // Also the first announce of a session kept from the last run.
+                    discovery::TrackerEvent::None => state.started = true,
                 }
                 state.record = schedule::Record {
                     answered: now,
@@ -6171,6 +6179,8 @@ mod control_runtime_tests {
             let wait = state.next.saturating_duration_since(Instant::now());
             let secs = Duration::from_secs;
             assert!(wait > secs(890) && wait <= secs(900), "{wait:?}");
+            // Not started in this run: removing it would wait for nothing.
+            assert!(state.listed && !state.started);
             state.next = Instant::now();
             state.retry_after = state.next;
         }
