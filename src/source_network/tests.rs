@@ -663,8 +663,7 @@ fn protected_irc_tls_reports_a_server_that_requires_a_client_certificate() {
     let cfg = irc_settings(service.port());
     let worker = thread::spawn(move || {
         // The fixture also refuses a client that offers ALPN.
-        let mut stream = accept(&*service);
-        crate::tls::tests::serve_irc(&mut stream, &[], ClientCertificate::Required)
+        crate::tls::tests::serve_irc(accept(&*service), &[], ClientCertificate::Required)
     });
     let engine = open(&dir, &pair, &cfg);
     // The server's alert reaches the IRC log, instead of a bare read failure.

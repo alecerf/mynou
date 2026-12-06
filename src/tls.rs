@@ -70,11 +70,9 @@ enum Aead {
 impl Aead {
     fn new(suite: u16, key: &[u8]) -> Result<Self> {
         Ok(match suite {
-            TLS13_AES_128_GCM | ECDHE_ECDSA_AES_128_GCM | ECDHE_RSA_AES_128_GCM => {
-                Self::AesGcm(Aes128Gcm::new(
-                    key.try_into().map_err(|_| "Invalid TLS key")?,
-                ))
-            }
+            TLS13_AES_128_GCM | ECDHE_ECDSA_AES_128_GCM | ECDHE_RSA_AES_128_GCM => Self::AesGcm(
+                Aes128Gcm::new(key.try_into().map_err(|_| "Invalid TLS key")?),
+            ),
             _ => Self::ChaCha(ChaCha20Poly1305::new(
                 key.try_into().map_err(|_| "Invalid TLS key")?,
             )),
@@ -348,10 +346,7 @@ enum ServerHello {
     },
     /// A HelloRetryRequest that only asks the client to echo a cookie: one
     /// for another group fails while parsing (RFC 8446 4.1.4).
-    Retry {
-        suite: u16,
-        cookie: Vec<u8>,
-    },
+    Retry { suite: u16, cookie: Vec<u8> },
     Tls12 {
         random: [u8; 32],
         suite: u16,
@@ -691,7 +686,9 @@ impl TlsStream {
                 _ => return Err(io_error("Invalid TLS content type".into())),
             }
         }
-        Err(io_error("Too many TLS messages without application data".into()))
+        Err(io_error(
+            "Too many TLS messages without application data".into(),
+        ))
     }
 
     /// A TLS 1.3 server that asked for a certificate and drops the connection
@@ -829,7 +826,10 @@ fn alert(payload: &[u8], tls13: bool) -> Alert {
         90 if tls13 => Alert::Ignore,
         _ if level == 1 && !tls13 => Alert::Ignore,
         116 => Alert::Fatal(CERTIFICATE_REQUIRED.into()),
-        _ => Alert::Fatal(format!("TLS alert from server: {}", alert_name(description))),
+        _ => Alert::Fatal(format!(
+            "TLS alert from server: {}",
+            alert_name(description)
+        )),
     }
 }
 
@@ -3004,7 +3004,10 @@ pub(crate) mod tests {
             .unwrap();
         let error = stream.read(&mut [0; 1]).unwrap_err();
         assert!(timed_out(&error), "{error:?}");
-        assert!(timed_out(&io::Error::new(io::ErrorKind::TimedOut, "Network deadline exceeded")));
+        assert!(timed_out(&io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Network deadline exceeded"
+        )));
         // A full tunnel queue also says WouldBlock, without a system error.
         assert!(!timed_out(&io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -3183,7 +3186,7 @@ pub(crate) mod tests {
         let hidden = other.replace("BEGIN CERTIFICATE", "BEGIN CERTIFICATX");
         let same = [test_fixture::ROOT_PEM, hidden.as_bytes()].concat();
         assert_eq!(same.len(), both.len());
-        std::fs::write(&path, &same).unwrap();
+        std::fs::write(&path, same.as_slice()).unwrap();
         File::options()
             .write(true)
             .open(&path)
@@ -3194,8 +3197,8 @@ pub(crate) mod tests {
         assert_eq!(third.len(), 1);
         // Replaced by another file, as a package update does.
         let staged = directory.0.join("staged.pem");
-        std::fs::write(&staged, &both).unwrap();
-        std::fs::rename(&staged, &path).unwrap();
+        std::fs::write(&staged, both.as_slice()).unwrap();
+        std::fs::rename(staged.as_path(), &path).unwrap();
         let fourth = cache.load(&path).unwrap();
         assert_eq!(fourth.len(), 2);
         assert!(!Arc::ptr_eq(&second, &fourth));
