@@ -154,27 +154,12 @@ fn protected_authentication_search_feed_detail_and_metainfo_use_virtual_tls_dns(
         "Content-Type: application/x-www-form-urlencoded\r\n",
         body,
     );
-    let feed = request(
-        "GET",
-        "/api?t=search",
-        port,
-        "Accept: application/rss+xml, application/xml\r\nCookie: sid=fixture-session\r\n",
-        "",
-    );
-    let detail = request(
-        "GET",
-        "/api?t=search&q=Fixture",
-        port,
-        "Accept: application/rss+xml, application/xml\r\nCookie: sid=fixture-session\r\n",
-        "",
-    );
-    let download = request(
-        "GET",
-        "/download",
-        port,
-        "Accept: application/x-bittorrent\r\nCookie: sid=fixture-session\r\n",
-        "",
-    );
+    let cookie = "Cookie: sid=fixture-session\r\n";
+    let feed_head = format!("Accept: {}\r\n{cookie}", indexers::ACCEPT_FEED);
+    let link_head = format!("Accept: {}\r\n{cookie}", indexers::ACCEPT_METAINFO);
+    let feed = request("GET", "/api?t=search", port, &feed_head, "");
+    let detail = request("GET", "/api?t=search&q=Fixture", port, &feed_head, "");
+    let download = request("GET", "/download", port, &link_head, "");
     let worker = thread::spawn(move || {
         for (expected, reply) in [(login,response(b"", "Set-Cookie: sid=fixture-session; Path=/; Max-Age=60; Secure\r\n")), (feed.clone(),response(EMPTY,"")),(detail,response(EMPTY,"")),(download,response(b"synthetic-metainfo","")), (feed,b"HTTP/1.1 302 Found\r\nLocation: https://must-not-contact.invalid/\r\nContent-Length: 0\r\n\r\n".to_vec())] {
             let mut stream=accept(&*service);
