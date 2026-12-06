@@ -1,6 +1,7 @@
 //! Opt-in IRC claims, audit reviews, and routing to existing admitted work.
 pub(crate) mod admission;
 pub(crate) mod client;
+pub(crate) mod diagnosis;
 mod engine;
 pub(crate) mod format;
 mod index;
@@ -377,6 +378,35 @@ impl Source {
             routing::validate_template(template)?;
         }
         Ok(s)
+    }
+    /// The values of every secret the source uses, saved or from the
+    /// environment, so that no report shows them.
+    pub(crate) fn secret_values(&self) -> Vec<String> {
+        let mut names: Vec<&str> = Vec::new();
+        names.extend(self.password_env.as_deref());
+        names.extend(self.join_key_env.as_deref());
+        if let Some(sasl) = &self.sasl {
+            names.extend([sasl.username_env.as_str(), sasl.password_env.as_str()]);
+            names.extend(sasl.authorization_env.as_deref());
+        }
+        if let Some(nickserv) = &self.nickserv {
+            names.push(nickserv.password_env());
+        }
+        if let Some(invite) = &self.invite {
+            names.push(invite.secret_env());
+        }
+        if let Some(release) = &self.announcement_release {
+            names.extend(release.secret_names());
+        }
+        let mut values = Vec::new();
+        for value in names.into_iter().filter_map(crate::config::lookup) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() && trimmed != value {
+                values.push(trimmed.to_owned());
+            }
+            values.push(value);
+        }
+        values
     }
     /// Every configured announcer.
     pub(crate) fn senders(&self) -> impl Iterator<Item = &str> {

@@ -139,6 +139,13 @@ impl Negotiation {
             plain: false,
         }
     }
+    /// Whether the required authentication is under way and not complete.
+    pub(crate) fn pending(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Listing | Phase::Requested | Phase::Challenge | Phase::Result
+        )
+    }
     pub(crate) fn receive(&mut self, m: &Message, nickname: &str) -> Result<Option<Event>> {
         if self.phase == Phase::Failed {
             return Err("IRC: SASL requires a new connection".into());
@@ -280,8 +287,10 @@ impl Negotiation {
             "001" if targeted && self.phase != Phase::Complete => {
                 return Err("IRC: required SASL did not complete".into());
             }
+            // The numeric says which failure; the server's text may echo the
+            // account, so it stays out.
             "901" | "902" | "904" | "905" | "906" | "907" if targeted => {
-                return Err("IRC: required SASL authentication failed".into());
+                return Err(format!("IRC: required SASL authentication failed ({})", m.command));
             }
             "421"
                 if targeted

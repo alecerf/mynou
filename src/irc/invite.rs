@@ -46,6 +46,10 @@ impl Settings {
             timeout_secs,
         })
     }
+    /// The name the secret is saved under: its value is never reported.
+    pub(crate) fn secret_env(&self) -> &str {
+        &self.secret_env
+    }
     pub(crate) fn command(&self) -> Result<String> {
         let secret = crate::config::lookup(&self.secret_env)
             .ok_or("IRC: invite credential is unavailable")?;
@@ -107,6 +111,12 @@ pub(crate) struct Negotiation {
     phase: Phase,
     retries: u32,
     reconnect: (u64, u64),
+    /// Invite commands sent on this connection.
+    requests: u32,
+    /// INVITEs for the channel received on this connection.
+    invitations: u32,
+    /// Whether the bot's INVITE, not the end of the wait, opened the latest join.
+    invited: bool,
 }
 impl Negotiation {
     pub(crate) fn new(source: &super::Source) -> Self {
@@ -115,6 +125,9 @@ impl Negotiation {
             phase: Phase::Idle,
             retries: 0,
             reconnect: (source.reconnect_min_secs, source.reconnect_max_secs),
+            requests: 0,
+            invitations: 0,
+            invited: false,
         }
     }
     /// Registration and identification are complete: join, or first ask the
@@ -125,15 +138,19 @@ impl Negotiation {
         }
         if self.configured && self.phase == Phase::Idle {
             self.phase = Phase::Waiting;
+            self.requests += 1;
             return Event::Invite;
         }
         self.phase = Phase::Joining;
+        self.invited = false;
         Event::Join
     }
     /// An INVITE naming this nickname and the configured channel.
-    pub(crate) fn invited(&mut self) -> Event {
+    pub(crate) fn invited_by_bot(&mut self) -> Event {
+        self.invitations = self.invitations.saturating_add(1);
         if self.configured && matches!(self.phase, Phase::Waiting | Phase::Backoff) {
             self.phase = Phase::Joining;
+            self.invited = true;
             return Event::Join;
         }
         Event::Ignore
@@ -143,22 +160,26 @@ impl Negotiation {
         match self.phase {
             Phase::Waiting => {
                 self.phase = Phase::Joining;
+                self.invited = false;
                 Event::Join
             }
             Phase::Backoff => {
                 self.phase = Phase::Waiting;
+                self.requests += 1;
                 Event::Invite
             }
             Phase::Idle | Phase::Joining => Event::Ignore,
         }
     }
-    /// ERR_INVITEONLYCHAN for the configured channel.
-    pub(crate) fn refused(&mut self) -> Result<Event> {
+    /// ERR_INVITEONLYCHAN for the configured channel: ask the bot again
+    /// later, or nothing when the refusal ends the connection as the server
+    /// gave it, or the error that explains it.
+    pub(crate) fn refused(&mut self) -> Result<Option<Event>> {
         if !self.configured {
             return Err(COMMAND_REQUIRED.into());
         }
         if self.phase != Phase::Joining {
-            return Err("IRC: registration or channel rejected".into());
+            return Ok(None);
         }
         if self.retries == RETRIES {
             return Err(NOT_INVITED.into());
@@ -166,9 +187,35 @@ impl Negotiation {
         self.retries += 1;
         self.phase = Phase::Backoff;
         let (min, max) = self.reconnect;
-        Ok(Event::Retry(
+        Ok(Some(Event::Retry(
             min.saturating_mul(1 << self.retries.min(16)).min(max),
-        ))
+        )))
+    }
+    /// Invite commands sent on this connection.
+    pub(crate) fn requests(&self) -> u32 {
+        self.requests
+    }
+    /// Whether the bot's INVITE, not the end of the wait, opened the latest join.
+    pub(crate) fn invited(&self) -> bool {
+        self.invited
+    }
+    /// Whether the invite command is sent and its INVITE not yet come.
+    pub(crate) fn waiting(&self) -> bool {
+        self.phase == Phase::Waiting
+    }
+    /// What the invite command achieved on this connection, without its
+    /// secret: `2 invite requests sent to Bot, 1 INVITE received`.
+    pub(crate) fn summary(&self, nick: &str) -> String {
+        let count = |n: u32, one: &str, many: &str| match n {
+            0 => format!("no {one}"),
+            1 => format!("1 {one}"),
+            n => format!("{n} {many}"),
+        };
+        format!(
+            "{} sent to {nick}, {} received",
+            count(self.requests, "invite request", "invite requests"),
+            count(self.invitations, "INVITE", "INVITEs")
+        )
     }
 }
 
