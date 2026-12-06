@@ -204,6 +204,10 @@ jobs:
     name: Build aarch64-apple-darwin
     runs-on: macos-26
     timeout-minutes: 8
+    # A version tag signs the executable with the code-signing identity, a
+    # secret of the `release` environment, which GitHub opens only to version
+    # tags (v*). Other runs use no environment and keep the ad-hoc signature.
+    environment: ${{ github.event_name == 'push' && github.ref_type == 'tag' && 'release' || '' }}
     steps:
       - name: Require a successful change selection
         env:
@@ -220,6 +224,13 @@ jobs:
       # The build runs beside validate, off its critical path.
       - name: Build the release executable
         run: cargo build --release --offline --locked --target aarch64-apple-darwin --bin mynou
+      # Signed before anything checks, runs or checksums it, so SHA256SUMS
+      # covers the signed executable.
+      - name: Sign with the stable code-signing identity
+        env:
+          MYNOU_CODESIGN_P12: ${{ secrets.MYNOU_CODESIGN_P12 }}
+          MYNOU_CODESIGN_PASSWORD: ${{ secrets.MYNOU_CODESIGN_PASSWORD }}
+        run: bash .github/scripts/codesign-release.sh target/aarch64-apple-darwin/release/mynou
       - name: Verify the macOS release binary
         run: |
           binary=target/aarch64-apple-darwin/release/mynou

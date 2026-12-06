@@ -14,6 +14,9 @@ assume they are enabled. Keep credentials outside the checkout and logs.
 The release workflow publishes only validated tagged source with a scoped token.
 It signs `SHA256SUMS` with the release key, a secret of the `release` environment
 that only version tags (`v*`) can use; Mynou installs only updates signed by it.
+The build job signs the executable with Mynou's code-signing identity, another
+secret of that environment. It is self-signed: it lets macOS recognize Mynou
+across versions for the permissions a user gave it, and vouches for nothing else.
 
 Only synthetic fixtures are used for runtime verification. Keep production values
 in secret bindings, never command text or diagnostic payloads.
