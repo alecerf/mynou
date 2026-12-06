@@ -7,6 +7,7 @@ import { data, views, itemsOf, titleOf, emptyOrError, byUpdated, transferOf, tra
 import { openReleases, requestSearch } from './releases.js';
 import { titleQuality } from './quality.js';
 import { exclusionButton, titleExclusions } from './exclusions.js';
+import { replaceButton } from './damaged.js';
 
 // Jobs: one row per request, server-side search and the job detail.
 
@@ -145,7 +146,10 @@ export async function openJob(job, back) {
       icon('search'), 'Choose a release') : null,
     retry ? h('button', { type: 'button', class: searchable ? 'secondary' : 'primary', onclick: (e) => act(e.currentTarget, () => link.call('POST', `/api/jobs/${encodeURIComponent(job.id)}/retry`, {}), 'Search queued') },
       icon('retry'), job.state === 'wanted' ? retryVerb(job) : 'Search again') : null,
-    h('button', { type: 'button', class: 'secondary', onclick: () => tabs.show('acquisition') }, icon('jobs'), 'See the acquisition'));
+    h('button', { type: 'button', class: 'secondary', onclick: () => tabs.show('acquisition') }, icon('jobs'), 'See the acquisition'),
+    // A damaged file can be replaced by a new copy of the same quality or better.
+    ready && job.imports?.length === 1 && !job.shared_file && ['movie', 'episode'].includes(request.kind)
+      ? replaceButton({ job_id: job.id }, 'Replace this file', { what: `the file of ${episode ? mediaLabel(request) : title}` }) : null);
   const downloading = job.state === 'downloading';
   const progress = downloading ? h('div', { class: 'sheet-progress' },
     progressBar('Download progress'),
