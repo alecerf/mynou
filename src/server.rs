@@ -557,6 +557,11 @@ fn connection(
     if method == "GET" && path == "/api/report" {
         return respond_report(stream, engine);
     }
+    if method == "GET"
+        && let Some(tail) = path.strip_prefix("/api/library/art/")
+    {
+        return respond_art(stream, engine, tail);
+    }
     match route(engine, &method, &path, &body) {
         Ok((status, value)) => respond(stream, status, value),
         Err(e) => respond(stream, crate::exclusions::status(&e), error(&e)),
@@ -607,6 +612,34 @@ fn respond_report(stream: &mut TcpStream, engine: &Arc<Engine>) -> Result<()> {
         .and_then(|()| {
             crate::report::write(members, &mut |chunk| write_within(stream, chunk, deadline))
         })
+        .map_err(|e| format!("Cannot write the response: {e}"))
+}
+
+/// A title's catalog poster or backdrop, `KIND/TMDB_ID/poster|backdrop`, as
+/// an image the page loads by address and the browser keeps for a day.
+fn respond_art(stream: &mut TcpStream, engine: &Engine, tail: &str) -> Result<()> {
+    let parts: Vec<&str> = tail.split('/').collect();
+    let [kind, id, size] = parts.as_slice() else {
+        return respond(stream, 404, error("Unknown library image"));
+    };
+    let numeric = !id.is_empty() && id.len() <= 16 && id.bytes().all(|b| b.is_ascii_digit());
+    let tmdb_id = id.parse::<u64>().ok().filter(|_| numeric);
+    let (Some(tmdb_id), "movie" | "series", "poster" | "backdrop") = (tmdb_id, *kind, *size) else {
+        return respond(stream, 404, error("Unknown library image"));
+    };
+    let wide = *size == "backdrop";
+    let image = integrations::catalog_art(&engine.config, kind, tmdb_id, wide);
+    let (content_type, body) = match image {
+        Ok(image) => image,
+        Err(e) => return respond(stream, 404, error(&e)),
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: private, max-age=86400\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n\r\n",
+        body.len()
+    );
+    let deadline = Instant::now() + RESPONSE_DEADLINE;
+    write_within(stream, head.as_bytes(), deadline)
+        .and_then(|()| write_within(stream, &body, deadline))
         .map_err(|e| format!("Cannot write the response: {e}"))
 }
 
@@ -965,10 +998,31 @@ pub(crate) fn route(
         ("POST", "/api/library/check/control") => {
             let value = control_body(
                 body,
-                &["action", "kind", "tmdb_id", "season", "title", "year"],
+                &[
+                    "action", "kind", "tmdb_id", "season", "title", "year", "titles",
+                ],
                 false,
             )?;
             Ok((200, engine.library_check_control(&value)?))
+        }
+        ("GET", path)
+            if path == "/api/library/titles" || path.starts_with("/api/library/titles?") =>
+        {
+            let query = path.split_once('?').map_or("", |(_, query)| query);
+            let query = crate::library::TitleQuery::parse(query)?;
+            Ok((200, engine.library_titles(&query)?))
+        }
+        ("GET", path) if path.starts_with("/api/library/titles/") => {
+            let (route, query) = path.split_once('?').unwrap_or((path, ""));
+            let title = &route["/api/library/titles/".len()..];
+            let found = match title.split_once('/') {
+                Some((kind, id)) => engine.library_title(kind, id, query)?,
+                None => None,
+            };
+            Ok(match found {
+                Some(value) => (200, value),
+                None => (404, error("Unknown library title")),
+            })
         }
         ("GET", path)
             if path == "/api/library/replace" || path.starts_with("/api/library/replace?") =>
@@ -1047,7 +1101,8 @@ pub(crate) fn route(
             let v = control_body(
                 body,
                 &[
-                    "action", "kind", "tmdb_id", "profile", "import", "apply", "plan_id",
+                    "action", "kind", "tmdb_id", "titles", "profile", "import", "apply",
+                    "plan_id",
                 ],
                 false,
             )?;
@@ -1539,11 +1594,24 @@ pub(crate) fn route(
             if let Some(tail) = path.strip_prefix("/api/library/") {
                 let parts: Vec<_> = tail.split('/').collect();
                 if parts.len() != 2
-                    || method != "POST"
                     || parts[0].len() != 32
                     || !parts[0].bytes().all(|byte| byte.is_ascii_hexdigit())
                 {
                     return Ok((404, error("Unknown library route")));
+                }
+                if method == "GET" && parts[1] == "media" {
+                    return Ok((200, engine.library_media(parts[0])?));
+                }
+                if method != "POST" {
+                    return Ok((404, error("Unknown library route")));
+                }
+                if parts[1] == "upgrade" {
+                    let value = control_body(body, &["candidate_id"], false)?;
+                    let candidate = value
+                        .get("candidate_id")
+                        .and_then(Value::as_str)
+                        .ok_or("candidate_id must be a string")?;
+                    return Ok((201, public_job(&engine.upgrade_to(parts[0], candidate)?)));
                 }
                 if parts[1] == "delete-earlier" {
                     control_body(body, &[], true)?;

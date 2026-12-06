@@ -352,6 +352,51 @@ fn reviewed_changes_preview_without_writing_and_apply_only_an_unchanged_plan() {
 }
 
 #[test]
+fn one_reviewed_change_can_name_several_titles() {
+    let directory = Directory::new();
+    let config = config(&directory);
+    let mut store = TitleProfiles::open(&directory.0, false).unwrap();
+    store.commit(&[binding(movie(1), "hd")]).unwrap();
+    let titles = r#"[{"kind":"movie","tmdb_id":1},{"kind":"series","tmdb_id":2}]"#;
+    let set = format!(r#"{{"action":"set","titles":{titles},"profile":"uhd"}}"#);
+    let preview = control(&config, &mut store, &control_json(&set)).unwrap();
+    assert_eq!(preview.get("rebind").and_then(Value::as_u64), Some(1));
+    assert_eq!(preview.get("bind").and_then(Value::as_u64), Some(1));
+    let plan = preview.get("plan_id").and_then(Value::as_str).unwrap();
+    let apply = format!(
+        r#"{{"action":"set","titles":{titles},"profile":"uhd","apply":true,"plan_id":"{plan}"}}"#
+    );
+    control(&config, &mut store, &control_json(&apply)).unwrap();
+    for title in [movie(1), series(2)] {
+        assert_eq!(store.get(&title).unwrap().unwrap().profile, "uhd");
+    }
+    let clear = format!(r#"{{"action":"clear","titles":{titles}}}"#);
+    let preview = control(&config, &mut store, &control_json(&clear)).unwrap();
+    assert_eq!(preview.get("clear").and_then(Value::as_u64), Some(2));
+
+    let many: Vec<String> = (1..=201)
+        .map(|id| format!(r#"{{"kind":"movie","tmdb_id":{id}}}"#))
+        .collect();
+    for invalid in [
+        r#"{"action":"set","titles":[],"profile":"hd"}"#.to_owned(),
+        r#"{"action":"set","titles":[{"kind":"movie"}],"profile":"hd"}"#.to_owned(),
+        format!(
+            r#"{{"action":"set","titles":[{}],"profile":"hd"}}"#,
+            many.join(",")
+        ),
+        format!(r#"{{"action":"set","kind":"movie","tmdb_id":1,"titles":{titles}}}"#),
+        r#"{"action":"clear","titles":[{"kind":"movie","tmdb_id":1,"season":1}]}"#.to_owned(),
+        r#"{"action":"clear","titles":[{"kind":"movie","tmdb_id":1},{"kind":"movie","tmdb_id":1}]}"#
+            .to_owned(),
+    ] {
+        assert!(
+            ControlRequest::from_json(&json::parse(&invalid).unwrap()).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn engine_selection_follows_bindings_for_movies_series_episodes_and_restarts() {
     let directory = Directory::new();
     let config = config(&directory);

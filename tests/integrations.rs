@@ -948,6 +948,73 @@ fn catalog_posters_become_data_urls_only_for_jpeg_or_png_images() {
 }
 
 #[test]
+fn catalog_art_reads_a_title_once_then_serves_its_poster_and_backdrop() {
+    use std::io::Read;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let served = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = served.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = [0; 4096];
+            let n = stream.read(&mut head).unwrap();
+            let line = String::from_utf8_lossy(&head[..n]).to_string();
+            let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+            let (kind, body): (&str, Vec<u8>) = if path.starts_with("/3/movie/900001") {
+                let text = concat!(
+                    r#"{"id":900001,"title":"Fixture Art","#,
+                    r#""poster_path":"/front.jpg","backdrop_path":"/wide.png"}"#
+                );
+                ("application/json", text.into())
+            } else if path.starts_with("/3/tv/900002") {
+                ("application/json", br#"{"id":900002,"name":"Fixture Bare"}"#.to_vec())
+            } else if path.ends_with("/front.jpg") {
+                ("image/jpeg", vec![0xff, 0xd8, 0xff, 0xe0, 1])
+            } else if path.ends_with("/wide.png") {
+                let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1];
+                ("image/png", png.to_vec())
+            } else {
+                ("application/json", b"{}".to_vec())
+            };
+            log.lock().unwrap().push(path);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\n");
+            write!(
+                stream,
+                "{head}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        }
+    });
+    let mut config = config();
+    config.catalog.enabled = true;
+    config.catalog.url = format!("http://{address}/3");
+    config.catalog.token_env = "MYNOU_TEST_SECRET_A".into();
+    let small = format!("http://{address}/small");
+    let wide = format!("http://{address}/wide");
+    let bases = [small.as_str(), wide.as_str()];
+    let art = |kind, id, wide| integrations::catalog_art_from(&config, bases, kind, id, wide);
+    let (kind, poster) = art("movie", 900001, false).unwrap();
+    assert_eq!(kind, "image/jpeg");
+    assert_eq!(&poster[..], &[0xff, 0xd8, 0xff, 0xe0, 1]);
+    assert_eq!(art("movie", 900001, true).unwrap().0, "image/png");
+    // The title is read once, and each image once.
+    art("movie", 900001, false).unwrap();
+    art("movie", 900001, true).unwrap();
+    let paths = served.lock().unwrap().clone();
+    assert_eq!(paths.len(), 3, "{paths:?}");
+    assert!(paths[0].starts_with("/3/movie/900001"), "{paths:?}");
+    assert_eq!(paths[1..], ["/small/front.jpg", "/wide/wide.png"]);
+    let bare = art("series", 900002, false).unwrap_err();
+    assert!(bare.contains("no image"), "{bare}");
+    let mut disabled = config.clone();
+    disabled.catalog.enabled = false;
+    assert!(integrations::catalog_art_from(&disabled, bases, "movie", 900001, false).is_err());
+}
+
+#[test]
 fn movie_and_direct_episode_requests_keep_catalog_runtime() {
     let fixture = Fixture::open(|path, _| {
         let body = if path.starts_with("/3/movie/42") {

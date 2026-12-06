@@ -1071,14 +1071,21 @@ fn catalog_entry(item: &Value, kind: &str) -> Option<Value> {
     if let Some(poster) = string(item, "poster_path").filter(|p| poster_path(p)) {
         entry.insert("poster", poster);
     }
+    if let Some(backdrop) = string(item, "backdrop_path").filter(|p| poster_path(p)) {
+        entry.insert("backdrop", backdrop);
+    }
     Some(entry)
 }
 
 /// TMDB serves poster images here, at a width that suits a cover.
 const TMDB_POSTERS: &str = "https://image.tmdb.org/t/p/w342";
+/// And the wide stills behind a title's page, at a width that suits a header.
+const TMDB_BACKDROPS: &str = "https://image.tmdb.org/t/p/w780";
 const MAX_POSTER_BYTES: usize = 2 * 1024 * 1024;
-/// Recent posters kept in memory, as data URLs.
-const POSTER_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// Recent images kept in memory.
+const POSTER_CACHE_BYTES: usize = 48 * 1024 * 1024;
+/// Titles whose image paths are kept in memory.
+const MAX_ART_TITLES: usize = 8_192;
 
 /// A poster path as TMDB names it, such as `/d5NXSklXo0qyIYkgV94XAgMIckC.jpg`.
 fn poster_path(path: &str) -> bool {
@@ -1091,11 +1098,16 @@ fn poster_path(path: &str) -> bool {
         })
 }
 
+/// An image and its media type.
+pub type Image = (&'static str, Arc<[u8]>);
+
 #[derive(Default)]
 struct PosterCache {
-    urls: BTreeMap<String, Arc<str>>,
+    images: BTreeMap<String, Image>,
     order: VecDeque<String>,
     bytes: usize,
+    /// The poster and backdrop paths of titles, by kind and identity.
+    titles: BTreeMap<(bool, u64), [Option<String>; 2]>,
 }
 
 fn poster_cache() -> &'static Mutex<PosterCache> {
@@ -1103,8 +1115,50 @@ fn poster_cache() -> &'static Mutex<PosterCache> {
     CACHE.get_or_init(|| Mutex::new(PosterCache::default()))
 }
 
+fn posters() -> Result<std::sync::MutexGuard<'static, PosterCache>> {
+    poster_cache()
+        .lock()
+        .map_err(|_| "Catalog: poster cache unavailable".into())
+}
+
+/// One catalog image by its address, from memory or from TMDB. Only JPEG
+/// and PNG images are passed on.
+fn catalog_image(config: &Config, url: String) -> Result<Image> {
+    if let Some(image) = posters()?.images.get(&url).cloned() {
+        return Ok(image);
+    }
+    let response = catalog_client(config)
+        .with_max_body(MAX_POSTER_BYTES)
+        .request("GET", &url, &[], &[])
+        .map_err(|_| "Catalog: poster request failed")?;
+    if !(200..300).contains(&response.status) {
+        return Err(format!("Catalog: poster HTTP response {}", response.status));
+    }
+    let kind = match response.body.as_slice() {
+        [0xff, 0xd8, 0xff, ..] => "image/jpeg",
+        [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, ..] => "image/png",
+        _ => return Err("Catalog: the poster is not a JPEG or PNG image".into()),
+    };
+    let body: Arc<[u8]> = response.body.into();
+    let mut cache = posters()?;
+    if !cache.images.contains_key(&url) {
+        cache.bytes += body.len();
+        cache.images.insert(url.clone(), (kind, body.clone()));
+        cache.order.push_back(url);
+        while cache.bytes > POSTER_CACHE_BYTES {
+            let Some(oldest) = cache.order.pop_front() else {
+                break;
+            };
+            if let Some((_, gone)) = cache.images.remove(&oldest) {
+                cache.bytes -= gone.len();
+            }
+        }
+    }
+    Ok((kind, body))
+}
+
 /// One catalog poster as a `data:` URL, so the page shows it without loading
-/// anything from another origin. Only JPEG and PNG images are passed on.
+/// anything from another origin.
 pub fn catalog_poster(config: &Config, path: &str) -> Result<Value> {
     catalog_poster_from(config, TMDB_POSTERS, path)
 }
@@ -1116,55 +1170,62 @@ pub fn catalog_poster_from(config: &Config, base: &str, path: &str) -> Result<Va
     if !poster_path(path) {
         return Err("Catalog: invalid poster path".into());
     }
-    let key = format!("{base}{path}");
-    let cached = poster_cache()
-        .lock()
-        .map_err(|_| "Catalog: poster cache unavailable")?
-        .urls
-        .get(&key)
-        .cloned();
-    let url = match cached {
-        Some(url) => url,
+    let (kind, body) = catalog_image(config, format!("{base}{path}"))?;
+    let mut value = Value::object();
+    value.insert(
+        "data_url",
+        format!("data:{kind};base64,{}", crate::ws::base64(&body)),
+    );
+    Ok(value)
+}
+
+/// The poster of one title, or with `wide` the still behind its page, as an
+/// image the page loads by address and the browser keeps. The title's image
+/// paths are read from TMDB once.
+pub fn catalog_art(config: &Config, kind: &str, tmdb_id: u64, wide: bool) -> Result<Image> {
+    catalog_art_from(config, [TMDB_POSTERS, TMDB_BACKDROPS], kind, tmdb_id, wide)
+}
+
+pub fn catalog_art_from(
+    config: &Config,
+    bases: [&str; 2],
+    kind: &str,
+    tmdb_id: u64,
+    wide: bool,
+) -> Result<Image> {
+    if !config.catalog.enabled {
+        return Err("TMDB catalog is disabled".into());
+    }
+    let key = (kind == "series", tmdb_id);
+    let known = posters()?.titles.get(&key).cloned();
+    let paths = match known {
+        Some(paths) => paths,
         None => {
-            let response = catalog_client(config)
-                .with_max_body(MAX_POSTER_BYTES)
-                .request("GET", &key, &[], &[])
-                .map_err(|_| "Catalog: poster request failed")?;
-            if !(200..300).contains(&response.status) {
-                return Err(format!("Catalog: poster HTTP response {}", response.status));
-            }
-            let kind = match response.body.as_slice() {
-                [0xff, 0xd8, 0xff, ..] => "jpeg",
-                [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, ..] => "png",
-                _ => return Err("Catalog: the poster is not a JPEG or PNG image".into()),
+            let found = catalog_title(config, kind, tmdb_id)?;
+            let entry = found
+                .get("results")
+                .and_then(Value::as_array)
+                .and_then(|results| results.first());
+            let path = |name| {
+                entry
+                    .and_then(|entry| entry.get(name))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
             };
-            let url: Arc<str> = format!(
-                "data:image/{kind};base64,{}",
-                crate::ws::base64(&response.body)
-            )
-            .into();
-            let mut cache = poster_cache()
-                .lock()
-                .map_err(|_| "Catalog: poster cache unavailable")?;
-            if !cache.urls.contains_key(&key) {
-                cache.bytes += url.len();
-                cache.urls.insert(key.clone(), url.clone());
-                cache.order.push_back(key);
-                while cache.bytes > POSTER_CACHE_BYTES {
-                    let Some(oldest) = cache.order.pop_front() else {
-                        break;
-                    };
-                    if let Some(gone) = cache.urls.remove(&oldest) {
-                        cache.bytes -= gone.len();
-                    }
-                }
+            let paths = [path("poster"), path("backdrop")];
+            let mut cache = posters()?;
+            if cache.titles.len() >= MAX_ART_TITLES {
+                cache.titles.clear();
             }
-            url
+            cache.titles.insert(key, paths.clone());
+            paths
         }
     };
-    let mut value = Value::object();
-    value.insert("data_url", url.as_ref());
-    Ok(value)
+    let index = usize::from(wide);
+    let path = paths[index]
+        .as_deref()
+        .ok_or("Catalog: this title has no image")?;
+    catalog_image(config, format!("{}{path}", bases[index]))
 }
 
 pub(crate) fn series_plan_before(

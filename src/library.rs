@@ -3,6 +3,7 @@ mod check;
 mod files;
 mod groups;
 mod replace;
+mod titles;
 #[cfg(test)]
 mod tunnel_tests;
 use crate::{
@@ -19,6 +20,8 @@ use crate::{
 pub(crate) use check::Check;
 pub use groups::GroupRequest;
 pub(crate) use replace::Replacements;
+pub use titles::TitleQuery;
+pub(crate) use titles::Titles;
 use std::{
     fs,
     path::{Component, Path},

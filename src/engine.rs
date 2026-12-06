@@ -141,6 +141,9 @@ pub struct Engine {
     pub(crate) library_check: Mutex<crate::library::Check>,
     /// Leaf lock: the replacements of damaged files the owner asked for.
     pub(crate) replacements: Mutex<crate::library::Replacements>,
+    /// The library title by title, kept until a store changes. Taken
+    /// before the locks it reads, never while one of them is held.
+    pub(crate) library_titles: Mutex<crate::library::Titles>,
     pub last_series_error: Mutex<Option<String>>,
     /// The saved settings document, so that reading it never waits for storage.
     pub(crate) saved_settings: Mutex<Option<crate::json::Value>>,
@@ -465,6 +468,7 @@ impl Engine {
             earlier_kept: Mutex::new(None),
             library_check: Mutex::default(),
             replacements: Mutex::default(),
+            library_titles: Mutex::default(),
             last_series_error: Mutex::new(None),
             saved_settings: Mutex::new(saved_settings),
             pending_settings: Mutex::new(None),
