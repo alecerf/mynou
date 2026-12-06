@@ -16,7 +16,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
@@ -1005,9 +1005,7 @@ pub(crate) fn import_subtitles(
                 }
             }
             // The whole import is tried again: the video is found done.
-            Err(error)
-                if !active.load(Ordering::Acquire) || error.starts_with(IMPORT_IN_PROGRESS) =>
-            {
+            Err(error) if !active.load(Ordering::Acquire) || import_waits(&error) => {
                 return Err(error);
             }
             Err(error) if error == DIFFERENT_FILE => notes.push(format!(
@@ -1024,6 +1022,44 @@ pub(crate) fn import_subtitles(
 const DIFFERENT_FILE: &str = "library already contains a different file";
 /// The start of the error of an import that waits for another one.
 const IMPORT_IN_PROGRESS: &str = "another import is in progress";
+/// How long an import waits for another import of the same library folder
+/// before it gives up for now ([`import_waits`]).
+const IMPORT_WAIT: Duration = Duration::from_secs(5);
+/// How soon an import that found the library busy is tried again.
+pub(crate) const IMPORT_RETRY_SECS: u64 = 5;
+
+/// Whether `error` only says that another import held the library folder:
+/// the import is no fault of its own and is tried again, spending nothing.
+pub(crate) fn import_waits(error: &str) -> bool {
+    error.starts_with(IMPORT_IN_PROGRESS)
+}
+
+/// Takes the import lock of a library folder. Imports of one folder take
+/// turns, as several episodes of one season pack finish together: this one
+/// waits up to [`IMPORT_WAIT`] for the others, and while it is still active.
+fn wait_for_import_lock(lock: &File, active: &AtomicBool) -> Result<()> {
+    let deadline = Instant::now() + IMPORT_WAIT;
+    loop {
+        match try_lock_file(lock) {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) => {
+                active_import(active)?;
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "{IMPORT_IN_PROGRESS}: the library folder is still busy after {} s",
+                        IMPORT_WAIT.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(format!(
+                    "cannot lock the library folder for import: {error}"
+                ));
+            }
+        }
+    }
+}
 
 fn active_import(active: &AtomicBool) -> Result<()> {
     if active.load(Ordering::Acquire) {
@@ -1369,7 +1405,7 @@ fn import_destination(
         {
             return Err("import lock must be a regular file".to_owned());
         }
-        try_lock_file(&lock).map_err(|error| format!("{IMPORT_IN_PROGRESS}: {error}"))?;
+        wait_for_import_lock(&lock, active)?;
         let directory = destination
             .parent()
             .ok_or_else(|| "missing destination directory".to_owned())?;
@@ -1551,6 +1587,43 @@ mod tests {
             original_language: None,
             tmdb_id: None,
         }
+    }
+
+    #[test]
+    fn an_import_waits_its_turn_for_the_library_folder() {
+        let directory = Directory::new();
+        let path = directory.0.join(".organizer.lock");
+        let open = || {
+            File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .unwrap()
+        };
+        let (held, waiting, late) = (open(), open(), open());
+        held.lock().unwrap();
+        let active = AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| wait_for_import_lock(&waiting, &active));
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!waiter.is_finished(), "the import waits for the other one");
+            held.unlock().unwrap();
+            assert_eq!(waiter.join().unwrap(), Ok(()));
+        });
+        // An import cancelled while it waits stops at once.
+        active.store(false, Ordering::Release);
+        let started = Instant::now();
+        let error = wait_for_import_lock(&late, &active).unwrap_err();
+        assert!(error.starts_with("import cancelled"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // One that waited its whole bound is only told to come back.
+        active.store(true, Ordering::Release);
+        let started = Instant::now();
+        let error = wait_for_import_lock(&late, &active).unwrap_err();
+        assert!(import_waits(&error), "{error}");
+        assert!(started.elapsed() >= IMPORT_WAIT);
     }
 
     #[test]
