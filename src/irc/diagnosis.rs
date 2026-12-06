@@ -110,7 +110,21 @@ pub(crate) fn reply(m: &Message, secrets: &[String]) -> String {
     } else {
         m.params.get(1..).unwrap_or_default()
     };
-    let mut text = m.command.clone();
+    sanitize(&line(&m.command, params), secrets)
+}
+
+/// A message with its sender's nickname, or its server, and every
+/// parameter: `mynou JOIN #announces`, sanitised. The user and host of the
+/// sender stay out.
+pub(crate) fn heard(m: &Message, secrets: &[String]) -> String {
+    let sender = m.prefix.as_deref().and_then(|p| p.split(['!', '@']).next());
+    let text = line(&m.command, &m.params);
+    sanitize(&format!("{} {text}", sender.unwrap_or_default()), secrets)
+}
+
+/// A command and its parameters as IRC writes them.
+fn line(command: &str, params: &[String]) -> String {
+    let mut text = command.to_owned();
     for (i, p) in params.iter().enumerate() {
         text.push(' ');
         if i + 1 == params.len() && (p.is_empty() || p.contains(' ') || p.starts_with(':')) {
@@ -118,7 +132,7 @@ pub(crate) fn reply(m: &Message, secrets: &[String]) -> String {
         }
         text.push_str(p);
     }
-    sanitize(&text, secrets)
+    text
 }
 
 /// A server's refusal of the registration or the join, or its ERROR.

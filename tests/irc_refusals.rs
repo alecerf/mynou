@@ -278,6 +278,69 @@ fn server_text_is_printable_bounded_and_never_holds_a_secret() {
 }
 
 #[test]
+fn a_shortened_nickname_is_followed_and_unknown_join_answers_are_reported() {
+    let v = value("irc://127.0.0.1:1");
+    // A server with a shorter NICKLEN keeps the start of the nickname.
+    let mut p = protocol(&v);
+    assert_eq!(event(&mut p, ":server 001 myno :Welcome"), Event::Join);
+    let isupport = ":server 005 myno CHANTYPES=# NICKLEN=4 :are supported by this server";
+    let became = "the server allows nicknames of at most 4 characters (NICKLEN) and mynou \
+                  became myno: an invite bot may not recognise this client";
+    assert_eq!(event(&mut p, isupport), Event::Note(became.into()));
+    assert_eq!(event(&mut p, isupport), Event::Ignore);
+    assert_eq!(event(&mut p, ":myno!u@h JOIN :#announces"), Event::Joined);
+    // One that announces it without shortening, and one with room enough.
+    let mut p = protocol(&v);
+    assert_eq!(event(&mut p, ":server 001 mynou :Welcome"), Event::Join);
+    let has = "the server allows nicknames of at most 4 characters (NICKLEN) and mynou \
+               has 5: an invite bot may not recognise this client";
+    let short = ":server 005 mynou NICKLEN=4 :are supported by this server";
+    assert_eq!(event(&mut p, short), Event::Note(has.into()));
+    let mut p = protocol(&v);
+    assert_eq!(event(&mut p, ":server 001 mynou :Welcome"), Event::Join);
+    let roomy = ":server 005 mynou NICKLEN=30 :are supported by this server";
+    assert_eq!(event(&mut p, roomy), Event::Ignore);
+    // Neither another nickname nor a longer one is this client.
+    for wire in [":server 001 other :Hi", ":server 001 mynoux :Hi"] {
+        assert_eq!(event(&mut protocol(&v), wire), Event::Ignore, "{wire}");
+    }
+
+    // While JOIN waits, what may answer it is reported, not acted on.
+    let mut p = protocol(&v);
+    assert_eq!(event(&mut p, ":server 001 mynou :Welcome"), Event::Join);
+    for (wire, heard) in [
+        (":other!u@h JOIN :#announces", "other JOIN #announces"),
+        (
+            ":server NOTICE mynou :*** Joins are slow here",
+            "server NOTICE mynou :*** Joins are slow here",
+        ),
+        (
+            ":server 353 mynou = #announces :other",
+            "server 353 mynou = #announces other",
+        ),
+    ] {
+        assert_eq!(event(&mut p, wire), Event::Heard(heard.into()), "{wire}");
+    }
+    for wire in [
+        ":server 372 mynou :- Message of the day",
+        ":user!u@h NOTICE mynou :From a user",
+        ":server NOTICE other :To someone else",
+        ":announce!bot@fixture PRIVMSG #announces :MYNOU {}",
+        ":user!u@h 353 mynou = #announces :Forged",
+    ] {
+        assert_eq!(event(&mut p, wire), Event::Ignore, "{wire}");
+    }
+    assert_eq!(event(&mut p, ":mynou!u@h JOIN :#announces"), Event::Joined);
+    let other = ":other!u@h JOIN :#announces";
+    assert_eq!(event(&mut p, other), Event::Ignore);
+    // Nothing is reported before JOIN is sent, while the invite bot is asked.
+    let mut p = protocol(&invited("irc://127.0.0.1:1", 10));
+    assert_eq!(event(&mut p, ":server 001 mynou :Welcome"), Event::Invite);
+    let early = ":server NOTICE mynou :*** Too early";
+    assert_eq!(event(&mut p, early), Event::Ignore);
+}
+
+#[test]
 fn refusals_reach_the_health_with_the_servers_reply() {
     let dir = Directory::new();
     let (listener, url) = listener();
@@ -340,11 +403,11 @@ fn refusals_reach_the_health_with_the_servers_reply() {
 }
 
 #[test]
-fn refusals_back_off_and_a_throttle_waits_the_longest_delay() {
+fn refusals_back_off_and_a_throttle_stays_away_for_minutes() {
     let dir = Directory::new();
     let (listener, url) = listener();
     let mut v = value(&url);
-    source(&mut v).insert("reconnect_max_secs", 5_u32);
+    source(&mut v).insert("reconnect_max_secs", 2_u32);
     let cfg = config::from_json(&v, &dir.0).unwrap();
     let peer = thread::spawn(move || {
         let mut gaps = Vec::new();
@@ -357,25 +420,29 @@ fn refusals_back_off_and_a_throttle_waits_the_longest_delay() {
             closed(&mut stream);
             refused = Some(Instant::now());
         }
-        let stream = accept_within(&listener, Duration::from_secs(10));
-        gaps.extend(refused.map(|at| at.elapsed()));
-        drop(stream);
+        // Nothing comes back soon after the throttle.
+        let quiet = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < quiet {
+            assert!(listener.accept().is_err(), "connected again too soon");
+            thread::sleep(Duration::from_millis(50));
+        }
         gaps
     });
     let e = Engine::open(cfg).unwrap();
     let workers = e.start();
-    // Each refusal waits longer; a throttle waits the longest delay at once,
-    // not the 4 s that doubling would give.
-    for delay in ["1", "2", "5"] {
+    // The 30 s floor after a failure is bounded by the source's longest
+    // delay, here 2 s: never the shortest, 1 s. A throttle waits 5 minutes,
+    // beyond that bound.
+    for delay in ["2", "300"] {
         wait_for(Duration::from_secs(10), || {
             let h = health(&e);
             field(&h, "retry_in_secs") == delay && field(&h, "last_error") == "server_refused"
         });
     }
     let gaps = peer.join().unwrap();
-    assert_eq!(gaps.len(), 3);
-    for (gap, least) in gaps.iter().zip([900, 1_900, 4_900]) {
-        assert!(*gap >= Duration::from_millis(least), "{gap:?} < {least} ms");
+    assert_eq!(gaps.len(), 2);
+    for gap in gaps {
+        assert!(gap >= Duration::from_millis(1_900), "{gap:?}");
     }
     drop(workers);
 }
@@ -393,7 +460,7 @@ fn timeouts_and_closes_say_what_the_client_was_waiting_for() {
         // The bot is away, and the join is never answered.
         let mut stream = accept(&listener);
         stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
+            .set_read_timeout(Some(Duration::from_secs(45)))
             .unwrap();
         registered(&mut stream);
         asked(&mut stream);
@@ -408,15 +475,18 @@ fn timeouts_and_closes_say_what_the_client_was_waiting_for() {
     let h = health(&e);
     assert_eq!(field(&h, "last_error"), "connection_closed");
     assert_eq!(field(&h, "server_reply"), "");
-    // The reason follows the code in the health: wait for both.
-    wait_for(Duration::from_secs(20), || {
+    // The server has 30 s to answer JOIN. The reason follows the code in the
+    // health: wait for both.
+    wait_for(Duration::from_secs(45), || {
         let h = health(&e);
         field(&h, "last_error") == "timed_out" && !field(&h, "reason").is_empty()
     });
     let h = health(&e);
     let reason = field(&h, "reason");
-    let waited = "timed out while waiting for the join of #announces: nothing received for ";
+    let waited = "timed out while waiting for an answer to JOIN #announces, sent 3";
     assert!(reason.starts_with(waited), "{reason}");
+    let quiet = " s earlier: nothing received for 3";
+    assert!(reason.contains(quiet), "{reason}");
     let summary = " s (1 invite request sent to Bot, no INVITE received)";
     assert!(reason.ends_with(summary), "{reason}");
     assert_eq!(field(&h, "server_reply"), "401 Bot :No such nick/channel");
@@ -468,6 +538,7 @@ fn the_log_says_why_and_follows_the_invite_without_a_secret() {
     let notice = format!(":Bot!bot@fixture NOTICE mynou :Unknown key {a}");
     send(&mut stream, &notice);
     joined(&mut stream);
+    send(&mut stream, ":server NOTICE mynou :*** Joins are slow here");
     send(&mut stream, &format!("{BANNED} {b}"));
     closed(&mut stream);
     // The bot invites, the channel still refuses, then the server ends it.
@@ -497,11 +568,15 @@ fn the_log_says_why_and_follows_the_invite_without_a_secret() {
         invite.to_owned(),
         "Bot replied: Unknown key [redacted]".to_owned(),
         "no INVITE to #announces from Bot within 1 s; joining anyway".to_owned(),
+        "JOIN #announces sent; waiting up to 30 s for the server".to_owned(),
+        "while waiting for the join, received server NOTICE mynou :*** Joins are slow here"
+            .to_owned(),
         format!("{banned} ({once}); again in 1 s"),
         "INVITE to #announces received; joining".to_owned(),
         format!("{refused}: Cannot join channel (+i); asking for an invitation again in 1 s"),
         invite.replace("request 1", "request 2"),
-        format!("{throttled} [redacted] ({twice}); again in 1 s"),
+        // A throttle keeps the client away for 5 minutes.
+        format!("{throttled} [redacted] ({twice}); again in 300 s"),
     ] {
         let expected = format!("IRC local: {expected}");
         assert!(text.contains(&expected), "missing {expected:?} in\n{text}");
