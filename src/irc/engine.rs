@@ -1,5 +1,5 @@
 //! Pure previews and row-scoped audit reviews remain separate from routing.
-use super::{Announcement, ControlRequest, Record, digest, evaluate, hash, valid_id};
+use super::{Announcement, ControlRequest, Record, digest, evaluate, hash, routing, valid_id};
 use crate::{
     Result,
     engine::{Engine, lock},
@@ -27,6 +27,7 @@ impl Engine {
                         if let Some(h) = runtime.health.get(&s.id) {
                             v.insert("health", h.to_json());
                         }
+                        v.insert("acquisition", routing::acquisition(&self.config, s));
                         v
                     })
                     .collect(),
@@ -43,10 +44,18 @@ impl Engine {
                     .collect(),
             ),
         );
-        v.insert(
-            "automatic_acquisition",
-            super::routing::enabled(&self.config),
-        );
+        // Rules route announcements, and release sources hand theirs to the
+        // feed watch of their indexer: either way, they acquire.
+        let rules = routing::enabled(&self.config);
+        let releases = self
+            .config
+            .irc
+            .sources
+            .iter()
+            .any(|source| routing::feeds_releases(&self.config, source));
+        v.insert("automatic_acquisition", rules || releases);
+        v.insert("rule_routing", rules);
+        v.insert("release_acquisition", releases);
         v.insert("routing", self.irc_routing_json()?);
         v.insert("lookup", lock(&self.irc_lookup)?.to_json());
         Ok(v)
