@@ -168,25 +168,25 @@ fn refusals_ask_again_with_a_growing_delay_then_fail() {
     source(&mut v).insert("reconnect_max_secs", 60_u32);
     let mut p = protocol(&v);
     assert_eq!(event(&mut p, ":server 001 mynou :Welcome"), Event::Invite);
-    // A refusal before any join is not ours to retry.
+    // A refusal before any join is not ours to retry; it says why.
     assert_eq!(
         protocol(&v)
             .receive(&Message::parse(REFUSED).unwrap())
             .unwrap_err(),
-        "IRC: registration or channel rejected"
+        "473 invite-only channel and no invite received: Cannot join channel (+i)"
     );
     assert_eq!(p.elapsed(), Event::Join);
     // Only the server's refusal for this channel counts.
-    for forged in [
-        ":user!u@h 473 mynou #announces :Forged",
-        ":server 473 mynou #other :Other channel",
+    for (forged, words) in [
+        (":user!u@h 473 mynou #announces :Forged", "Forged"),
+        (":server 473 mynou #other :Other channel", "Other channel"),
     ] {
         let mut copy = protocol(&v);
         event(&mut copy, ":server 001 mynou :Welcome");
         copy.elapsed();
         assert_eq!(
             error(&mut copy, forged),
-            "IRC: registration or channel rejected"
+            format!("473 invite-only channel and no invite received: {words}")
         );
     }
     for delay in [2, 4, 8] {

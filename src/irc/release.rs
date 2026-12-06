@@ -399,6 +399,10 @@ impl Format {
         let followed = |k: &String| k.eq_ignore_ascii_case(category);
         self.categories.iter().any(followed)
     }
+    /// The names the download link's secrets are saved under.
+    pub(crate) fn secret_names(&self) -> impl Iterator<Item = &str> {
+        self.secrets.values().map(String::as_str)
+    }
     /// The saved secrets the download link takes, by placeholder.
     fn secret_values(&self) -> Result<BTreeMap<&str, String>> {
         let mut values = BTreeMap::new();

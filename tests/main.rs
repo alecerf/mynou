@@ -37,6 +37,7 @@ mod irc_lookup_routing;
 mod irc_management;
 mod irc_nickserv;
 mod irc_policies;
+mod irc_refusals;
 mod irc_release_feeds;
 mod irc_request_admission;
 mod irc_requester_selection;

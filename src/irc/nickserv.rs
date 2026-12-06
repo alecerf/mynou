@@ -107,6 +107,10 @@ impl Settings {
         );
         v
     }
+    /// The name the password is saved under: its value is never reported.
+    pub(crate) fn password_env(&self) -> &str {
+        &self.password_env
+    }
     pub(crate) fn command(&self) -> Result<String> {
         let password = crate::config::lookup(&self.password_env)
             .ok_or("IRC: NickServ credential is unavailable")?;

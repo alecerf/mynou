@@ -293,6 +293,32 @@ never shown, logged or recorded.
 </details>
 
 <details>
+<summary><strong>Why does an IRC source keep reconnecting?</strong></summary>
+
+`GET /api/irc` shows each source's `health`. After a failed connection,
+`last_error` gives its kind, such as `server_refused`, `timed_out`,
+`connection_closed`, `tls_failed` or `invite_not_received`, and `reason` says
+why in plain words, with the server's own text:
+
+- `433 nickname in use: Nickname is already in use`
+- `474 banned from channel: Cannot join channel (+b)`
+- `ERROR: Closing Link: mynou[192.0.2.1] (Throttled: Reconnecting too fast)`
+- `timed out while waiting for the join of #announces: nothing received for 10 s (1 invite request sent to Bot, no INVITE received)`
+
+`server_reply` keeps the last refusal or error the server sent. The log says
+the same, and follows an invite command: each request sent, whether the
+INVITE came before the join, and what the bot answered. The server's text is
+cut to 200 characters, and passwords, keys and other secrets never appear.
+
+Mynou waits `reconnect_min_secs` (1 second by default) before connecting
+again, then twice as long after each failure, up to `reconnect_max_secs` (60
+seconds by default). Only a connection that stayed 30 seconds in the channel
+starts over from the shortest delay. When the server says that it throttles,
+counts too many connections or bans Mynou, the next attempt waits
+`reconnect_max_secs` at once.
+</details>
+
+<details>
 <summary><strong>An IRC channel announces releases with a download link</strong></summary>
 
 Some trackers announce each new release in a line that names it and links to

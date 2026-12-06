@@ -1,6 +1,7 @@
 //! One receiver per opt-in source; one shared shutdown monitor interrupts sockets.
 use super::{
     Source,
+    diagnosis::{Failure, Refusal, Seen},
     protocol::{Decoder, Event, Protocol},
 };
 use crate::{
@@ -30,6 +31,9 @@ pub(crate) struct Health {
     last_error: Option<String>,
     /// Why the last attempt failed, when known, until the next failure or join.
     reason: Option<String>,
+    /// The last refusal or error reply the server sent before the failure,
+    /// sanitised, until the next failure or join.
+    server_reply: Option<String>,
     retry_in_secs: u64,
     sasl_authenticated: bool,
     nickserv_authenticated: bool,
@@ -77,6 +81,10 @@ impl Health {
             self.reason.clone().map_or(Value::Null, Value::from),
         );
         v.insert(
+            "server_reply",
+            self.server_reply.clone().map_or(Value::Null, Value::from),
+        );
+        v.insert(
             "unexpected_sender",
             self.unexpected_sender
                 .clone()
@@ -114,6 +122,7 @@ impl Runtime {
                             last_received: 0,
                             last_error: None,
                             reason: None,
+                            server_reply: None,
                             retry_in_secs: 0,
                             sasl_authenticated: false,
                             nickserv_authenticated: false,
@@ -141,12 +150,126 @@ fn health(engine: &Engine, id: &str, phase: &str, error: Option<&str>, delay: u6
         }
         if matches!(phase, "connected" | "backoff" | "stopped") {
             h.reason = None;
+            h.server_reply = None;
         }
     }
 }
 /// Why a source failed, when its configuration explains it.
 fn explained(source: &Source, error: &str) -> Option<(&'static str, String)> {
     super::invite::failure(source, error).or_else(|| super::release::failure(source, error))
+}
+/// Server and bot replies one connection logs at most.
+const NOTED: u32 = 8;
+/// A connection that stayed this long in the channel starts the backoff over.
+const SETTLED: Duration = Duration::from_secs(30);
+/// The error of a command the server's closed connection could not take.
+const SEND_CLOSED: &str = "IRC: the server closed the connection before a command was sent";
+/// The delay before the next attempt. A refusal that asks to stay away, or a
+/// failure the configuration explains, waits the longest delay; only a
+/// connection that settled in the channel starts over from the shortest.
+/// Otherwise the delay keeps the doubling it had, within the bounds.
+fn pace(delay: u64, source: &Source, longest: bool, settled: bool) -> u64 {
+    if longest {
+        source.reconnect_max_secs
+    } else if settled {
+        source.reconnect_min_secs
+    } else {
+        delay.clamp(source.reconnect_min_secs, source.reconnect_max_secs)
+    }
+}
+/// ` while waiting for the join of #channel`, or nothing once joined.
+fn during(protocol: &Protocol) -> String {
+    protocol
+        .waiting_for()
+        .map_or(String::new(), |w| format!(" while waiting for {w}"))
+}
+/// One connection attempt: its protocol state, and how it ended.
+struct Attempt {
+    protocol: Protocol,
+    /// The health code and reason of a failure the client saw itself.
+    failure: Option<(&'static str, String)>,
+    /// Server and bot replies logged so far.
+    noted: u32,
+}
+/// How an attempt ended, for the log and the health.
+struct Ending {
+    code: &'static str,
+    reason: String,
+    server_reply: Option<String>,
+    /// The reason, and the server's last reply when the reason lacks it.
+    log: String,
+    /// Whether the next attempt waits the source's longest delay.
+    longest: bool,
+}
+impl Attempt {
+    fn new(source: &Source) -> Self {
+        Self {
+            protocol: Protocol::new(source.clone()),
+            failure: None,
+            noted: 0,
+        }
+    }
+    /// Keeps a failure the client saw, and gives its reason as the error.
+    fn fail(&mut self, failure: (&'static str, String)) -> String {
+        let reason = failure.1.clone();
+        self.failure = Some(failure);
+        reason
+    }
+    /// Logs a reply from the server or the invite bot, a bounded number of
+    /// times per connection.
+    fn note(&mut self, id: &str, text: &str) {
+        if self.noted < NOTED {
+            self.noted += 1;
+            crate::info!("IRC {id}: {text}");
+        }
+    }
+    fn ending(&self, source: &Source, result: &Result<()>) -> Ending {
+        let protocol = &self.protocol;
+        let refused = protocol.refused();
+        let known = result.as_ref().err().and_then(|e| explained(source, e));
+        let explained = known.is_some();
+        // Asking again at once would only repeat the refusal.
+        let longest = explained || refused.is_some_and(Refusal::stay_away);
+        let closed = || format!("the server closed the connection{}", during(protocol));
+        let (code, mut reason) = if let Some(known) = known {
+            known
+        } else if let Some(refusal) = refused {
+            ("server_refused", refusal.reason())
+        } else if let Some(failure) = &self.failure {
+            failure.clone()
+        } else {
+            match result {
+                Ok(()) => ("connection_closed", closed()),
+                Err(error) if error == SEND_CLOSED => ("connection_closed", closed()),
+                Err(error) => {
+                    let error = error.strip_prefix("IRC: ").unwrap_or(error);
+                    let reason = super::diagnosis::sanitize(error, &[]);
+                    ("connection_or_protocol_failed", reason)
+                }
+            }
+        };
+        // Before the join, what the invite command achieved.
+        if !explained
+            && protocol.registered()
+            && !protocol.joined()
+            && let Some(summary) = protocol.invite_summary()
+        {
+            reason = format!("{reason} ({summary})");
+        }
+        let server_reply = protocol.reply().map(str::to_owned);
+        // A refusal's reason already holds the server's words.
+        let log = match &server_reply {
+            Some(reply) if code != "server_refused" => format!("{reason}; the server said {reply}"),
+            _ => reason.clone(),
+        };
+        Ending {
+            code,
+            reason,
+            server_reply,
+            log,
+            longest,
+        }
+    }
 }
 pub(crate) fn start(engine: &Arc<Engine>, handles: &mut Vec<JoinHandle<()>>) {
     let sources = if let Ok(mut runtime) = engine.irc_runtime.lock() {
@@ -196,40 +319,31 @@ pub(crate) fn start(engine: &Arc<Engine>, handles: &mut Vec<JoinHandle<()>>) {
                     h.attempts = h.attempts.saturating_add(1);
                 }
                 let started = Instant::now();
-                let result = connected(&engine, &source);
+                let mut attempt = Attempt::new(&source);
+                let result = connected(&engine, &source, &mut attempt);
                 if let Ok(mut r) = engine.irc_runtime.lock() {
                     r.sockets.remove(&source.id);
                 }
                 if engine.stopped.load(Ordering::Acquire) {
                     break;
                 }
-                let failure = result.as_ref().err().and_then(|e| explained(&source, e));
-                if failure.is_some() {
-                    // Asking a bot again at once would only repeat its refusal.
-                    delay = source.reconnect_max_secs;
-                } else if started.elapsed() >= Duration::from_secs(30) {
-                    delay = source.reconnect_min_secs;
-                }
+                let ending = attempt.ending(&source, &result);
+                let settled = attempt.protocol.joined() && started.elapsed() >= SETTLED;
+                delay = pace(delay, &source, ending.longest, settled);
                 match &result {
-                    Err(error) => crate::warn!("IRC {}: {error}; again in {delay} s", source.id),
-                    Ok(()) => crate::info!("IRC {}: disconnected; again in {delay} s", source.id),
+                    Err(_) => crate::warn!("IRC {}: {}; again in {delay} s", source.id, ending.log),
+                    Ok(()) => crate::info!(
+                        "IRC {}: disconnected: {}; again in {delay} s",
+                        source.id,
+                        ending.log
+                    ),
                 }
-                health(
-                    &engine,
-                    &source.id,
-                    "backoff",
-                    Some(match (&failure, &result) {
-                        (Some((code, _)), _) => code,
-                        (None, Err(_)) => "connection_or_protocol_failed",
-                        (None, Ok(())) => "connection_closed",
-                    }),
-                    delay,
-                );
-                if let Some((_, reason)) = failure
-                    && let Ok(mut r) = engine.irc_runtime.lock()
+                health(&engine, &source.id, "backoff", Some(ending.code), delay);
+                if let Ok(mut r) = engine.irc_runtime.lock()
                     && let Some(h) = r.health.get_mut(&source.id)
                 {
-                    h.reason = Some(reason);
+                    h.reason = Some(ending.reason);
+                    h.server_reply = ending.server_reply;
                 }
                 engine.wait(delay * 1000);
                 delay = delay.saturating_mul(2).min(source.reconnect_max_secs);
@@ -313,6 +427,9 @@ struct WireState {
     stream: DeadlineStream,
     ahead: Vec<u8>,
     end: bool,
+    /// What the last read found, so that a failed read above, under TLS
+    /// too, can tell a timeout from a closed or reset connection.
+    seen: Seen,
 }
 impl Wire {
     fn new(stream: DeadlineStream) -> Self {
@@ -320,15 +437,26 @@ impl Wire {
             stream,
             ahead: Vec::new(),
             end: false,
+            seen: Seen::Nothing,
         })))
     }
     fn state(&self) -> std::io::Result<std::sync::MutexGuard<'_, WireState>> {
         self.0.lock().map_err(|_| std::io::ErrorKind::Other.into())
     }
+    /// Forgets what earlier reads found, before a read whose failure the
+    /// client explains.
+    fn forget(&self) {
+        if let Ok(mut state) = self.state() {
+            state.seen = Seen::Nothing;
+        }
+    }
+    fn seen(&self) -> Seen {
+        self.state().map_or(Seen::Nothing, |state| state.seen)
+    }
     /// Waits until input arrives, keeping it for the next read, or `until`:
     /// false when nothing came by then.
-    fn wait(&self, until: Instant) -> Result<bool> {
-        let mut state = self.state().map_err(|_| "IRC: read failed")?;
+    fn wait(&self, until: Instant) -> std::io::Result<bool> {
+        let mut state = self.state()?;
         if !state.ahead.is_empty() || state.end {
             return Ok(true);
         }
@@ -338,17 +466,19 @@ impl Wire {
         state.stream.set_deadline(until);
         let mut bytes = [0; 4096];
         match state.stream.read(&mut bytes) {
-            Ok(0) => state.end = true,
-            Ok(n) => state.ahead.extend_from_slice(&bytes[..n]),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) =>
-            {
-                return Ok(false);
+            Ok(0) => {
+                state.end = true;
+                state.seen = Seen::End;
             }
-            Err(_) => return Err("IRC: read failed or timed out".into()),
+            Ok(n) => {
+                state.ahead.extend_from_slice(&bytes[..n]);
+                state.seen = Seen::Data;
+            }
+            Err(e) if super::diagnosis::timeout(&e) => return Ok(false),
+            Err(e) => {
+                state.seen = Seen::Broken(e.kind());
+                return Err(e);
+            }
         }
         Ok(true)
     }
@@ -360,12 +490,26 @@ impl Read for Wire {
             let n = bytes.len().min(state.ahead.len());
             bytes[..n].copy_from_slice(&state.ahead[..n]);
             state.ahead.drain(..n);
+            state.seen = Seen::Data;
             return Ok(n);
         }
         if state.end {
+            state.seen = Seen::End;
             return Ok(0);
         }
-        state.stream.read(bytes)
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let result = state.stream.read(bytes);
+        let seen = match &result {
+            Ok(0) => Seen::End,
+            Ok(_) => Seen::Data,
+            Err(e) if super::diagnosis::timeout(e) => Seen::Silence,
+            Err(e) => Seen::Broken(e.kind()),
+        };
+        state.end = seen == Seen::End;
+        state.seen = seen;
+        result
     }
 }
 impl Write for Wire {
@@ -424,15 +568,19 @@ fn credential(variable: &Option<String>) -> Result<Option<String>> {
         .transpose()
 }
 fn send(stream: &mut Stream, line: &str) -> Result<()> {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected};
     if line.len() > 510 || line.chars().any(char::is_control) {
         return Err("IRC: outgoing command exceeds bounds".into());
     }
     stream
         .write_all(line.as_bytes())
         .and_then(|()| stream.write_all(b"\r\n"))
-        .map_err(|_| "IRC: cannot send command".into())
+        .map_err(|e| match e.kind() {
+            BrokenPipe | ConnectionAborted | ConnectionReset | NotConnected => SEND_CLOSED.into(),
+            _ => "IRC: cannot send command".into(),
+        })
 }
-fn connected(engine: &Arc<Engine>, source: &Source) -> Result<()> {
+fn connected(engine: &Arc<Engine>, source: &Source, attempt: &mut Attempt) -> Result<()> {
     source.protection.check(Some(&engine.source_network))?;
     if let Some(release) = &source.announcement_release {
         release.credential()?;
@@ -498,10 +646,21 @@ fn connected(engine: &Arc<Engine>, source: &Source) -> Result<()> {
     };
     let wire = Wire::new(stream);
     let stream = DeadlineStream::from_stream(Box::new(wire.clone()), deadline);
+    let opened = Instant::now();
     let mut stream = if tls {
-        Stream::Tls(Box::new(crate::tls::TlsStream::connect_stream(
-            stream, &url.host,
-        )?))
+        match crate::tls::TlsStream::connect_stream(stream, &url.host) {
+            Ok(stream) => Stream::Tls(Box::new(stream)),
+            Err(error) => {
+                let failure = Failure {
+                    seen: wire.seen(),
+                    expired: Instant::now() >= deadline,
+                    tls,
+                    during: " during the TLS handshake",
+                    quiet: opened.elapsed().as_secs(),
+                };
+                return Err(attempt.fail(failure.describe(&error)));
+            }
+        }
     } else {
         Stream::Tcp(stream)
     };
@@ -514,11 +673,11 @@ fn connected(engine: &Arc<Engine>, source: &Source) -> Result<()> {
     }
     send(&mut stream, &format!("NICK {}", source.nickname))?;
     send(&mut stream, &format!("USER {} 0 * :Mynou", source.nickname))?;
-    let mut protocol = Protocol::new(source.clone());
     let mut decoder = Decoder::default();
     let mut buffer = [0; 4096];
     let mut partial_started = None;
     let mut last_complete = Instant::now();
+    let mut last_input = Instant::now();
     let mut ready = false;
     let mut window = Instant::now();
     let mut messages = 0_u32;
@@ -529,10 +688,21 @@ fn connected(engine: &Arc<Engine>, source: &Source) -> Result<()> {
         if let Some(at) = timer
             && !stream.buffered()
             && Instant::now() < at
-            && !wire.wait(at.min(deadline))?
-            && Instant::now() < deadline
         {
-            continue;
+            match wire.wait(at.min(deadline)) {
+                Ok(false) if Instant::now() < deadline => continue,
+                Ok(_) => {}
+                Err(error) => {
+                    let failure = Failure {
+                        seen: wire.seen(),
+                        expired: false,
+                        tls,
+                        during: &during(&attempt.protocol),
+                        quiet: last_input.elapsed().as_secs(),
+                    };
+                    return Err(attempt.fail(failure.describe(&error.to_string())));
+                }
+            }
         }
         let inputs = if timer.is_some_and(|at| Instant::now() >= at) {
             timer = None;
@@ -546,12 +716,24 @@ fn connected(engine: &Arc<Engine>, source: &Source) -> Result<()> {
                 last_complete + Duration::from_secs(source.idle_timeout_secs)
             };
             stream.deadline(until);
-            let n = stream
-                .read(&mut buffer)
-                .map_err(|_| "IRC: read failed or timed out")?;
+            wire.forget();
+            let n = match stream.read(&mut buffer) {
+                Ok(n) => n,
+                Err(error) => {
+                    let failure = Failure {
+                        seen: wire.seen(),
+                        expired: Instant::now() >= until || super::diagnosis::timeout(&error),
+                        tls,
+                        during: &during(&attempt.protocol),
+                        quiet: last_input.elapsed().as_secs(),
+                    };
+                    return Err(attempt.fail(failure.describe(&error.to_string())));
+                }
+            };
             if n == 0 {
                 return Ok(());
             }
+            last_input = Instant::now();
             let was_partial = decoder.has_partial();
             let decoded = decoder.feed(&buffer[..n])?;
             if !decoded.is_empty() {
@@ -568,7 +750,7 @@ fn connected(engine: &Arc<Engine>, source: &Source) -> Result<()> {
         };
         for input in inputs {
             let event = match input {
-                None => protocol.elapsed(),
+                None => attempt.protocol.elapsed(),
                 Some(message) => {
                     if window.elapsed() >= Duration::from_secs(1) {
                         window = Instant::now();
@@ -578,7 +760,7 @@ fn connected(engine: &Arc<Engine>, source: &Source) -> Result<()> {
                     if messages > 256 {
                         return Err("IRC: message rate exceeds bounds".into());
                     }
-                    protocol.receive(&message)?
+                    attempt.protocol.receive(&message)?
                 }
             };
             match event {
@@ -623,12 +805,27 @@ fn connected(engine: &Arc<Engine>, source: &Source) -> Result<()> {
                         .ok_or("IRC: no invite command is configured")?;
                     health(engine, &source.id, "inviting", None, 0);
                     send(&mut stream, command)?;
+                    // Never the command: it holds the secret.
+                    crate::info!(
+                        "IRC {}: invite request {} sent to {}; waiting up to {} s for an INVITE",
+                        source.id,
+                        attempt.protocol.invite_requests(),
+                        wait.nick,
+                        wait.timeout_secs
+                    );
                     let at = Instant::now() + Duration::from_secs(wait.timeout_secs);
                     timer = Some(at);
                     deadline = at + Duration::from_secs(10);
                 }
                 Event::Retry(secs) => {
                     health(engine, &source.id, "inviting", None, secs);
+                    if let Some(refusal) = attempt.protocol.refusal() {
+                        crate::info!(
+                            "IRC {}: {}; asking for an invitation again in {secs} s",
+                            source.id,
+                            refusal.reason()
+                        );
+                    }
                     let at = Instant::now() + Duration::from_secs(secs);
                     timer = Some(at);
                     deadline = at + Duration::from_secs(10);
@@ -639,9 +836,24 @@ fn connected(engine: &Arc<Engine>, source: &Source) -> Result<()> {
                     {
                         h.nickserv_authenticated = true;
                     }
-                    if source.invite.is_some() {
+                    if let Some(invite) = &source.invite {
                         timer = None;
                         deadline = Instant::now() + Duration::from_secs(10);
+                        if attempt.protocol.invited() {
+                            crate::info!(
+                                "IRC {}: INVITE to {} received; joining",
+                                source.id,
+                                source.channel
+                            );
+                        } else {
+                            crate::info!(
+                                "IRC {}: no INVITE to {} from {} within {} s; joining anyway",
+                                source.id,
+                                source.channel,
+                                invite.nick,
+                                invite.timeout_secs
+                            );
+                        }
                     }
                     health(engine, &source.id, "joining", None, 0);
                     send(
@@ -657,6 +869,13 @@ fn connected(engine: &Arc<Engine>, source: &Source) -> Result<()> {
                     ready = true;
                     timer = None;
                     health(engine, &source.id, "connected", None, 0);
+                }
+                Event::ServerReply(reply) => {
+                    attempt.note(&source.id, &format!("the server replied {reply}"));
+                }
+                Event::BotReply(reply) => {
+                    let nick = source.invite.as_ref().map_or("", |i| i.nick.as_str());
+                    attempt.note(&source.id, &format!("{nick} replied: {reply}"));
                 }
                 Event::Stranger(prefix) => {
                     if let Some(h) = lock(&engine.irc_runtime)?.health.get_mut(&source.id) {
