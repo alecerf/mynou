@@ -74,7 +74,7 @@ impl Engine {
     }
 
     /// The reply of `GET /api/transfers/rows`.
-    pub fn transfer_rows(&self, query: &RowQuery) -> Result<Value> {
+    pub(crate) fn transfer_rows(&self, query: &RowQuery) -> Result<Value> {
         let table = self.transfer_table()?;
         let free = crate::disk::free_bytes(&self.config.downloads.data_dir).ok();
         Ok(rows::respond(table, query, free))
