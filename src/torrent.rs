@@ -335,8 +335,9 @@ pub struct Client {
     /// uTP and the DHT node on the BitTorrent UDP port.
     hub: Option<Arc<utp::Hub>>,
     policy: Arc<PolicyRuntime>,
-    /// What the transfer table read last, to read again only what changed.
-    rows: Mutex<rows::Cache>,
+    /// What the transfer table read last, to read again only what changed;
+    /// boxed, so the client stays small.
+    rows: Box<Mutex<rows::Cache>>,
 }
 
 fn hex(input: &[u8]) -> String {
@@ -2049,7 +2050,7 @@ impl Client {
             listener: Some(listener),
             hub,
             policy,
-            rows: Mutex::new(rows::Cache::default()),
+            rows: Box::new(Mutex::new(rows::Cache::default())),
         })
     }
     pub fn ensure(&self, source: &str) -> Result<DownloadStatus> {
