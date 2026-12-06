@@ -66,8 +66,9 @@ function setup() {
   });
   let queued = false;
   link.addEventListener('topic', ({ detail }) => {
-    // One transfer's details belong to its open sheet only, new log records to the Logs page.
-    if (detail.topic.startsWith('transfer:') || detail.topic === 'logs') return;
+    // One transfer's details belong to its open pane only, the transfer table
+    // and new log records to their own pages.
+    if (detail.topic.startsWith('transfer:') || detail.topic === 'transfer-rows' || detail.topic === 'logs') return;
     const previous = data.get(detail.topic);
     const tail = detail.topic === 'jobs' ? jobsTail : detail.topic === 'library' ? libraryTail : detail.topic === 'transfers' ? transfersTail : null;
     if (tail && previous && pageMembership(previous.data, detail.topic) !== pageMembership(detail.data, detail.topic)) resetTail(tail);

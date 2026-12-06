@@ -29,6 +29,7 @@
   <link rel="modulepreload" href="/js/library.js">
   <link rel="modulepreload" href="/js/jobs.js">
   <link rel="modulepreload" href="/js/transfers.js">
+  <link rel="modulepreload" href="/js/pane.js">
   <link rel="modulepreload" href="/js/settings.js">
   <link rel="modulepreload" href="/js/requests.js">
   <link rel="modulepreload" href="/js/storage.js">
@@ -219,19 +220,51 @@
       </section>
 
       <section id="view-transfers" class="view compact" aria-labelledby="t-transfers" hidden>
-        <div id="transfers-list">
-          <header class="page-heading">
-            <div>
-              <h1 id="t-transfers">Transfers</h1>
-              <p class="intro">What is joining your library, and what it shares back.</p>
+        <header class="page-heading tx-heading">
+          <div>
+            <h1 id="t-transfers">Transfers</h1>
+            <p class="intro">Every torrent Mynou downloads or shares, in one table.</p>
+          </div>
+          <button type="button" id="torrent-add" class="secondary"><svg class="icon" aria-hidden="true"><use href="#i-requests"></use></svg><span>Add a torrent</span></button>
+        </header>
+        <div id="tx-console" class="tx-console">
+          <div class="tx-toolbar">
+            <label class="filter-search tx-search"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><input id="tx-search" type="search" placeholder="Find a transfer" aria-label="Find a transfer by name, title or tracker" maxlength="200" spellcheck="false" autocomplete="off"><kbd aria-hidden="true">/</kbd></label>
+            <div class="tx-menus">
+              <select id="tx-state-menu" aria-label="Status"></select>
+              <select id="tx-category-menu" aria-label="Category"></select>
+              <select id="tx-tracker-menu" aria-label="Tracker"></select>
+              <select id="tx-sort-menu" aria-label="Sort by"></select>
             </div>
-            <button type="button" id="torrent-add" class="secondary"><svg class="icon" aria-hidden="true"><use href="#i-requests"></use></svg><span>Add a torrent</span></button>
-          </header>
-          <dl id="transfer-summary" class="summary-strip transfer-tiles" hidden></dl>
-          <ol id="transfers-items" class="activity-list"></ol>
-          <div class="actions"><button id="transfers-more" type="button" hidden>Load more transfers</button></div>
+            <div class="tx-actions" role="toolbar" aria-label="Selected transfers" aria-controls="tx-table">
+              <span id="tx-selected" class="tx-selected" aria-live="polite"></span>
+              <button type="button" class="secondary small" data-bulk="pause" aria-keyshortcuts="P" title="Pause (P)"><svg class="icon" aria-hidden="true"><use href="#i-pause"></use></svg><span>Pause</span></button>
+              <button type="button" class="secondary small" data-bulk="resume" aria-keyshortcuts="R" title="Resume (R)"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>Resume</span></button>
+              <button type="button" class="secondary small" data-bulk="recheck" aria-keyshortcuts="V" title="Check the files again (V)"><svg class="icon" aria-hidden="true"><use href="#i-retry"></use></svg><span>Recheck</span></button>
+              <button type="button" class="secondary small removes" data-bulk="remove" aria-keyshortcuts="Delete" title="Remove (Delete)"><svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg><span>Remove</span></button>
+            </div>
+            <div class="tx-tools">
+              <button type="button" id="tx-details" class="icon-button" aria-pressed="false" aria-keyshortcuts="I" aria-label="Details" title="Details (I)"><svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg></button>
+              <button type="button" id="tx-columns" class="icon-button" aria-label="Columns" title="Columns"><svg class="icon" aria-hidden="true"><use href="#i-grid"></use></svg></button>
+              <button type="button" id="tx-keys" class="icon-button" aria-keyshortcuts="Shift+?" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)"><svg class="icon" aria-hidden="true"><use href="#i-list"></use></svg></button>
+            </div>
+          </div>
+          <div class="tx-body">
+            <nav id="tx-rail" class="tx-rail" aria-label="Filter the transfers"></nav>
+            <div id="tx-main" class="tx-main">
+              <div id="tx-table" class="tx-table" role="grid" tabindex="0" aria-labelledby="t-transfers" aria-multiselectable="true" aria-describedby="tx-hint">
+                <div class="tx-head" role="rowgroup"><div id="tx-header" class="tx-row tx-header" role="row" aria-rowindex="1"></div></div>
+                <div id="tx-rows" class="tx-rows" role="rowgroup"><div id="tx-window" class="tx-window"></div></div>
+                <p id="tx-empty" class="tx-empty" hidden></p>
+                <span class="tx-probe" aria-hidden="true"></span>
+              </div>
+              <p id="tx-hint" class="visually-hidden">Arrow keys move, Space selects, Enter opens the details. Press question mark for every shortcut.</p>
+              <div id="tx-split" class="tx-split" role="separator" aria-orientation="horizontal" aria-controls="tx-pane" aria-label="Resize the details" tabindex="0" hidden></div>
+              <section id="tx-pane" class="tx-pane" aria-label="Transfer details" hidden></section>
+            </div>
+          </div>
+          <footer id="tx-status" class="tx-status"></footer>
         </div>
-        <div id="transfer-page" class="transfer-page" hidden></div>
       </section>
 
       <section id="view-storage" class="view compact" aria-labelledby="t-storage" hidden>
