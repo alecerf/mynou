@@ -3959,6 +3959,13 @@ fn manager_loop(
                     })
             };
             let Some(task) = task else { break };
+            // A client closing, for a restart or new settings, cancels every
+            // transfer: no reason to tell the trackers it stopped. The client
+            // opened next takes over the saved schedule as the same peer, and
+            // a `stopped` would make it wait out each tracker's min interval.
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             dht_turn = !dht_turn;
             let jobs = jobs.clone();
             let port = config.listen_port;
