@@ -101,6 +101,10 @@ pub struct Options {
     generation: Arc<AtomicU64>,
     reset_pending: Arc<AtomicBool>,
     pub enabled: bool,
+    /// New media may come from this source. Off, it is kept for seeding and
+    /// cross-seeding only: no search, feed or announcement downloads from it,
+    /// and a cross-seed from it must find every file already here.
+    pub downloads: bool,
     pub min_interval_ms: u64,
     pub priority: u32,
     pub minimum_seeders: Option<u64>,
@@ -117,6 +121,7 @@ impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Options")
             .field("enabled", &self.enabled)
+            .field("downloads", &self.downloads)
             .field("min_interval_ms", &self.min_interval_ms)
             .field("authentication", &self.authentication.mode())
             .finish_non_exhaustive()
@@ -133,6 +138,7 @@ impl Default for Options {
             generation: Arc::new(AtomicU64::new(0)),
             reset_pending: Arc::new(AtomicBool::new(false)),
             enabled: true,
+            downloads: true,
             min_interval_ms: 0,
             priority: 25,
             minimum_seeders: None,
@@ -268,15 +274,28 @@ impl Options {
         Some(policy)
     }
 
-    /// A watched source is opted in and not paused.
+    /// A source new media may come from: enabled, not paused, and not kept
+    /// for seeding and cross-seeding only.
+    pub(crate) fn acquires(&self) -> bool {
+        self.downloads && self.effective_enabled()
+    }
+    /// A watched source is opted in, not paused, and downloads from its feed.
     pub(crate) fn watched(&self) -> bool {
-        self.watch.enabled && self.effective_enabled()
+        self.watch.enabled && self.acquires()
     }
     pub(crate) fn from_json(v: &Value, url: &str) -> Result<Self> {
         let enabled = match v.get("enabled") {
             None => true,
             Some(Value::Bool(b)) => *b,
             _ => return Err("Indexer: invalid enabled flag".into()),
+        };
+        // Off keeps the source for seeding and cross-seeding only. With
+        // cross-seed discovery off too it only keeps seeding: a warning at
+        // start says so, as such a setting harms nothing.
+        let downloads = match v.get("downloads") {
+            None => true,
+            Some(Value::Bool(b)) => *b,
+            _ => return Err("Indexer: invalid downloads flag".into()),
         };
         let id = match v.get("id") {
             None => None,
@@ -314,6 +333,7 @@ impl Options {
             id,
             protection: crate::source_network::Protection::from_json(v)?,
             enabled,
+            downloads,
             min_interval_ms: integer(v, "min_interval_ms", 0, 60_000)?,
             watch: watch(v)?,
             cross_seed: cross_seed(v)?,
@@ -647,6 +667,13 @@ fn fetch_before(
     }
     Err("Indexer: authentication rejected".into())
 }
+/// Whether the indexer with this stable ID may start downloads. An unknown
+/// ID may not.
+pub(crate) fn downloads_from(sources: &[Source], id: &str) -> bool {
+    sources
+        .iter()
+        .any(|source| source.options.id.as_deref() == Some(id) && source.options.downloads)
+}
 /// Remaining 429 cooldown of a source, if any. A busy source reports none.
 pub(crate) fn cooldown(source: &Source) -> Option<Duration> {
     let state = source.options.runtime.try_lock().ok()?;
@@ -684,6 +711,7 @@ pub fn report(sources: &[Source]) -> Value {
                             .is_ok(),
                     );
                     v.insert("enabled", source.options.effective_enabled());
+                    v.insert("downloads", source.options.downloads);
                     v.insert("id", source.options.identity(source));
                     v.insert("authentication", source.options.authentication.mode());
                     v.insert("min_interval_ms", source.options.min_interval_ms as u32);
@@ -714,4 +742,68 @@ pub fn report(sources: &[Source]) -> Value {
         ),
     );
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(fields: &str) -> Result<Options> {
+        let text = format!(r#"{{"kind":"torznab","url":"http://127.0.0.1/api"{fields}}}"#);
+        let value = crate::json::parse(&text).unwrap();
+        Options::from_json(&value, "http://127.0.0.1/api")
+    }
+
+    #[test]
+    fn downloads_are_on_by_default_and_off_keeps_the_source_for_cross_seeding() {
+        let default = options("").unwrap();
+        assert!(default.downloads && default.acquires());
+        assert!(options(r#","downloads":true"#).unwrap().downloads);
+        let off = options(
+            r#","downloads":false,"watch":{"enabled":true},"cross_seed":{"enabled":true}"#,
+        )
+        .unwrap();
+        // Never asked for anything new, its feed included; still enabled,
+        // so cross-seed discovery reads and searches it.
+        assert!(!off.downloads && !off.acquires() && !off.watched());
+        assert!(off.effective_enabled() && off.cross_seed.enabled);
+        // Useless without cross-seed discovery, but harmless: accepted.
+        assert!(!options(r#","downloads":false"#).unwrap().downloads);
+        for bad in [
+            r#","downloads":"no""#,
+            r#","downloads":0"#,
+            r#","downloads":null"#,
+        ] {
+            assert!(options(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_status_of_each_indexer_says_whether_it_downloads() {
+        let source = |id: &str, downloads: bool| Source {
+            options: Options {
+                id: Some(id.into()),
+                downloads,
+                ..Options::default()
+            },
+            name: id.into(),
+            kind: "torznab".into(),
+            url: "http://127.0.0.1:1/api".into(),
+            api_key_env: "MYNOU_ABSENT_SEEDING_STATUS_KEY".into(),
+        };
+        let sources = [source("seeding", false), source("downloading", true)];
+        let status = report(&sources);
+        let rows = status.get("sources").and_then(Value::as_array).unwrap();
+        let downloads: Vec<_> = rows
+            .iter()
+            .map(|row| row.get("downloads").and_then(Value::as_bool))
+            .collect();
+        assert_eq!(downloads, [Some(false), Some(true)]);
+        for row in rows {
+            assert_eq!(row.get("enabled"), Some(&Value::Bool(true)));
+        }
+        assert!(!downloads_from(&sources, "seeding"));
+        assert!(downloads_from(&sources, "downloading"));
+        assert!(!downloads_from(&sources, "unknown"));
+    }
 }

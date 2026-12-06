@@ -393,6 +393,19 @@ impl Source {
     pub fn can_acquire(&self) -> bool {
         self.magnet_template.is_some() || self.announcement_lookup.is_some()
     }
+    /// Whether this source's announcements may start downloads now: it is on,
+    /// can acquire, and its lookup indexer, if any, downloads. A lookup
+    /// indexer kept for seeding and cross-seeding only is never searched for
+    /// an announcement or downloaded from.
+    pub(crate) fn acquires(&self, indexers: &[crate::config::Source]) -> bool {
+        self.enabled && self.can_acquire() && self.looks_up_from(indexers)
+    }
+    /// Whether the lookup indexer, if any, may be used to download.
+    pub(crate) fn looks_up_from(&self, indexers: &[crate::config::Source]) -> bool {
+        self.announcement_lookup
+            .as_ref()
+            .is_none_or(|lookup| crate::indexers::downloads_from(indexers, &lookup.indexer))
+    }
     pub fn binding(&self) -> String {
         let mut v = Value::object();
         for (k, s) in [

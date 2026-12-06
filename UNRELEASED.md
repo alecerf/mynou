@@ -1,3 +1,7 @@
 ## Fixed: A tracker's refusal now says why
 
 When a tracker refused an announcement, a transfer's details only said "Tracker rejected announcement", so you could not tell an unregistered torrent from a client that is not allowed, a wrong passkey or a ratio problem. The tracker's own reason now follows that text in the tracker's error, and the log gets one warning when it changes. A refusal with an HTTP error names its status code, as in "Tracker rejected request (HTTP 403)", and a UDP tracker's refusal keeps its reason too. A tracker's warning beside a working answer now shows under that tracker. The text is kept short and printable, and any word that could be a passkey, a URL or a query is replaced by `[redacted]`.
+
+## Added: Indexers kept for seeding and cross-seeding only
+
+Turn off **Download from this indexer** in **Settings → Indexers**, or set `"downloads": false` on an indexer, to stop using it for anything new, for example while your ratio there is low. Searches for requests and upgrades, releases picked by hand, its feed and the IRC announcements looked up or downloaded from it then leave it out, while its transfers keep seeding. Cross-seed discovery still reads and searches it, but adds a candidate only when every file is already here, and such a torrent never downloads a missing piece later; other candidates are skipped as `downloads_off`. `GET /api/indexers` and `GET /api/cross-seed/discovery` show the setting, and the log warns at startup when an indexer neither downloads nor cross-seeds.

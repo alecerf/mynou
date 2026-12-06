@@ -2749,8 +2749,10 @@ fn search_candidates_mode(
     let mut used_sources = Vec::new();
     for source in &config.sources {
         remaining_search_time(deadline)?;
-        // A disabled source is not asked, so it is no failure either.
-        if !source.options.effective_enabled() {
+        // A disabled source is not asked, so it is no failure either; nor is
+        // one kept for seeding and cross-seeding only, which nothing new may
+        // come from, even a release picked by hand.
+        if !source.options.acquires() {
             continue;
         }
         result.configured += 1;
@@ -2899,7 +2901,7 @@ pub fn search_report_page_with(
         let enabled = config
             .sources
             .iter()
-            .filter(|source| source.options.effective_enabled())
+            .filter(|source| source.options.acquires())
             .count();
         indexers.insert("configured", Value::Number(enabled as f64));
         indexers.insert("successful", Value::Number(0.0));
@@ -4533,6 +4535,56 @@ mod tests {
             listener.accept(),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
         ));
+    }
+
+    #[test]
+    fn a_source_kept_for_seeding_is_never_searched_for_a_release() {
+        use std::sync::atomic::AtomicUsize;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        // It hangs up at once: a search that reaches it fails quickly.
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                count.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let mut config =
+            config::from_json(&config::default_json(), std::path::Path::new(".")).unwrap();
+        config.sources.push(Source {
+            options: crate::indexers::Options {
+                downloads: false,
+                ..Default::default()
+            },
+            name: "seeding-only-fixture".into(),
+            kind: "torznab".into(),
+            url,
+            api_key_env: "MYNOU_SEEDING_ONLY_SEARCH_ABSENT_KEY".into(),
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let picked = pick_release_before(&config, &movie(), &"0".repeat(64), deadline);
+        // Requests, friends' demands, wanted titles and upgrades select through
+        // these searches, as Choose a release and its pick do: none asks it.
+        for outcome in [
+            search_candidates(&config, &movie()).err(),
+            select_release(&config, &movie()).err(),
+            search_report(&config, &movie()).err(),
+            picked.err(),
+        ] {
+            assert_eq!(outcome.as_deref(), Some(NO_INDEXER_ANSWER));
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        // With downloads on, the same source is asked.
+        config.sources[0].options.downloads = true;
+        let error = search_candidates(&config, &movie()).err();
+        assert_eq!(error.as_deref(), Some(NO_INDEXER_ANSWER));
+        let started = Instant::now();
+        while asked.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(asked.load(Ordering::SeqCst) > 0);
     }
 
     /// A loopback Plex peer for one request: it hangs up at once, or holds
