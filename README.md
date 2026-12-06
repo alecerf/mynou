@@ -482,6 +482,11 @@ import fails with `runtime_mismatch` and both lengths, nothing is written, and
 the release is not picked again for that title. The job's **Files & quality**
 tab, and `import_notes` in the API, say which folder was used and why, and
 whether the length was checked.
+
+Imports into one library folder take turns, as when several episodes of a
+season pack finish together. An import waits up to 5 seconds for the one
+before it; if that one is still copying, it keeps its download, spends none
+of its attempts, and tries again 5 seconds later.
 </details>
 
 <details>
@@ -604,9 +609,16 @@ is checked the same way and imported: it takes the old file's name and place
 only once it is complete and verified, and an old file of another name, such
 as a `.mkv` for a new `.mp4`, is deleted only then. A replacement that fails or
 is cancelled, or a new copy that is damaged too, leaves the old file as it
-was; a damaged release is refused for the title. **Damaged files** follows
-each replacement; a restart forgets the list, but a download already on its
-way goes on.
+was; a damaged release is refused for the title.
+
+Asking again for a file whose new copy failed for a reason other than its
+release, such as a library folder another import held, goes on from what that
+copy holds. A copy that was downloaded imports again from the download client,
+with no search and no download, as long as its transfer is still there. A
+season pack it came from stays a candidate for the episodes still to replace:
+neither used up nor taken for the damaged file's own release, which is always
+the release of the file in place. **Damaged files** follows each replacement;
+a restart forgets the list, but a download already on its way goes on.
 
 Through the API:
 
