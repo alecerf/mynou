@@ -3,6 +3,8 @@
 //! AES-128-GCM or ChaCha20-Poly1305, secure renegotiation required, extended
 //! master secret when offered, no resumption or renegotiation.
 //! Certificate authentication is mandatory; unsupported algorithms fail closed.
+//! The client has no certificate of its own: it answers a server's request
+//! for one with an empty Certificate, and the server decides whether to go on.
 use crate::Result;
 use crate::crypto::{
     Aes128Gcm, ChaCha20Poly1305, Sha256, constant_time_eq, fill_random as secure_random,
@@ -21,6 +23,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_RECORD: usize = 16_384 + 256;
 const MAX_HANDSHAKE: usize = 262_144;
+/// A server that asked for a client certificate refused the empty answer:
+/// certificate_required in TLS 1.3 (RFC 8446 4.4.2.4), handshake_failure or
+/// bad_certificate in TLS 1.2 (RFC 5246 7.4.6).
+const CERTIFICATE_REQUIRED: &str =
+    "TLS server requires a client certificate, which Mynou does not support";
 
 pub struct TlsStream {
     stream: DeadlineStream,
@@ -406,6 +413,8 @@ impl TlsStream {
         let mut buffered = Vec::new();
         let mut stage = 0;
         let mut leaf_key = None;
+        // The context of the server's CertificateRequest, when it sent one.
+        let mut certificate_request = None;
         let mut finished = false;
         for _ in 0..256 {
             while buffered.len() >= 4 {
@@ -421,6 +430,10 @@ impl TlsStream {
                     (0, 8) => {
                         parse_encrypted_extensions(&message[4..])?;
                         stage = 1;
+                    }
+                    // At most one, right after EncryptedExtensions (RFC 8446 4.3.2).
+                    (1, 13) if certificate_request.is_none() => {
+                        certificate_request = Some(parse_certificate_request(&message[4..])?);
                     }
                     (1, 11) => {
                         let chain = parse_certificates(&message[4..])?;
@@ -447,9 +460,6 @@ impl TlsStream {
                         }
                         finished = true;
                         stage = 4;
-                    }
-                    (_, 13) => {
-                        return Err("TLS client certificate authentication is unsupported".into());
                     }
                     _ => return Err("Invalid TLS handshake order or type".into()),
                 }
@@ -499,9 +509,19 @@ impl TlsStream {
             "s ap traffic",
             &server_finished_digest,
         )?)?;
+        // Without a certificate, a requested client answers with an empty one
+        // and no CertificateVerify (RFC 8446 4.4.2). Its Finished covers that
+        // Certificate; the application secrets above end at the server's.
+        let mut flight = Vec::new();
+        if let Some(context) = &certificate_request {
+            let certificate = empty_certificate(context)?;
+            transcript.update(&certificate);
+            flight.extend_from_slice(&certificate);
+        }
         let finish_key = expand_label(&send_secret, "finished", &[], 32)?;
-        let finish = handshake_message(20, &hmac_sha256(&finish_key, &server_finished_digest))?;
-        let finish_record = send_hs.seal(22, &finish)?;
+        let verify = hmac_sha256(&finish_key, &transcript.clone().finalize());
+        flight.extend_from_slice(&handshake_message(20, &verify)?);
+        let finish_record = send_hs.seal(22, &flight)?;
         stream
             .write_all(&finish_record)
             .map_err(|_| "Unable to send TLS Finished")?;
@@ -536,6 +556,11 @@ impl TlsStream {
                     if plaintext == [1, 0] || plaintext == [2, 0] {
                         self.closed = true;
                         return Ok(());
+                    }
+                    // A TLS 1.3 server reads the client's empty certificate
+                    // after its own Finished, so its refusal comes here.
+                    if plaintext == [2, 116] {
+                        return Err(CERTIFICATE_REQUIRED.into());
                     }
                     return Err("TLS alert from server".into());
                 }
@@ -996,6 +1021,7 @@ fn legacy_handshake(
     let mut buffered = std::mem::take(&mut session.buffered);
     let mut leaf_key = None;
     let mut peer = None;
+    let mut certificate_requested = false;
     let mut stage = 0;
     'flight: for _ in 0..256 {
         while buffered.len() >= 4 {
@@ -1029,6 +1055,11 @@ fn legacy_handshake(
                     peer = Some(verify_key_exchange(key, &session, &message[4..])?);
                     stage = 3;
                 }
+                // At most one, between ServerKeyExchange and ServerHelloDone.
+                (3, 13) if !certificate_requested => {
+                    parse_legacy_certificate_request(&message[4..])?;
+                    certificate_requested = true;
+                }
                 (3, 14) if message.len() == 4 => {
                     session.transcript.update(&message);
                     if !buffered.is_empty() {
@@ -1036,9 +1067,6 @@ fn legacy_handshake(
                     }
                     stage = 4;
                     break 'flight;
-                }
-                (_, 13) => {
-                    return Err("TLS client certificate authentication is unsupported".into());
                 }
                 _ => return Err("Invalid TLS handshake order or type".into()),
             }
@@ -1081,14 +1109,23 @@ fn legacy_handshake(
             (public, shared?.to_vec())
         }
     };
+    // Without a certificate, a requested client sends an empty Certificate
+    // before its key exchange, and no CertificateVerify (RFC 5246 7.4.6).
+    let mut handshake = Vec::new();
+    if certificate_requested {
+        let certificate = handshake_message(11, &[0, 0, 0])?;
+        session.transcript.update(&certificate);
+        handshake.extend_from_slice(&certificate);
+    }
     let mut exchange = vec![u8::try_from(public.len()).map_err(|_| "Invalid TLS key share")?];
     exchange.extend_from_slice(&public);
     let exchange = handshake_message(16, &exchange)?;
     session.transcript.update(&exchange);
+    handshake.extend_from_slice(&exchange);
     // RFC 7627 binds the master secret to the whole handshake so far. A server
     // without it gets the RFC 5246 secret: the triple-handshake attack it
     // prevents needs resumption, renegotiation or client certificates, and
-    // this client does none of them.
+    // this client does none of them: it never sends a certificate.
     let mut master = if session.extended {
         prf(
             &shared,
@@ -1123,11 +1160,11 @@ fn legacy_handshake(
     // After ServerHello every record carries the negotiated version, 3.3.
     let mut flight = vec![22, 3, 3];
     flight.extend_from_slice(
-        &u16::try_from(exchange.len())
+        &u16::try_from(handshake.len())
             .map_err(|_| "TLS key exchange is too large")?
             .to_be_bytes(),
     );
-    flight.extend_from_slice(&exchange);
+    flight.extend_from_slice(&handshake);
     flight.extend_from_slice(&[20, 3, 3, 0, 1, 1]);
     flight.extend_from_slice(&send.seal(22, &finished)?);
     stream
@@ -1142,6 +1179,9 @@ fn legacy_handshake(
     master.fill(0);
     let (header, payload) = read_record(stream)?;
     if header[0] == 21 {
+        if certificate_requested && matches!(payload.as_slice(), [2, 40 | 42 | 116]) {
+            return Err(CERTIFICATE_REQUIRED.into());
+        }
         return Err("Server rejected the TLS handshake".into());
     }
     if header[0] != 20 || payload != [1] {
@@ -1189,6 +1229,63 @@ fn parse_legacy_certificates(body: &[u8]) -> Result<Vec<Vec<u8>>> {
         return Err("Missing TLS server certificate".into());
     }
     Ok(chain)
+}
+
+/// A TLS 1.2 CertificateRequest (RFC 5246 7.4.4). A client without a
+/// certificate answers every request alike, so only its framing matters.
+fn parse_legacy_certificate_request(body: &[u8]) -> Result<()> {
+    let mut data = Decoder::new(body);
+    let length = data.u8()? as usize;
+    let types = data.bytes(length)?;
+    let length = data.u16()? as usize;
+    let algorithms = data.bytes(length)?;
+    let length = data.u16()? as usize;
+    let mut authorities = Decoder::new(data.bytes(length)?);
+    data.finish()?;
+    if types.is_empty() || algorithms.is_empty() || !algorithms.len().is_multiple_of(2) {
+        return Err("Invalid TLS CertificateRequest".into());
+    }
+    while !authorities.empty() {
+        let length = authorities.u16()? as usize;
+        if length == 0 {
+            return Err("Invalid TLS CertificateRequest".into());
+        }
+        authorities.bytes(length)?;
+    }
+    Ok(())
+}
+
+/// A TLS 1.3 CertificateRequest (RFC 8446 4.3.2): its context, which the
+/// client's empty Certificate echoes. Its extensions only guide a client
+/// that has a certificate, so they are checked for framing alone.
+fn parse_certificate_request(body: &[u8]) -> Result<Vec<u8>> {
+    let mut data = Decoder::new(body);
+    let length = data.u8()? as usize;
+    let context = data.bytes(length)?.to_vec();
+    let length = data.u16()? as usize;
+    let mut extensions = Decoder::new(data.bytes(length)?);
+    data.finish()?;
+    let mut kinds = Vec::new();
+    while !extensions.empty() {
+        kinds.push(extensions.u16()?);
+        let length = extensions.u16()? as usize;
+        extensions.bytes(length)?;
+    }
+    let count = kinds.len();
+    kinds.sort_unstable();
+    kinds.dedup();
+    if kinds.len() != count {
+        return Err("Duplicate TLS extension".into());
+    }
+    Ok(context)
+}
+
+/// A TLS 1.3 Certificate with no certificate, echoing the request's context.
+fn empty_certificate(context: &[u8]) -> Result<Vec<u8>> {
+    let mut body = vec![u8::try_from(context.len()).map_err(|_| "Invalid TLS context")?];
+    body.extend_from_slice(context);
+    body.extend_from_slice(&[0, 0, 0]);
+    handshake_message(11, &body)
 }
 
 /// The server's ephemeral key share.
@@ -1425,6 +1522,8 @@ pub(crate) fn fuzz(data: &[u8]) {
     let _ = parse_encrypted_extensions(data);
     let _ = parse_certificates(data);
     let _ = parse_legacy_certificates(data);
+    let _ = parse_certificate_request(data);
+    let _ = parse_legacy_certificate_request(data);
     let _ = validate_ticket(data);
 }
 
@@ -1446,7 +1545,29 @@ pub(crate) mod tests {
         HttpDowngrade,
     }
 
+    /// Whether the synthetic server asks for a client certificate, and what
+    /// it does with the empty answer.
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum ClientCertificate {
+        NotRequested,
+        /// Asked for and optional, as on IRC networks: the server goes on.
+        Optional,
+        /// The server then aborts with certificate_required.
+        Required,
+        /// Asked for after the server's Certificate, out of order.
+        Misplaced,
+        /// Asked for twice.
+        Repeated,
+    }
+
     fn local_server(fault: Fault) -> (SocketAddr, JoinHandle<Result<()>>) {
+        local_server_with(fault, ClientCertificate::NotRequested)
+    }
+
+    fn local_server_with(
+        fault: Fault,
+        certificate: ClientCertificate,
+    ) -> (SocketAddr, JoinHandle<Result<()>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let thread = thread::spawn(move || {
@@ -1457,7 +1578,7 @@ pub(crate) mod tests {
             stream
                 .set_write_timeout(Some(Duration::from_secs(10)))
                 .map_err(|e| e.to_string())?;
-            serve_fixture(stream, fault, None)
+            serve_fixture_inner(stream, fault, None, None, certificate)
         });
         (address, thread)
     }
@@ -1468,19 +1589,39 @@ pub(crate) mod tests {
         fault: Fault,
         http: Option<(&[u8], &[u8])>,
     ) -> Result<()> {
-        serve_fixture_inner(&mut stream, fault, http, None)
+        serve_fixture_inner(
+            &mut stream,
+            fault,
+            http,
+            None,
+            ClientCertificate::NotRequested,
+        )
     }
     pub(crate) fn serve_dialogue<S: Read + Write>(
-        mut stream: S,
+        stream: S,
         dialogue: &[(&[u8], &[u8])],
     ) -> Result<()> {
-        serve_fixture_inner(&mut stream, Fault::HttpOk, None, Some(dialogue))
+        serve_dialogue_with(stream, dialogue, ClientCertificate::NotRequested)
+    }
+    pub(crate) fn serve_dialogue_with<S: Read + Write>(
+        mut stream: S,
+        dialogue: &[(&[u8], &[u8])],
+        certificate: ClientCertificate,
+    ) -> Result<()> {
+        serve_fixture_inner(
+            &mut stream,
+            Fault::HttpOk,
+            None,
+            Some(dialogue),
+            certificate,
+        )
     }
     fn serve_fixture_inner<S: Read + Write>(
         mut stream: S,
         fault: Fault,
         http: Option<(&[u8], &[u8])>,
         dialogue: Option<&[(&[u8], &[u8])]>,
+        certificate: ClientCertificate,
     ) -> Result<()> {
         let (header, client) = read_record(&mut stream)?;
         if header[0] != 22 || client.first() != Some(&1) {
@@ -1539,6 +1680,25 @@ pub(crate) mod tests {
         let mut receive_hs = RecordKeys::new(receive_secret)?;
         let ee = handshake_message(8, &[0, 0])?;
         transcript.update(&ee);
+        let mut flight = ee;
+        // A request as servers send it: signature algorithms and an authority.
+        let mut extensions = Vec::new();
+        extension(&mut extensions, 13, &[0, 4, 8, 4, 4, 3])?;
+        extension(&mut extensions, 47, &[0, 4, 0, 2, 0x30, 0])?;
+        let mut request = vec![0];
+        request.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        request.extend_from_slice(&extensions);
+        let request = handshake_message(13, &request)?;
+        let (early, late) = match certificate {
+            ClientCertificate::NotRequested => (0, 0),
+            ClientCertificate::Optional | ClientCertificate::Required => (1, 0),
+            ClientCertificate::Repeated => (2, 0),
+            ClientCertificate::Misplaced => (0, 1),
+        };
+        for _ in 0..early {
+            transcript.update(&request);
+            flight.extend_from_slice(&request);
+        }
         let mut cert_entries = Vec::new();
         let length = (test_fixture::LEAF_DER.len() as u32).to_be_bytes();
         cert_entries.extend_from_slice(&length[1..]);
@@ -1550,6 +1710,11 @@ pub(crate) mod tests {
         certificates.extend_from_slice(&cert_entries);
         let certificates = handshake_message(11, &certificates)?;
         transcript.update(&certificates);
+        flight.extend_from_slice(&certificates);
+        for _ in 0..late {
+            transcript.update(&request);
+            flight.extend_from_slice(&request);
+        }
         let mut signed = vec![b' '; 64];
         signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
         signed.extend_from_slice(&transcript.clone().finalize());
@@ -1573,19 +1738,38 @@ pub(crate) mod tests {
         }
         let finished = handshake_message(20, &verify)?;
         transcript.update(&finished);
+        flight.extend_from_slice(&cv);
+        flight.extend_from_slice(&finished);
+        let server_finished = transcript.clone().finalize();
         // Split messages across authenticated records, including a split header.
-        let mut flight = Vec::new();
-        for message in [&ee, &certificates, &cv, &finished] {
-            flight.extend_from_slice(message);
-        }
         for fragment in flight.chunks(73) {
             stream
                 .write_all(&send_hs.seal(22, fragment)?)
                 .map_err(|e| e.to_string())?;
         }
-        let (header, payload) = read_record(&mut stream)?;
-        let (kind, client_finish) = receive_hs.open(&header, &payload)?;
-        if kind != 22 || client_finish.len() != 36 || client_finish[0] != 20 {
+        // Without a certificate, a requested client sends an empty one that
+        // echoes the request's empty context, then its Finished.
+        let empty = handshake_message(11, &[0, 0, 0, 0])?;
+        let expected = if certificate == ClientCertificate::NotRequested {
+            Vec::new()
+        } else {
+            empty
+        };
+        let mut client_flight = Vec::new();
+        while client_flight.len() < expected.len() + 36 {
+            let (header, payload) = read_record(&mut stream)?;
+            let (kind, fragment) = receive_hs.open(&header, &payload)?;
+            if kind != 22 || client_flight.len() + fragment.len() > expected.len() + 36 {
+                return Err("Invalid client handshake flight".into());
+            }
+            client_flight.extend(fragment);
+        }
+        let (client_certificate, client_finish) = client_flight.split_at(expected.len());
+        if client_certificate != expected {
+            return Err("Client must answer the request with an empty Certificate".into());
+        }
+        transcript.update(client_certificate);
+        if client_finish[..4] != [20, 0, 0, 32] {
             return Err("Invalid client Finished".into());
         }
         let finish_key = expand_label(&receive_secret, "finished", &[], 32)?;
@@ -1595,18 +1779,25 @@ pub(crate) mod tests {
         ) {
             return Err("Client Finished authentication failed".into());
         }
+        // Application secrets end at the server's Finished, whatever the
+        // client sent after it.
         let derived = derive_secret(&handshake, "derived", &sha256(&[]))?;
         let master = hkdf_extract(&derived, &[0; 32]);
-        let mut send = RecordKeys::new(derive_secret(
-            &master,
-            "s ap traffic",
-            &transcript.clone().finalize(),
-        )?)?;
-        let mut receive = RecordKeys::new(derive_secret(
-            &master,
-            "c ap traffic",
-            &transcript.clone().finalize(),
-        )?)?;
+        let server_secret = derive_secret(&master, "s ap traffic", &server_finished)?;
+        let client_secret = derive_secret(&master, "c ap traffic", &server_finished)?;
+        let mut send = RecordKeys::new(server_secret)?;
+        let mut receive = RecordKeys::new(client_secret)?;
+        if certificate == ClientCertificate::Required {
+            // certificate_required under the application keys, as a TLS 1.3
+            // server sends it once it has read the empty Certificate. Wait
+            // for the client to leave, so that nothing resets the alert.
+            stream
+                .write_all(&send.seal(21, &[2, 116])?)
+                .map_err(|e| e.to_string())?;
+            let mut rest = [0; 512];
+            while matches!(stream.read(&mut rest), Ok(read) if read > 0) {}
+            return Ok(());
+        }
         if let Some(dialogue) = dialogue {
             let mut pending = Vec::new();
             for (expected, reply) in dialogue {
@@ -1825,16 +2016,22 @@ pub(crate) mod tests {
                 Ok(Box::new(Fragmented(stream)))
             }
         }
-        for (fault, host, expected) in [
-            (Fault::HttpOk, "localhost", None),
+        let silent = ClientCertificate::NotRequested;
+        let optional = ClientCertificate::Optional;
+        for (fault, host, expected, certificate) in [
+            (Fault::HttpOk, "localhost", None, silent),
             (
                 Fault::HttpDowngrade,
                 "localhost",
                 Some("HTTPS to HTTP redirect rejected"),
+                silent,
             ),
-            (Fault::HttpOk, "wrong.invalid", Some("hostname")),
+            (Fault::HttpOk, "wrong.invalid", Some("hostname"), silent),
+            // A server asking for an optional client certificate.
+            (Fault::HttpOk, "localhost", None, optional),
+            (Fault::HttpOk, "wrong.invalid", Some("hostname"), optional),
         ] {
-            let (address, server) = local_server(fault);
+            let (address, server) = local_server_with(fault, certificate);
             let connector = Arc::new(Mapped {
                 address,
                 hosts: Mutex::new(Vec::new()),
@@ -1890,6 +2087,97 @@ pub(crate) mod tests {
         assert_eq!(stream.read(&mut [0; 4]).unwrap(), 0);
         assert!(stream.write_all(b"again").is_err());
         server.join().unwrap().unwrap();
+    }
+
+    type Connect = fn(SocketAddr, &str, &[u8]) -> Result<TlsStream>;
+
+    #[test]
+    fn tls13_answers_a_certificate_request_with_an_empty_certificate() {
+        let connects: [Connect; 2] = [connect_local, connect_custom];
+        for connect in connects {
+            let (address, server) = local_server_with(Fault::None, ClientCertificate::Optional);
+            let mut stream = connect(address, "localhost", test_fixture::ROOT_PEM).unwrap();
+            stream.write_all(b"ping").unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            assert_eq!(response, b"pong");
+            server.join().unwrap().unwrap();
+        }
+        // A request does not relax the server's authentication.
+        let (address, server) = local_server_with(Fault::None, ClientCertificate::Optional);
+        assert!(connect_local(address, "other.test", test_fixture::ROOT_PEM).is_err());
+        let _ = server.join().unwrap();
+        let (address, server) =
+            local_server_with(Fault::CertificateVerify, ClientCertificate::Optional);
+        assert!(connect_local(address, "localhost", test_fixture::ROOT_PEM).is_err());
+        let _ = server.join().unwrap();
+    }
+
+    #[test]
+    fn tls13_reports_a_server_that_requires_a_client_certificate() {
+        let (address, server) = local_server_with(Fault::None, ClientCertificate::Required);
+        let mut stream = connect_local(address, "localhost", test_fixture::ROOT_PEM).unwrap();
+        let started = Instant::now();
+        let error = stream.read(&mut [0; 4]).unwrap_err();
+        assert_eq!(error.to_string(), CERTIFICATE_REQUIRED);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(stream.write_all(b"ping").is_err());
+        drop(stream);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn tls13_refuses_a_misplaced_or_repeated_certificate_request() {
+        for certificate in [ClientCertificate::Misplaced, ClientCertificate::Repeated] {
+            let (address, server) = local_server_with(Fault::None, certificate);
+            assert_eq!(
+                connect_local(address, "localhost", test_fixture::ROOT_PEM)
+                    .err()
+                    .as_deref(),
+                Some("Invalid TLS handshake order or type")
+            );
+            let _ = server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn certificate_requests_are_framed_strictly_and_answered_empty() {
+        let mut extensions = Vec::new();
+        extension(&mut extensions, 13, &[0, 2, 8, 4]).unwrap();
+        extension(&mut extensions, 0x1a1a, &[]).unwrap();
+        let length = (extensions.len() as u16).to_be_bytes();
+        let request = [&[3, 7, 8, 9][..], &length, &extensions].concat();
+        assert_eq!(parse_certificate_request(&request).unwrap(), [7, 8, 9]);
+        assert!(parse_certificate_request(&[0, 0, 0]).unwrap().is_empty());
+        for invalid in [
+            &[0, 0, 0, 0][..],
+            &[3, 7],
+            &[0, 0, 4, 0, 13, 0, 9],
+            &[0, 0, 8, 0, 13, 0, 0, 0, 13, 0, 0],
+        ] {
+            assert!(parse_certificate_request(invalid).is_err());
+        }
+        assert_eq!(
+            empty_certificate(&[7, 8, 9]).unwrap(),
+            [11, 0, 0, 7, 3, 7, 8, 9, 0, 0, 0]
+        );
+        assert_eq!(empty_certificate(&[]).unwrap(), [11, 0, 0, 4, 0, 0, 0, 0]);
+        for valid in [
+            &[1, 1, 0, 2, 8, 4, 0, 0][..],
+            &[2, 1, 64, 0, 4, 8, 4, 4, 1, 0, 4, 0, 2, 0x30, 0],
+        ] {
+            parse_legacy_certificate_request(valid).unwrap();
+        }
+        for invalid in [
+            &[0, 0, 2, 8, 4, 0, 0][..],
+            &[1, 1, 0, 0, 0, 0],
+            &[1, 1, 0, 1, 8, 0, 0],
+            &[1, 1, 0, 2, 8, 4, 0, 2, 0, 0],
+            &[1, 1, 0, 2, 8, 4, 0, 3, 0, 2, 0x30],
+            &[1, 1, 0, 2, 8, 4, 0, 0, 0],
+        ] {
+            assert!(parse_legacy_certificate_request(invalid).is_err());
+        }
     }
 
     #[test]
@@ -2020,6 +2308,10 @@ pub(crate) mod tests {
         NoRenegotiationInfo,
         KeyExchangeSignature,
         Finished,
+        /// Asks for an optional client certificate and goes on without one.
+        RequestCertificate,
+        /// Asks for a client certificate, then rejects the empty answer.
+        RequireCertificate,
     }
 
     #[test]
@@ -2184,11 +2476,21 @@ pub(crate) mod tests {
         exchange.extend_from_slice(&(signature.len() as u16).to_be_bytes());
         exchange.extend_from_slice(&signature);
         let exchange = handshake_message(12, &exchange)?;
+        let requested = matches!(
+            fault,
+            Legacy12::RequestCertificate | Legacy12::RequireCertificate
+        );
+        // RSA and ECDSA signing, two signature schemes and one authority.
+        let request = if requested {
+            handshake_message(13, &[2, 1, 64, 0, 4, 8, 4, 4, 1, 0, 4, 0, 2, 0x30, 0])?
+        } else {
+            Vec::new()
+        };
         let done = handshake_message(14, &[])?;
         let mut transcript = Sha256::new();
         transcript.update(&client);
         let mut flight = Vec::new();
-        for message in [&hello, &certificate, &exchange, &done] {
+        for message in [&hello, &certificate, &exchange, &request, &done] {
             transcript.update(message);
             flight.extend_from_slice(message);
         }
@@ -2199,7 +2501,16 @@ pub(crate) mod tests {
             record.extend_from_slice(fragment);
             stream.write_all(&record).map_err(|e| e.to_string())?;
         }
-        let (header, key_exchange) = read_record(&mut stream)?;
+        let (header, mut key_exchange) = read_record(&mut stream)?;
+        if requested {
+            // An empty Certificate, then the key exchange, in one record.
+            let empty = [11, 0, 0, 3, 0, 0, 0];
+            if !key_exchange.starts_with(&empty) {
+                return Err("Empty client Certificate expected".into());
+            }
+            transcript.update(&empty);
+            key_exchange.drain(..empty.len());
+        }
         if header[0] != 22 || key_exchange.len() != 37 || key_exchange[..5] != [16, 0, 0, 33, 32] {
             return Err("ClientKeyExchange expected".into());
         }
@@ -2244,6 +2555,17 @@ pub(crate) mod tests {
         let (kind, finished) = receive.open(&header, &payload)?;
         if kind != 22 || finished[..4] != [20, 0, 0, 12] || finished[4..] != expected[..] {
             return Err("Client Finished authentication failed".into());
+        }
+        if fault == Legacy12::RequireCertificate {
+            // A fatal handshake_failure in the clear, as a TLS 1.2 server
+            // answers an empty Certificate it does not accept. Wait for the
+            // client to leave, so that nothing resets the alert.
+            stream
+                .write_all(&[21, 3, 3, 0, 2, 2, 40])
+                .map_err(|e| e.to_string())?;
+            let mut rest = [0; 512];
+            while matches!(stream.read(&mut rest), Ok(read) if read > 0) {}
+            return Ok(());
         }
         transcript.update(&finished);
         let mut verify = prf(
@@ -2356,10 +2678,32 @@ pub(crate) mod tests {
         parameters.extend_from_slice(&signature);
         let exchange = handshake_message(12, &parameters).unwrap();
         let done = handshake_message(14, &[]).unwrap();
+        let request = handshake_message(13, &[1, 1, 0, 2, 8, 4, 0, 0]).unwrap();
         for (buffered, expected) in [
             (
                 [certificate.clone(), exchange.clone(), vec![14, 0, 2, 0]].concat(),
                 "Incomplete TLS 1.2 handshake",
+            ),
+            (
+                [
+                    certificate.clone(),
+                    request.clone(),
+                    exchange.clone(),
+                    done.clone(),
+                ]
+                .concat(),
+                "Invalid TLS handshake order or type",
+            ),
+            (
+                [
+                    certificate.clone(),
+                    exchange.clone(),
+                    request.clone(),
+                    request,
+                    done.clone(),
+                ]
+                .concat(),
+                "Invalid TLS handshake order or type",
             ),
             (
                 [certificate.clone(), done.clone()].concat(),
@@ -2442,6 +2786,36 @@ pub(crate) mod tests {
         let (address, server) = legacy_server(Legacy12::Aes);
         assert!(connect_custom(address, "other.test", test_fixture::ROOT_PEM).is_err());
         let _ = server.join().unwrap();
+    }
+
+    #[test]
+    fn tls12_answers_a_certificate_request_with_an_empty_certificate() {
+        let (address, server) = legacy_server(Legacy12::RequestCertificate);
+        let mut stream = connect_custom(address, "localhost", test_fixture::ROOT_PEM).unwrap();
+        assert!(matches!(stream.send, Protection::Tls12(_)));
+        stream.write_all(b"ping").unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        assert_eq!(response, b"pong");
+        server.join().unwrap().unwrap();
+        // A request does not relax the server's authentication.
+        let (address, server) = legacy_server(Legacy12::RequestCertificate);
+        assert!(connect_custom(address, "other.test", test_fixture::ROOT_PEM).is_err());
+        let _ = server.join().unwrap();
+    }
+
+    #[test]
+    fn tls12_reports_a_server_that_requires_a_client_certificate() {
+        let (address, server) = legacy_server(Legacy12::RequireCertificate);
+        let started = Instant::now();
+        assert_eq!(
+            connect_custom(address, "localhost", test_fixture::ROOT_PEM)
+                .err()
+                .as_deref(),
+            Some(CERTIFICATE_REQUIRED)
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        server.join().unwrap().unwrap();
     }
 
     #[test]
