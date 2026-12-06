@@ -84,6 +84,8 @@ pub struct TrackerRequest<'a> {
 pub struct TrackerReply {
     pub peers: Vec<SocketAddr>,
     pub interval: Duration,
+    /// The shortest wait the tracker allows between announces, when it said.
+    pub min_interval: Option<Duration>,
     /// Swarm counts the tracker reported, when it did.
     pub seeders: Option<u64>,
     pub leechers: Option<u64>,
@@ -411,7 +413,8 @@ fn parse_tracker_reply(value: &Value, url: &str) -> Result<TrackerReply> {
         }
     };
     let interval = seconds(b"interval")?.unwrap_or(DEFAULT_TRACKER_INTERVAL.as_secs());
-    let interval = bounded_interval(interval.max(seconds(b"min interval")?.unwrap_or(0)));
+    let min_interval = seconds(b"min interval")?;
+    let interval = bounded_interval(interval.max(min_interval.unwrap_or(0)));
     let mut peers = Vec::new();
     if let Some(p) = value_bytes(field(value, b"peers")) {
         peers.extend(decode_peers(p, false)?);
@@ -453,6 +456,7 @@ fn parse_tracker_reply(value: &Value, url: &str) -> Result<TrackerReply> {
     Ok(TrackerReply {
         peers,
         interval,
+        min_interval: min_interval.map(bounded_interval),
         seeders: count(b"complete"),
         leechers: count(b"incomplete"),
         warning: text_of(value, b"warning message", url),
@@ -574,6 +578,7 @@ fn udp_announce(
     Ok(TrackerReply {
         peers,
         interval: bounded_interval(u64::from(interval)),
+        min_interval: None,
         leechers: count(12),
         seeders: count(16),
         warning: None,
@@ -1540,6 +1545,10 @@ mod tests {
             .interval,
             Duration::from_secs(90)
         );
+        // The minimum is kept apart too, for the next start.
+        assert_eq!(reply(&[]).unwrap().min_interval, None);
+        let kept = reply(&[(b"min interval", Value::Int(900))]).unwrap();
+        assert_eq!(kept.min_interval, Some(Duration::from_secs(900)));
         assert!(reply(&[(b"interval", Value::Int(-1))]).is_err());
         assert!(reply(&[(b"interval", Value::Bytes(b"30".to_vec()))]).is_err());
         assert!(reply(&[(b"min interval", Value::Int(-1))]).is_err());

@@ -569,6 +569,7 @@ fn queued(
         seed_partial: Duration::ZERO,
         upload_reserved: 0,
         saved_control: Vec::new(),
+        kept_announces: schedule::Kept::default(),
         check: check::State::default(),
     })
 }
