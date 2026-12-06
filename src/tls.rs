@@ -1,7 +1,9 @@
-//! Original TLS client: TLS 1.3 with X25519, ChaCha20-Poly1305, RSA-PSS and
-//! P-256/P-384, and TLS 1.2 for servers without it: ECDHE X25519 or P-256 with
-//! AES-128-GCM or ChaCha20-Poly1305, secure renegotiation required, extended
-//! master secret when offered, no resumption or renegotiation.
+//! Original TLS client: TLS 1.3 with X25519, ChaCha20-Poly1305 or AES-128-GCM,
+//! RSA-PSS and P-256/P-384, and TLS 1.2 for servers without it: ECDHE X25519
+//! or P-256 with AES-128-GCM or ChaCha20-Poly1305, secure renegotiation
+//! required, extended master secret when offered, no resumption or
+//! renegotiation. A TLS 1.3 HelloRetryRequest is followed when it only asks
+//! for a cookie: X25519 is the only TLS 1.3 key exchange.
 //! Certificate authentication is mandatory; unsupported algorithms fail closed.
 //! The client has no certificate of its own: it answers a server's request
 //! for one with an empty Certificate, and the server decides whether to go on.
@@ -12,13 +14,15 @@ use crate::crypto::{
 };
 use crate::net::DeadlineStream;
 use crate::pki::{
-    PublicKey, p256_public_key, p256_shared_secret, validate_chain, verify_ecdsa_cross_hash,
-    verify_ecdsa_p256_sha256, verify_ecdsa_p384_sha384, verify_pkcs1_sha256, verify_pkcs1_sha384,
-    verify_pss_sha256, verify_pss_sha384,
+    PublicKey, TrustAnchors, p256_public_key, p256_shared_secret, validate_chain_with,
+    verify_ecdsa_cross_hash, verify_ecdsa_p256_sha256, verify_ecdsa_p384_sha384,
+    verify_pkcs1_sha256, verify_pkcs1_sha384, verify_pss_sha256, verify_pss_sha384,
 };
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_RECORD: usize = 16_384 + 256;
@@ -28,6 +32,12 @@ const MAX_HANDSHAKE: usize = 262_144;
 /// bad_certificate in TLS 1.2 (RFC 5246 7.4.6).
 const CERTIFICATE_REQUIRED: &str =
     "TLS server requires a client certificate, which Mynou does not support";
+/// The ALPN name of HTTP/1.1 (RFC 7301). Other protocols, such as IRC, are
+/// offered without ALPN.
+pub(crate) const HTTP_1_1: &[u8] = b"http/1.1";
+/// The dummy ChangeCipherSpec of middlebox compatibility mode (RFC 8446 D.4),
+/// and the real one of TLS 1.2.
+const CHANGE_CIPHER_SPEC: [u8; 6] = [20, 3, 3, 0, 1, 1];
 
 pub struct TlsStream {
     stream: DeadlineStream,
@@ -37,26 +47,76 @@ pub struct TlsStream {
     offset: usize,
     post_handshake: Vec<u8>,
     closed: bool,
+    /// The TLS 1.3 server asked for a client certificate, so a connection it
+    /// drops before sending anything was most likely refused for it.
+    certificate_requested: bool,
+    /// A record arrived after the handshake.
+    heard: bool,
+}
+
+/// The TLS 1.3 suites offered, both with SHA-256. ChaCha20-Poly1305 comes
+/// first: AES here is constant-time software, many times slower, for servers
+/// without ChaCha20.
+const TLS13_AES_128_GCM: u16 = 0x1301;
+const TLS13_CHACHA20: u16 = 0x1303;
+
+/// The AEAD of a suite, for both versions.
+#[derive(Clone)]
+enum Aead {
+    AesGcm(Aes128Gcm),
+    ChaCha(ChaCha20Poly1305),
+}
+
+impl Aead {
+    fn new(suite: u16, key: &[u8]) -> Result<Self> {
+        Ok(match suite {
+            TLS13_AES_128_GCM | ECDHE_ECDSA_AES_128_GCM | ECDHE_RSA_AES_128_GCM => {
+                Self::AesGcm(Aes128Gcm::new(
+                    key.try_into().map_err(|_| "Invalid TLS key")?,
+                ))
+            }
+            _ => Self::ChaCha(ChaCha20Poly1305::new(
+                key.try_into().map_err(|_| "Invalid TLS key")?,
+            )),
+        })
+    }
+
+    fn seal(&self, nonce: [u8; 12], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Self::AesGcm(cipher) => cipher.seal(nonce, aad, plaintext),
+            Self::ChaCha(cipher) => cipher.seal(nonce, aad, plaintext),
+        }
+    }
+
+    fn open(&self, nonce: [u8; 12], aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Self::AesGcm(cipher) => cipher.open(nonce, aad, sealed),
+            Self::ChaCha(cipher) => cipher.open(nonce, aad, sealed),
+        }
+    }
 }
 
 struct RecordKeys {
+    suite: u16,
     secret: [u8; 32],
-    key: [u8; 32],
+    aead: Aead,
     iv: [u8; 12],
     sequence: u64,
 }
 
 impl RecordKeys {
-    fn new(secret: [u8; 32]) -> Result<Self> {
-        let key = expand_label(&secret, "key", &[], 32)?
-            .try_into()
-            .map_err(|_| "Invalid TLS key")?;
+    fn new(suite: u16, secret: [u8; 32]) -> Result<Self> {
+        let length = if suite == TLS13_AES_128_GCM { 16 } else { 32 };
+        let mut key = expand_label(&secret, "key", &[], length)?;
+        let aead = Aead::new(suite, &key);
+        key.fill(0);
         let iv = expand_label(&secret, "iv", &[], 12)?
             .try_into()
             .map_err(|_| "Invalid TLS nonce")?;
         Ok(Self {
+            suite,
             secret,
-            key,
+            aead: aead?,
             iv,
             sequence: 0,
         })
@@ -82,7 +142,7 @@ impl RecordKeys {
         let secret = expand_label(&self.secret, "traffic upd", &[], 32)?
             .try_into()
             .map_err(|_| "Invalid TLS secret")?;
-        *self = Self::new(secret)?;
+        *self = Self::new(self.suite, secret)?;
         Ok(())
     }
 
@@ -96,7 +156,7 @@ impl RecordKeys {
         let length = u16::try_from(inner.len() + 16).map_err(|_| "TLS record is too large")?;
         let mut record = vec![23, 3, 3];
         record.extend_from_slice(&length.to_be_bytes());
-        let ciphertext = ChaCha20Poly1305::new(self.key).seal(self.nonce(), &record, &inner)?;
+        let ciphertext = self.aead.seal(self.nonce(), &record, &inner)?;
         self.advance()?;
         record.extend_from_slice(&ciphertext);
         Ok(record)
@@ -106,7 +166,8 @@ impl RecordKeys {
         if header[0] != 23 || header[1..3] != [3, 3] || ciphertext.len() < 17 {
             return Err("Invalid encrypted TLS record".into());
         }
-        let mut plaintext = ChaCha20Poly1305::new(self.key)
+        let mut plaintext = self
+            .aead
             .open(self.nonce(), header, ciphertext)
             .map_err(|_| "TLS record authentication failed")?;
         self.advance()?;
@@ -156,15 +217,9 @@ const ECDHE_RSA_AES_128_GCM: u16 = 0xc02f;
 const ECDHE_RSA_CHACHA20: u16 = 0xcca8;
 const ECDHE_ECDSA_CHACHA20: u16 = 0xcca9;
 
-#[derive(Clone)]
-enum LegacyCipher {
-    AesGcm(Aes128Gcm),
-    ChaCha(ChaCha20Poly1305),
-}
-
 /// TLS 1.2 record protection (RFC 5288 and RFC 7905).
 struct LegacyKeys {
-    cipher: LegacyCipher,
+    cipher: Aead,
     /// The 4-byte GCM salt, or the 12-byte ChaCha20 IV.
     iv: [u8; 12],
     sequence: u64,
@@ -172,14 +227,7 @@ struct LegacyKeys {
 
 impl LegacyKeys {
     fn new(suite: u16, key: &[u8], iv: &[u8]) -> Result<Self> {
-        let cipher = match suite {
-            ECDHE_ECDSA_AES_128_GCM | ECDHE_RSA_AES_128_GCM => LegacyCipher::AesGcm(
-                Aes128Gcm::new(key.try_into().map_err(|_| "Invalid TLS key")?),
-            ),
-            _ => LegacyCipher::ChaCha(ChaCha20Poly1305::new(
-                key.try_into().map_err(|_| "Invalid TLS key")?,
-            )),
-        };
+        let cipher = Aead::new(suite, key)?;
         let mut fixed = [0; 12];
         fixed[..iv.len()].copy_from_slice(iv);
         Ok(Self {
@@ -194,11 +242,11 @@ impl LegacyKeys {
         let sequence = self.sequence.to_be_bytes();
         let mut nonce = self.iv;
         match self.cipher {
-            LegacyCipher::AesGcm(_) => {
+            Aead::AesGcm(_) => {
                 nonce[4..].copy_from_slice(&sequence);
                 (nonce, Some(sequence))
             }
-            LegacyCipher::ChaCha(_) => {
+            Aead::ChaCha(_) => {
                 for (out, input) in nonce[4..].iter_mut().zip(sequence) {
                     *out ^= input;
                 }
@@ -234,10 +282,7 @@ impl LegacyKeys {
         }
         let aad = self.aad(kind, payload.len())?;
         let (nonce, explicit) = self.nonce();
-        let sealed = match &self.cipher {
-            LegacyCipher::AesGcm(cipher) => cipher.seal(nonce, &aad, payload)?,
-            LegacyCipher::ChaCha(cipher) => cipher.seal(nonce, &aad, payload)?,
-        };
+        let sealed = self.cipher.seal(nonce, &aad, payload)?;
         let explicit = explicit.as_ref().map_or(&[][..], |bytes| &bytes[..]);
         let length =
             u16::try_from(explicit.len() + sealed.len()).map_err(|_| "TLS record is too large")?;
@@ -269,11 +314,10 @@ impl LegacyKeys {
             return Err("Invalid TLS record type or length".into());
         }
         let aad = self.aad(kind, sealed.len() - 16)?;
-        let plaintext = match &self.cipher {
-            LegacyCipher::AesGcm(cipher) => cipher.open(nonce, &aad, sealed),
-            LegacyCipher::ChaCha(cipher) => cipher.open(nonce, &aad, sealed),
-        }
-        .map_err(|_| "TLS record authentication failed")?;
+        let plaintext = self
+            .cipher
+            .open(nonce, &aad, sealed)
+            .map_err(|_| "TLS record authentication failed")?;
         self.advance()?;
         Ok((kind, plaintext))
     }
@@ -297,7 +341,17 @@ fn prf(secret: &[u8], label: &[u8], seed: &[u8], length: usize) -> Vec<u8> {
 
 /// What the server chose.
 enum ServerHello {
-    Tls13([u8; 32]),
+    Tls13 {
+        suite: u16,
+        /// The server's X25519 share.
+        share: [u8; 32],
+    },
+    /// A HelloRetryRequest that only asks the client to echo a cookie: one
+    /// for another group fails while parsing (RFC 8446 4.1.4).
+    Retry {
+        suite: u16,
+        cookie: Vec<u8>,
+    },
     Tls12 {
         random: [u8; 32],
         suite: u16,
@@ -318,7 +372,7 @@ impl TlsStream {
         self.offset < self.pending.len()
     }
 
-    pub fn connect(stream: TcpStream, hostname: &str) -> Result<Self> {
+    pub fn connect(stream: TcpStream, hostname: &str, alpn: Option<&[u8]>) -> Result<Self> {
         let timeout = stream
             .read_timeout()
             .map_err(|_| "TLS TCP timeout is unavailable")?
@@ -326,18 +380,25 @@ impl TlsStream {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or("TLS timeout is too large")?;
-        Self::connect_stream(DeadlineStream::new(stream, deadline), hostname)
+        Self::connect_stream(DeadlineStream::new(stream, deadline), hostname, alpn)
     }
 
-    pub(crate) fn connect_stream(stream: DeadlineStream, hostname: &str) -> Result<Self> {
+    /// `alpn` names the application protocol to announce, such as
+    /// [`HTTP_1_1`]; None announces nothing.
+    pub(crate) fn connect_stream(
+        stream: DeadlineStream,
+        hostname: &str,
+        alpn: Option<&[u8]>,
+    ) -> Result<Self> {
         let roots = load_roots()?;
-        Self::connect_with_roots(stream, hostname, &roots)
+        Self::connect_with_roots(stream, hostname, &roots, alpn)
     }
 
     fn connect_with_roots(
         mut stream: DeadlineStream,
         hostname: &str,
-        roots: &[u8],
+        roots: &TrustAnchors,
+        alpn: Option<&[u8]>,
     ) -> Result<Self> {
         let mut random = [0; 96];
         secure_random(&mut random)?;
@@ -347,22 +408,67 @@ impl TlsStream {
         let client_random: [u8; 32] = random[32..64]
             .try_into()
             .map_err(|_| "Invalid TLS random bytes")?;
+        // Middlebox compatibility mode (RFC 8446 D.4), as common clients do:
+        // a fresh session ID, and one dummy ChangeCipherSpec before the
+        // client's second flight. TLS 1.2 servers only see an unknown session.
         let session_id: [u8; 32] = random[64..]
             .try_into()
             .map_err(|_| "Invalid TLS random bytes")?;
-        let hello = client_hello(hostname, &client_random, &session_id, &public)?;
+        let hello = client_hello(hostname, &client_random, &session_id, &public, alpn, None)?;
         let mut transcript = Sha256::new();
         transcript.update(&hello);
         write_plain_record(&mut stream, 22, &hello)?;
-        let (server_hello, rest) = read_server_hello(&mut stream)?;
-        let hello = parse_server_hello(&server_hello, &session_id)?;
+        let (mut server_hello, mut rest) = read_server_hello(&mut stream)?;
+        let mut chosen = parse_server_hello(&server_hello, &session_id, alpn)?;
+        let mut change_cipher_spec_sent = false;
+        if let ServerHello::Retry { suite, cookie } = &chosen {
+            if !rest.is_empty() {
+                return Err("TLS data after HelloRetryRequest".into());
+            }
+            let retry = *suite;
+            let second = client_hello(
+                hostname,
+                &client_random,
+                &session_id,
+                &public,
+                alpn,
+                Some(cookie.as_slice()),
+            )?;
+            // The transcript restarts from the first ClientHello's hash
+            // (RFC 8446 4.4.1).
+            transcript = Sha256::new();
+            transcript.update(&handshake_message(254, &sha256(&hello))?);
+            transcript.update(&server_hello);
+            transcript.update(&second);
+            let mut flight = CHANGE_CIPHER_SPEC.to_vec();
+            flight.extend_from_slice(&plain_record(22, &second)?);
+            stream
+                .write_all(&flight)
+                .map_err(|_| "Unable to write TLS handshake")?;
+            change_cipher_spec_sent = true;
+            (server_hello, rest) = read_server_hello(&mut stream)?;
+            chosen = parse_server_hello(&server_hello, &session_id, alpn)?;
+            match chosen {
+                ServerHello::Tls13 { suite, .. } if suite == retry => {}
+                ServerHello::Tls13 { .. } => {
+                    return Err("TLS server changed its suite after HelloRetryRequest".into());
+                }
+                ServerHello::Retry { .. } => {
+                    return Err("TLS server sent a second HelloRetryRequest".into());
+                }
+                ServerHello::Tls12 { .. } => {
+                    return Err("TLS server changed its version after HelloRetryRequest".into());
+                }
+            }
+        }
         transcript.update(&server_hello);
-        let peer = match hello {
+        let (suite, peer) = match chosen {
             // Everything after a TLS 1.3 ServerHello is encrypted.
-            ServerHello::Tls13(_) if !rest.is_empty() => {
+            ServerHello::Tls13 { .. } if !rest.is_empty() => {
                 return Err("Plaintext TLS data after ServerHello".into());
             }
-            ServerHello::Tls13(peer) => peer,
+            ServerHello::Tls13 { suite, share } => (suite, share),
+            ServerHello::Retry { .. } => return Err("Unexpected TLS HelloRetryRequest".into()),
             ServerHello::Tls12 {
                 random: server_random,
                 suite,
@@ -395,6 +501,8 @@ impl TlsStream {
                     offset: 0,
                     post_handshake: Vec::new(),
                     closed: false,
+                    certificate_requested: false,
+                    heard: false,
                 });
             }
         };
@@ -408,8 +516,8 @@ impl TlsStream {
         let digest = transcript.clone().finalize();
         let send_secret = derive_secret(&handshake, "c hs traffic", &digest)?;
         let receive_secret = derive_secret(&handshake, "s hs traffic", &digest)?;
-        let mut send_hs = RecordKeys::new(send_secret)?;
-        let mut receive_hs = RecordKeys::new(receive_secret)?;
+        let mut send_hs = RecordKeys::new(suite, send_secret)?;
+        let mut receive_hs = RecordKeys::new(suite, receive_secret)?;
         let mut buffered = Vec::new();
         let mut stage = 0;
         let mut leaf_key = None;
@@ -428,7 +536,7 @@ impl TlsStream {
                 let message: Vec<u8> = buffered.drain(..length + 4).collect();
                 match (stage, message[0]) {
                     (0, 8) => {
-                        parse_encrypted_extensions(&message[4..])?;
+                        parse_encrypted_extensions(&message[4..], alpn)?;
                         stage = 1;
                     }
                     // At most one, right after EncryptedExtensions (RFC 8446 4.3.2).
@@ -441,7 +549,7 @@ impl TlsStream {
                             .duration_since(UNIX_EPOCH)
                             .map_err(|_| "Invalid system clock for TLS")?
                             .as_secs();
-                        leaf_key = Some(validate_chain(&chain, roots, hostname, now)?);
+                        leaf_key = Some(validate_chain_with(&chain, roots, hostname, now)?);
                         stage = 2;
                     }
                     (2, 15) => {
@@ -479,7 +587,8 @@ impl TlsStream {
                 continue;
             }
             if header[0] == 21 {
-                return Err("Server rejected the TLS handshake".into());
+                handshake_alert(&payload, true)?;
+                continue;
             }
             let (kind, plaintext) = receive_hs.open(&header, &payload)?;
             match kind {
@@ -489,7 +598,7 @@ impl TlsStream {
                     }
                     buffered.extend_from_slice(&plaintext);
                 }
-                21 => return Err("Server rejected the TLS handshake".into()),
+                21 => handshake_alert(&plaintext, true)?,
                 _ => return Err("TLS data received before authentication".into()),
             }
         }
@@ -499,16 +608,14 @@ impl TlsStream {
         let server_finished_digest = transcript.clone().finalize();
         let master_derived = derive_secret(&handshake, "derived", &sha256(&[]))?;
         let master = hkdf_extract(&master_derived, &zeros);
-        let send = RecordKeys::new(derive_secret(
-            &master,
-            "c ap traffic",
-            &server_finished_digest,
-        )?)?;
-        let receive = RecordKeys::new(derive_secret(
-            &master,
-            "s ap traffic",
-            &server_finished_digest,
-        )?)?;
+        let send = RecordKeys::new(
+            suite,
+            derive_secret(&master, "c ap traffic", &server_finished_digest)?,
+        )?;
+        let receive = RecordKeys::new(
+            suite,
+            derive_secret(&master, "s ap traffic", &server_finished_digest)?,
+        )?;
         // Without a certificate, a requested client answers with an empty one
         // and no CertificateVerify (RFC 8446 4.4.2). Its Finished covers that
         // Certificate; the application secrets above end at the server's.
@@ -521,9 +628,13 @@ impl TlsStream {
         let finish_key = expand_label(&send_secret, "finished", &[], 32)?;
         let verify = hmac_sha256(&finish_key, &transcript.clone().finalize());
         flight.extend_from_slice(&handshake_message(20, &verify)?);
-        let finish_record = send_hs.seal(22, &flight)?;
+        let mut records = Vec::new();
+        if !change_cipher_spec_sent {
+            records.extend_from_slice(&CHANGE_CIPHER_SPEC);
+        }
+        records.extend_from_slice(&send_hs.seal(22, &flight)?);
         stream
-            .write_all(&finish_record)
+            .write_all(&records)
             .map_err(|_| "Unable to send TLS Finished")?;
         Ok(Self {
             stream,
@@ -533,18 +644,25 @@ impl TlsStream {
             offset: 0,
             post_handshake: Vec::new(),
             closed: false,
+            certificate_requested: certificate_request.is_some(),
+            heard: false,
         })
     }
 
-    fn receive_application(&mut self) -> Result<()> {
+    /// Reads records until application data or the end. A transport error
+    /// keeps its kind, so that callers tell a deadline from a closed
+    /// connection; a TLS failure, such as a server's alert, is InvalidData.
+    fn receive_application(&mut self) -> io::Result<()> {
+        let tls13 = matches!(self.receive, Protection::Tls13(_));
         for _ in 0..256 {
-            let (header, payload) = read_record(&mut self.stream)?;
-            let (kind, plaintext) = self.receive.open(&header, &payload)?;
+            let (header, payload) = next_record(&mut self.stream).map_err(|e| self.explain(e))?;
+            let (kind, plaintext) = self.receive.open(&header, &payload).map_err(io_error)?;
+            self.heard = true;
+            if kind != 22 && !self.post_handshake.is_empty() {
+                return Err(io_error("Incomplete TLS post-handshake message".into()));
+            }
             match kind {
                 23 => {
-                    if !self.post_handshake.is_empty() {
-                        return Err("Incomplete TLS post-handshake message".into());
-                    }
                     if plaintext.is_empty() {
                         continue;
                     }
@@ -552,29 +670,49 @@ impl TlsStream {
                     self.offset = 0;
                     return Ok(());
                 }
-                21 => {
-                    if plaintext == [1, 0] || plaintext == [2, 0] {
+                // A TLS 1.3 server reads the client's empty certificate after
+                // its own Finished, so its refusal, certificate_required,
+                // comes here.
+                21 => match alert(&plaintext, tls13) {
+                    Alert::Ignore => {}
+                    Alert::Close => {
                         self.closed = true;
                         return Ok(());
                     }
-                    // A TLS 1.3 server reads the client's empty certificate
-                    // after its own Finished, so its refusal comes here.
-                    if plaintext == [2, 116] {
-                        return Err(CERTIFICATE_REQUIRED.into());
-                    }
-                    return Err("TLS alert from server".into());
-                }
+                    Alert::Fatal(message) => return Err(io_error(message)),
+                },
                 22 => {
                     if self.post_handshake.len() + plaintext.len() > MAX_HANDSHAKE {
-                        return Err("TLS post-handshake message is too large".into());
+                        return Err(io_error("TLS post-handshake message is too large".into()));
                     }
                     self.post_handshake.extend_from_slice(&plaintext);
-                    self.process_post_handshake()?;
+                    self.process_post_handshake().map_err(io_error)?;
                 }
-                _ => return Err("Invalid TLS content type".into()),
+                _ => return Err(io_error("Invalid TLS content type".into())),
             }
         }
-        Err("Too many TLS messages without application data".into())
+        Err(io_error("Too many TLS messages without application data".into()))
+    }
+
+    /// A TLS 1.3 server that asked for a certificate and drops the connection
+    /// before sending anything has most likely refused the empty one, even
+    /// when a reset cost its alert.
+    fn explain(&self, error: io::Error) -> io::Error {
+        if self.certificate_requested
+            && !self.heard
+            && matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            )
+        {
+            return io::Error::new(
+                error.kind(),
+                format!(
+                    "{error}, after asking for a client certificate: the server may require one, which Mynou does not support"
+                ),
+            );
+        }
+        error
     }
 
     fn process_post_handshake(&mut self) -> Result<()> {
@@ -629,7 +767,7 @@ impl Read for TlsStream {
             self.closed = true;
             self.pending.clear();
             self.offset = 0;
-            return Err(io_error(error));
+            return Err(error);
         }
         let available = self.pending.len() - self.offset;
         let amount = destination.len().min(available);
@@ -667,31 +805,174 @@ fn io_error(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn load_roots() -> Result<Vec<u8>> {
-    let paths = match std::env::var_os("MYNOU_CA_FILE") {
-        Some(path) => vec![std::path::PathBuf::from(path)],
-        None => vec!["/etc/ssl/cert.pem".into()],
+/// How the client takes an alert from the server (RFC 8446 6, RFC 5246 7.2).
+#[derive(Debug, PartialEq)]
+enum Alert {
+    /// A warning that changes nothing.
+    Ignore,
+    /// close_notify: the server sends nothing more.
+    Close,
+    /// The error the alert reports, which ends the connection.
+    Fatal(String),
+}
+
+/// TLS 1.3 treats every alert as an error, except the closure alerts
+/// close_notify and user_canceled (RFC 8446 6.1), which close_notify follows.
+/// TLS 1.2 goes on after any warning (RFC 5246 7.2.2); the version is not yet
+/// known before the ServerHello, where only TLS 1.2 servers send warnings.
+fn alert(payload: &[u8], tls13: bool) -> Alert {
+    let &[level, description] = payload else {
+        return Alert::Fatal("Invalid TLS alert".into());
     };
-    for path in paths {
-        if let Ok(mut file) = File::open(path) {
-            let metadata = file
-                .metadata()
-                .map_err(|_| "Unable to read TLS trust anchors")?;
-            if !metadata.is_file() || metadata.len() > 4 * 1024 * 1024 {
-                return Err("TLS trust anchor file is invalid or too large".into());
-            }
-            let mut data = Vec::new();
-            Read::by_ref(&mut file)
-                .take(4 * 1024 * 1024 + 1)
-                .read_to_end(&mut data)
-                .map_err(|_| "Unable to read TLS trust anchors")?;
-            if data.is_empty() || data.len() > 4 * 1024 * 1024 {
-                return Err("TLS trust anchor file is empty or too large".into());
-            }
-            return Ok(data);
+    match description {
+        0 => Alert::Close,
+        90 if tls13 => Alert::Ignore,
+        _ if level == 1 && !tls13 => Alert::Ignore,
+        116 => Alert::Fatal(CERTIFICATE_REQUIRED.into()),
+        _ => Alert::Fatal(format!("TLS alert from server: {}", alert_name(description))),
+    }
+}
+
+/// An alert during the handshake: a TLS 1.2 warning is ignored. Anything
+/// else ends the handshake, user_canceled and close_notify included.
+fn handshake_alert(payload: &[u8], tls13: bool) -> Result<()> {
+    match (alert(payload, tls13), payload) {
+        (Alert::Ignore, [_, 90]) => Err(format!("TLS alert from server: {}", alert_name(90))),
+        (Alert::Ignore, _) => Ok(()),
+        (Alert::Close, _) => Err("Server closed the connection during the TLS handshake".into()),
+        (Alert::Fatal(message), _) => Err(message),
+    }
+}
+
+/// The name of an alert, as RFC 8446 6 and RFC 5246 7.2 spell it.
+fn alert_name(description: u8) -> String {
+    let name = match description {
+        0 => "close_notify",
+        10 => "unexpected_message",
+        20 => "bad_record_mac",
+        21 => "decryption_failed",
+        22 => "record_overflow",
+        30 => "decompression_failure",
+        40 => "handshake_failure",
+        41 => "no_certificate",
+        42 => "bad_certificate",
+        43 => "unsupported_certificate",
+        44 => "certificate_revoked",
+        45 => "certificate_expired",
+        46 => "certificate_unknown",
+        47 => "illegal_parameter",
+        48 => "unknown_ca",
+        49 => "access_denied",
+        50 => "decode_error",
+        51 => "decrypt_error",
+        60 => "export_restriction",
+        70 => "protocol_version",
+        71 => "insufficient_security",
+        80 => "internal_error",
+        86 => "inappropriate_fallback",
+        90 => "user_canceled",
+        100 => "no_renegotiation",
+        109 => "missing_extension",
+        110 => "unsupported_extension",
+        111 => "certificate_unobtainable",
+        112 => "unrecognized_name",
+        113 => "bad_certificate_status_response",
+        114 => "bad_certificate_hash_value",
+        115 => "unknown_psk_identity",
+        116 => "certificate_required",
+        120 => "no_application_protocol",
+        _ => return format!("unknown alert {description}"),
+    };
+    name.into()
+}
+
+/// The trust anchors: `MYNOU_CA_FILE`, or the system bundle.
+fn load_roots() -> Result<Arc<TrustAnchors>> {
+    let path = std::env::var_os("MYNOU_CA_FILE")
+        .map_or_else(|| PathBuf::from("/etc/ssl/cert.pem"), PathBuf::from);
+    ROOTS.load(&path)
+}
+
+static ROOTS: RootsCache = RootsCache::new();
+
+/// Parsed trust anchors, kept while their file stays the same: reading and
+/// parsing a bundle of up to 4 MiB for every connection would be wasted.
+struct RootsCache(Mutex<Option<CachedRoots>>);
+
+struct CachedRoots {
+    path: PathBuf,
+    stamp: Stamp,
+    anchors: Arc<TrustAnchors>,
+}
+
+/// What tells one version of a file from another: replacing the file changes
+/// its inode, and writing to it changes its change time.
+#[derive(Clone, Copy, PartialEq)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
         }
     }
-    Err("Missing TLS trust anchors: set MYNOU_CA_FILE to a PEM bundle".into())
+}
+
+impl RootsCache {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn load(&self, path: &Path) -> Result<Arc<TrustAnchors>> {
+        let mut cached = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = std::fs::metadata(path).ok().map(|m| Stamp::of(&m));
+        if let Some(entry) = cached.as_ref()
+            && entry.path == path
+            && Some(entry.stamp) == current
+        {
+            return Ok(entry.anchors.clone());
+        }
+        let (stamp, data) = read_roots(path)?;
+        let anchors = Arc::new(TrustAnchors::from_pem(&data)?);
+        *cached = Some(CachedRoots {
+            path: path.to_owned(),
+            stamp,
+            anchors: anchors.clone(),
+        });
+        Ok(anchors)
+    }
+}
+
+/// The bundle's bytes, with the stamp of the very file they were read from.
+fn read_roots(path: &Path) -> Result<(Stamp, Vec<u8>)> {
+    let mut file = File::open(path)
+        .map_err(|_| "Missing TLS trust anchors: set MYNOU_CA_FILE to a PEM bundle")?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "Unable to read TLS trust anchors")?;
+    if !metadata.is_file() || metadata.len() > 4 * 1024 * 1024 {
+        return Err("TLS trust anchor file is invalid or too large".into());
+    }
+    let mut data = Vec::new();
+    Read::by_ref(&mut file)
+        .take(4 * 1024 * 1024 + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| "Unable to read TLS trust anchors")?;
+    if data.is_empty() || data.len() > 4 * 1024 * 1024 {
+        return Err("TLS trust anchor file is empty or too large".into());
+    }
+    Ok((Stamp::of(&metadata), data))
 }
 
 fn expand_label(secret: &[u8], label: &str, context: &[u8], length: usize) -> Result<Vec<u8>> {
@@ -732,18 +1013,24 @@ fn extension(out: &mut Vec<u8>, kind: u16, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The ClientHello. After a HelloRetryRequest, the same one again with the
+/// server's cookie (RFC 8446 4.1.2).
 fn client_hello(
     hostname: &str,
     random: &[u8; 32],
     session: &[u8; 32],
     public: &[u8; 32],
+    alpn: Option<&[u8]>,
+    cookie: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let mut body = vec![3, 3];
     body.extend_from_slice(random);
     body.push(32);
     body.extend_from_slice(session);
-    body.extend_from_slice(&[0, 10, 0x13, 3]);
+    body.extend_from_slice(&[0, 12]);
     for suite in [
+        TLS13_CHACHA20,
+        TLS13_AES_128_GCM,
         ECDHE_ECDSA_CHACHA20,
         ECDHE_RSA_CHACHA20,
         ECDHE_ECDSA_AES_128_GCM,
@@ -765,8 +1052,8 @@ fn client_hello(
         extension(&mut extensions, 0, &name)?;
     }
     extension(&mut extensions, 43, &[4, 3, 4, 3, 3])?;
-    // A TLS 1.3 server without X25519 would ask to retry, which fails closed;
-    // P-256 serves TLS 1.2 servers without X25519.
+    // P-256 serves TLS 1.2 servers without X25519. Its arithmetic is not
+    // constant-time, so a TLS 1.3 server that asks for it is refused.
     extension(&mut extensions, 10, &[0, 4, 0, 29, 0, 23])?;
     // PKCS#1 v1.5 is for TLS 1.2 ServerKeyExchange only; TLS 1.3 refuses it.
     extension(
@@ -787,40 +1074,87 @@ fn client_hello(
     let mut share = vec![0, 36, 0, 29, 0, 32];
     share.extend_from_slice(public);
     extension(&mut extensions, 51, &share)?;
-    extension(&mut extensions, 16, b"\0\x09\x08http/1.1")?;
+    if let Some(protocol) = alpn {
+        extension(&mut extensions, 16, &alpn_list(protocol)?)?;
+    }
+    if let Some(cookie) = cookie {
+        let length = u16::try_from(cookie.len()).map_err(|_| "TLS cookie is too large")?;
+        let mut value = length.to_be_bytes().to_vec();
+        value.extend_from_slice(cookie);
+        extension(&mut extensions, 44, &value)?;
+    }
     body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
     body.extend_from_slice(&extensions);
     handshake_message(1, &body)
 }
 
+/// An ALPN extension body naming one protocol (RFC 7301 3.1). A server that
+/// selects it sends the same body back.
+fn alpn_list(protocol: &[u8]) -> Result<Vec<u8>> {
+    let length = u8::try_from(protocol.len())
+        .ok()
+        .filter(|length| *length > 0)
+        .ok_or("Invalid ALPN protocol name")?;
+    let mut list = (u16::from(length) + 1).to_be_bytes().to_vec();
+    list.push(length);
+    list.extend_from_slice(protocol);
+    Ok(list)
+}
+
 fn write_plain_record<W: Write>(stream: &mut W, kind: u8, data: &[u8]) -> Result<()> {
-    if data.len() > 16_384 {
-        return Err("Initial TLS record is too large".into());
-    }
-    let mut record = vec![kind, 3, 1];
-    record.extend_from_slice(&(data.len() as u16).to_be_bytes());
-    record.extend_from_slice(data);
+    let mut record = plain_record(kind, data)?;
+    // The first ClientHello may carry 3.1, for old servers (RFC 8446 5.1).
+    record[2] = 1;
     stream
         .write_all(&record)
         .map_err(|_| "Unable to write TLS handshake".into())
 }
 
+fn plain_record(kind: u8, data: &[u8]) -> Result<Vec<u8>> {
+    if data.len() > 16_384 {
+        return Err("Initial TLS record is too large".into());
+    }
+    let mut record = vec![kind, 3, 3];
+    record.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    record.extend_from_slice(data);
+    Ok(record)
+}
+
+/// A record during the handshake, or why none came.
 fn read_record<R: Read>(stream: &mut R) -> Result<([u8; 5], Vec<u8>)> {
+    next_record(stream).map_err(|error| {
+        if crate::net::timed_out(&error) {
+            "TLS handshake timed out or deadline exceeded".into()
+        } else if error.kind() == io::ErrorKind::UnexpectedEof {
+            "Server closed the connection during the TLS handshake".into()
+        } else {
+            error.to_string()
+        }
+    })
+}
+
+/// One record, or why none came. A transport error keeps its kind, so that a
+/// reader tells a deadline from a closed connection.
+fn next_record<R: Read>(stream: &mut R) -> io::Result<([u8; 5], Vec<u8>)> {
+    let closed = |error: io::Error, message: &str| match error.kind() {
+        io::ErrorKind::UnexpectedEof => io::Error::new(io::ErrorKind::UnexpectedEof, message),
+        _ => error,
+    };
     let mut header = [0; 5];
     stream
         .read_exact(&mut header)
-        .map_err(|_| "TLS record is missing, incomplete or deadline exceeded")?;
+        .map_err(|e| closed(e, "Server closed the TLS connection without close_notify"))?;
     if header[1] != 3 || !matches!(header[2], 1..=3) {
-        return Err("Invalid TLS record version".into());
+        return Err(io_error("Invalid TLS record version".into()));
     }
     let length = u16::from_be_bytes([header[3], header[4]]) as usize;
     if length == 0 || length > MAX_RECORD {
-        return Err("Invalid TLS record length".into());
+        return Err(io_error("Invalid TLS record length".into()));
     }
     let mut payload = vec![0; length];
     stream
         .read_exact(&mut payload)
-        .map_err(|_| "Incomplete TLS record or deadline exceeded")?;
+        .map_err(|e| closed(e, "Server closed the TLS connection inside a record"))?;
     Ok((header, payload))
 }
 
@@ -833,7 +1167,16 @@ fn read_server_hello<R: Read>(stream: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
         match header[0] {
             20 if data == [1] => continue,
             22 => {}
-            21 => return Err("Server rejected every TLS version and algorithm offered".into()),
+            21 => {
+                handshake_alert(&data, false).map_err(|error| match data.as_slice() {
+                    [2, description @ (40 | 70 | 71)] => format!(
+                        "Server rejected every TLS version and algorithm offered: {}",
+                        alert_name(*description)
+                    ),
+                    _ => error,
+                })?;
+                continue;
+            }
             _ => return Err("Unexpected initial TLS record".into()),
         }
         buffered.extend_from_slice(&data);
@@ -857,48 +1200,78 @@ fn read_server_hello<R: Read>(stream: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
     Err("Incomplete TLS ServerHello".into())
 }
 
-fn parse_server_hello(message: &[u8], session: &[u8; 32]) -> Result<ServerHello> {
+/// The random of a HelloRetryRequest (RFC 8446 4.1.3).
+const RETRY: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
+
+fn parse_server_hello(
+    message: &[u8],
+    session: &[u8; 32],
+    alpn: Option<&[u8]>,
+) -> Result<ServerHello> {
     let mut data = Decoder::new(message.get(4..).ok_or("Incomplete TLS ServerHello")?);
     if data.u16()? != 0x0303 {
         return Err("Invalid TLS ServerHello version".into());
     }
     let random = data.bytes(32)?;
     if !message_has_tls13(message) {
-        return parse_legacy_hello(random, data);
+        return parse_legacy_hello(random, data, alpn);
     }
-    const RETRY: [u8; 32] = [
-        0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8,
-        0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8,
-        0x33, 0x9c,
-    ];
-    if random == RETRY {
-        return Err("TLS HelloRetryRequest is unsupported; X25519 is required".into());
-    }
+    let retry = random == RETRY;
     let length = data.u8()? as usize;
     if data.bytes(length)? != session {
         return Err("Invalid TLS ServerHello session ID".into());
     }
-    if data.u16()? != 0x1303 || data.u8()? != 0 {
-        return Err("Server must select TLS_CHACHA20_POLY1305_SHA256".into());
+    let suite = data.u16()?;
+    if !matches!(suite, TLS13_CHACHA20 | TLS13_AES_128_GCM) || data.u8()? != 0 {
+        return Err("Server selected a TLS 1.3 suite that was not offered".into());
     }
     let length = data.u16()? as usize;
     let extensions = data.bytes(length)?;
     data.finish()?;
     let mut ext = Decoder::new(extensions);
+    let mut seen = Vec::new();
     let mut version = false;
     let mut public = None;
+    let mut cookie = None;
     while !ext.empty() {
         let kind = ext.u16()?;
         let length = ext.u16()? as usize;
         let value = ext.bytes(length)?;
+        if seen.contains(&kind) {
+            return Err("Duplicate TLS extension".into());
+        }
+        seen.push(kind);
         match kind {
-            43 if !version && value == [3, 4] => version = true,
-            51 if public.is_none() && value.len() == 36 && value[..4] == [0, 29, 0, 32] => {
+            43 if value == [3, 4] => version = true,
+            // X25519 is the only TLS 1.3 group, and its share was sent: a
+            // retry for any group fails (RFC 8446 4.1.4).
+            51 if retry => {
+                let reason = match value {
+                    [0, 23] => "TLS 1.3 server requires P-256, supported only for TLS 1.2",
+                    [0, 29] => "TLS HelloRetryRequest asks again for the X25519 share",
+                    _ => "TLS HelloRetryRequest selects a group that was not offered",
+                };
+                return Err(reason.into());
+            }
+            51 if value.len() == 36 && value[..4] == [0, 29, 0, 32] => {
                 public = Some(
                     value[4..]
                         .try_into()
                         .map_err(|_| "Invalid TLS X25519 key")?,
                 );
+            }
+            44 if retry => {
+                let mut field = Decoder::new(value);
+                let length = field.u16()? as usize;
+                let value = field.bytes(length)?;
+                field.finish()?;
+                if value.is_empty() {
+                    return Err("Invalid TLS cookie".into());
+                }
+                cookie = Some(value.to_vec());
             }
             _ => return Err("Invalid or unsupported TLS ServerHello extension".into()),
         }
@@ -906,8 +1279,14 @@ fn parse_server_hello(message: &[u8], session: &[u8; 32]) -> Result<ServerHello>
     if !version {
         return Err("TLS 1.3 selection is missing".into());
     }
+    if retry {
+        // A retry must change the ClientHello (RFC 8446 4.1.4).
+        return cookie
+            .map(|cookie| ServerHello::Retry { suite, cookie })
+            .ok_or("TLS HelloRetryRequest changes nothing".into());
+    }
     public
-        .map(ServerHello::Tls13)
+        .map(|share| ServerHello::Tls13 { suite, share })
         .ok_or("TLS X25519 key is missing".into())
 }
 
@@ -937,7 +1316,11 @@ fn message_has_tls13(message: &[u8]) -> bool {
 }
 
 /// A TLS 1.2 ServerHello, after its version and random.
-fn parse_legacy_hello(random: &[u8], mut data: Decoder) -> Result<ServerHello> {
+fn parse_legacy_hello(
+    random: &[u8],
+    mut data: Decoder,
+    alpn: Option<&[u8]>,
+) -> Result<ServerHello> {
     // RFC 8446 4.1.3: a server able to speak TLS 1.3 marks a downgrade here.
     if random[24..31] == *b"DOWNGRD" {
         return Err("TLS downgrade detected".into());
@@ -958,6 +1341,7 @@ fn parse_legacy_hello(random: &[u8], mut data: Decoder) -> Result<ServerHello> {
     let length = data.u16()? as usize;
     let extensions = data.bytes(length)?;
     data.finish()?;
+    let alpn = alpn.map(alpn_list).transpose()?;
     let mut ext = Decoder::new(extensions);
     let mut seen = Vec::new();
     let (mut extended, mut renegotiation, mut stapled) = (false, false, false);
@@ -980,7 +1364,7 @@ fn parse_legacy_hello(random: &[u8], mut data: Decoder) -> Result<ServerHello> {
                 }
                 formats.finish()?;
             }
-            16 if value == b"\0\x09\x08http/1.1" => {}
+            16 if alpn.as_deref() == Some(value) => {}
             23 if value.is_empty() => extended = true,
             0xff01 if value == [0] => renegotiation = true,
             _ => return Err("Invalid or unsupported TLS ServerHello extension".into()),
@@ -1000,7 +1384,7 @@ fn parse_legacy_hello(random: &[u8], mut data: Decoder) -> Result<ServerHello> {
 /// What a TLS 1.2 handshake starts from, after ClientHello and ServerHello.
 struct Legacy<'a> {
     hostname: &'a str,
-    roots: &'a [u8],
+    roots: &'a TrustAnchors,
     /// Handshake bytes that arrived with the ServerHello.
     buffered: Vec<u8>,
     transcript: Sha256,
@@ -1040,7 +1424,7 @@ fn legacy_handshake(
                         .duration_since(UNIX_EPOCH)
                         .map_err(|_| "Invalid system clock for TLS")?
                         .as_secs();
-                    leaf_key = Some(validate_chain(
+                    leaf_key = Some(validate_chain_with(
                         &chain,
                         session.roots,
                         session.hostname,
@@ -1080,7 +1464,7 @@ fn legacy_handshake(
                 }
                 buffered.extend_from_slice(&payload);
             }
-            21 => return Err("Server rejected the TLS handshake".into()),
+            21 => handshake_alert(&payload, false)?,
             _ => return Err("Unexpected TLS record during the handshake".into()),
         }
     }
@@ -1165,7 +1549,7 @@ fn legacy_handshake(
             .to_be_bytes(),
     );
     flight.extend_from_slice(&handshake);
-    flight.extend_from_slice(&[20, 3, 3, 0, 1, 1]);
+    flight.extend_from_slice(&CHANGE_CIPHER_SPEC);
     flight.extend_from_slice(&send.seal(22, &finished)?);
     stream
         .write_all(&flight)
@@ -1177,28 +1561,49 @@ fn legacy_handshake(
         12,
     );
     master.fill(0);
-    let (header, payload) = read_record(stream)?;
-    if header[0] == 21 {
-        if certificate_requested && matches!(payload.as_slice(), [2, 40 | 42 | 116]) {
-            return Err(CERTIFICATE_REQUIRED.into());
+    let mut change = None;
+    for _ in 0..16 {
+        let (header, payload) = read_record(stream)?;
+        if header[0] != 21 {
+            change = Some((header[0], payload));
+            break;
         }
-        return Err("Server rejected the TLS handshake".into());
+        legacy_alert(&payload, certificate_requested)?;
     }
-    if header[0] != 20 || payload != [1] {
+    if change != Some((20, vec![1])) {
         return Err("TLS ChangeCipherSpec expected".into());
     }
-    let message = read_legacy_finished(stream, &mut receive)?;
+    let message = read_legacy_finished(stream, &mut receive, certificate_requested)?;
     if !constant_time_eq(&expected, &message[4..]) {
         return Err("TLS Finished authentication failed".into());
     }
     Ok((send, receive))
 }
 
-fn read_legacy_finished(stream: &mut impl Read, receive: &mut LegacyKeys) -> Result<Vec<u8>> {
+/// An alert in reply to the client's flight. A server that asked for a
+/// certificate refuses the empty one with one of these (RFC 5246 7.4.6).
+fn legacy_alert(payload: &[u8], certificate_requested: bool) -> Result<()> {
+    if certificate_requested && matches!(payload, [2, 40 | 42 | 116]) {
+        return Err(CERTIFICATE_REQUIRED.into());
+    }
+    handshake_alert(payload, false)
+}
+
+/// The server's Finished. A server may send an alert in its place, under the
+/// new keys: that alert is the reason the handshake failed.
+fn read_legacy_finished(
+    stream: &mut impl Read,
+    receive: &mut LegacyKeys,
+    certificate_requested: bool,
+) -> Result<Vec<u8>> {
     let mut message = Vec::with_capacity(16);
-    while message.len() < 16 {
+    for _ in 0..64 {
         let (header, payload) = read_record(stream)?;
         let (kind, fragment) = receive.open(&header, &payload)?;
+        if kind == 21 {
+            legacy_alert(&fragment, certificate_requested)?;
+            continue;
+        }
         if kind != 22 || fragment.is_empty() || message.len() + fragment.len() > 16 {
             return Err("Invalid TLS Finished message".into());
         }
@@ -1206,8 +1611,11 @@ fn read_legacy_finished(stream: &mut impl Read, receive: &mut LegacyKeys) -> Res
         if message.len() >= 4 && message[..4] != [20, 0, 0, 12] {
             return Err("Invalid TLS Finished message".into());
         }
+        if message.len() == 16 {
+            return Ok(message);
+        }
     }
-    Ok(message)
+    Err("Incomplete TLS Finished message".into())
 }
 
 /// A TLS 1.2 Certificate message: certificates without per-entry extensions.
@@ -1344,11 +1752,14 @@ fn verify_key_exchange(key: &PublicKey, session: &Legacy, body: &[u8]) -> Result
     Ok(peer)
 }
 
-fn parse_encrypted_extensions(body: &[u8]) -> Result<()> {
+/// The server's extensions: ALPN only if the client offered it, with the
+/// protocol offered (RFC 7301 3.1).
+fn parse_encrypted_extensions(body: &[u8], alpn: Option<&[u8]>) -> Result<()> {
     let mut data = Decoder::new(body);
     let length = data.u16()? as usize;
     let extensions = data.bytes(length)?;
     data.finish()?;
+    let alpn = alpn.map(alpn_list).transpose()?;
     let mut data = Decoder::new(extensions);
     let mut seen = Vec::new();
     while !data.empty() {
@@ -1370,7 +1781,7 @@ fn parse_encrypted_extensions(body: &[u8]) -> Result<()> {
                 groups.bytes(size)?;
                 groups.finish()?;
             }
-            16 if value == b"\0\x09\x08http/1.1" => {}
+            16 if alpn.as_deref() == Some(value) => {}
             _ => return Err("Unsolicited or invalid TLS encrypted extension".into()),
         }
     }
@@ -1518,8 +1929,17 @@ pub(crate) fn fuzz(data: &[u8]) {
     let _ = read_record(&mut io::Cursor::new(data));
     let _ = read_server_hello(&mut io::Cursor::new(data));
     let _ = message_has_tls13(data);
-    let _ = parse_server_hello(data, &[7; 32]);
-    let _ = parse_encrypted_extensions(data);
+    for alpn in [None, Some(HTTP_1_1)] {
+        let _ = parse_server_hello(data, &[7; 32], alpn);
+        let _ = parse_encrypted_extensions(data, alpn);
+    }
+    // The same message as a HelloRetryRequest, which no mutation would find.
+    if data.len() >= 38 {
+        let mut retry = data.to_vec();
+        retry[6..38].copy_from_slice(&RETRY);
+        let _ = parse_server_hello(&retry, &[7; 32], None);
+    }
+    let _ = handshake_alert(data, false);
     let _ = parse_certificates(data);
     let _ = parse_legacy_certificates(data);
     let _ = parse_certificate_request(data);
@@ -1543,6 +1963,18 @@ pub(crate) mod tests {
         Application,
         HttpOk,
         HttpDowngrade,
+        /// An encrypted alert in place of the server's Certificate.
+        HandshakeAlert,
+        /// This alert after the client's data, then "pong" and close_notify.
+        Alert([u8; 2]),
+        /// ALPN in EncryptedExtensions, whatever the client offered.
+        Alpn,
+        /// After the HTTP request, no answer until the client leaves.
+        Silent,
+        /// After the HTTP request, TCP closes without close_notify.
+        Hangup,
+        /// After the HTTP request, close_notify.
+        CloseNotify,
     }
 
     /// Whether the synthetic server asks for a client certificate, and what
@@ -1554,20 +1986,66 @@ pub(crate) mod tests {
         Optional,
         /// The server then aborts with certificate_required.
         Required,
+        /// The server then reads the HTTP request and closes the connection
+        /// without an alert.
+        Dropped,
         /// Asked for after the server's Certificate, out of order.
         Misplaced,
         /// Asked for twice.
         Repeated,
     }
 
+    /// The synthetic server's HelloRetryRequest.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Retry {
+        None,
+        /// With a cookie, which the client echoes; the server goes on.
+        Cookie,
+        /// For this group.
+        Group(u16),
+        /// With a cookie, then a second one.
+        Twice,
+    }
+
+    /// How the synthetic TLS 1.3 server behaves.
+    #[derive(Clone, Copy)]
+    struct Peer {
+        fault: Fault,
+        certificate: ClientCertificate,
+        /// The ALPN protocol the client must offer, which the server selects.
+        /// None when the client must offer nothing.
+        alpn: Option<&'static [u8]>,
+        suite: u16,
+        retry: Retry,
+    }
+
+    impl Peer {
+        fn new(fault: Fault) -> Self {
+            Self {
+                fault,
+                certificate: ClientCertificate::NotRequested,
+                alpn: None,
+                suite: TLS13_CHACHA20,
+                retry: Retry::None,
+            }
+        }
+    }
+
     fn local_server(fault: Fault) -> (SocketAddr, JoinHandle<Result<()>>) {
-        local_server_with(fault, ClientCertificate::NotRequested)
+        local_peer(Peer::new(fault))
     }
 
     fn local_server_with(
         fault: Fault,
         certificate: ClientCertificate,
     ) -> (SocketAddr, JoinHandle<Result<()>>) {
+        local_peer(Peer {
+            certificate,
+            ..Peer::new(fault)
+        })
+    }
+
+    fn local_peer(peer: Peer) -> (SocketAddr, JoinHandle<Result<()>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let thread = thread::spawn(move || {
@@ -1578,93 +2056,191 @@ pub(crate) mod tests {
             stream
                 .set_write_timeout(Some(Duration::from_secs(10)))
                 .map_err(|e| e.to_string())?;
-            serve_fixture_inner(stream, fault, None, None, certificate)
+            serve_fixture_inner(stream, peer, None, None)
         });
         (address, thread)
     }
 
-    /// The original authenticated synthetic TLS server on any supplied stream.
+    /// The original authenticated synthetic TLS server on any supplied
+    /// stream, for an HTTPS client.
     pub(crate) fn serve_fixture<S: Read + Write>(
         mut stream: S,
         fault: Fault,
         http: Option<(&[u8], &[u8])>,
     ) -> Result<()> {
-        serve_fixture_inner(
-            &mut stream,
-            fault,
-            http,
-            None,
-            ClientCertificate::NotRequested,
-        )
+        let peer = Peer {
+            alpn: Some(HTTP_1_1),
+            ..Peer::new(fault)
+        };
+        serve_fixture_inner(&mut stream, peer, http, None)
     }
+
+    /// An HTTPS dialogue.
     pub(crate) fn serve_dialogue<S: Read + Write>(
-        stream: S,
+        mut stream: S,
         dialogue: &[(&[u8], &[u8])],
     ) -> Result<()> {
-        serve_dialogue_with(stream, dialogue, ClientCertificate::NotRequested)
+        let peer = Peer {
+            alpn: Some(HTTP_1_1),
+            ..Peer::new(Fault::HttpOk)
+        };
+        serve_fixture_inner(&mut stream, peer, None, Some(dialogue))
     }
-    pub(crate) fn serve_dialogue_with<S: Read + Write>(
+
+    /// An IRC dialogue, whose client must offer no ALPN.
+    pub(crate) fn serve_irc<S: Read + Write>(
         mut stream: S,
         dialogue: &[(&[u8], &[u8])],
         certificate: ClientCertificate,
     ) -> Result<()> {
-        serve_fixture_inner(
-            &mut stream,
-            Fault::HttpOk,
-            None,
-            Some(dialogue),
+        let peer = Peer {
             certificate,
-        )
+            ..Peer::new(Fault::HttpOk)
+        };
+        serve_fixture_inner(&mut stream, peer, None, Some(dialogue))
     }
-    fn serve_fixture_inner<S: Read + Write>(
-        mut stream: S,
-        fault: Fault,
-        http: Option<(&[u8], &[u8])>,
-        dialogue: Option<&[(&[u8], &[u8])]>,
-        certificate: ClientCertificate,
-    ) -> Result<()> {
-        let (header, client) = read_record(&mut stream)?;
+
+    /// What the synthetic server reads in a ClientHello.
+    struct Hello {
+        random: Vec<u8>,
+        session: Vec<u8>,
+        suites: Vec<u16>,
+        share: Option<[u8; 32]>,
+        alpn: Option<Vec<u8>>,
+        cookie: Option<Vec<u8>>,
+    }
+
+    fn parse_client_hello(header: &[u8; 5], client: &[u8]) -> Result<Hello> {
         if header[0] != 22 || client.first() != Some(&1) {
             return Err("ClientHello expected".into());
         }
         let mut data = Decoder::new(&client[4..]);
-        data.bytes(34)?;
+        data.bytes(2)?;
+        let random = data.bytes(32)?.to_vec();
         let length = data.u8()? as usize;
         let session = data.bytes(length)?.to_vec();
         let length = data.u16()? as usize;
-        data.bytes(length)?;
+        let mut list = Decoder::new(data.bytes(length)?);
+        let mut suites = Vec::new();
+        while !list.empty() {
+            suites.push(list.u16()?);
+        }
         let length = data.u8()? as usize;
         data.bytes(length)?;
         let length = data.u16()? as usize;
         let mut extensions = Decoder::new(data.bytes(length)?);
-        let mut peer = None;
+        let (mut share, mut alpn, mut cookie) = (None, None, None);
         while !extensions.empty() {
             let kind = extensions.u16()?;
             let length = extensions.u16()? as usize;
             let value = extensions.bytes(length)?;
-            if kind == 51 && value.len() == 38 {
-                peer = Some(value[6..].try_into().map_err(|_| "Invalid client key")?);
+            match kind {
+                51 if value.len() == 38 => {
+                    share = Some(value[6..].try_into().map_err(|_| "Invalid client key")?);
+                }
+                16 => alpn = Some(value.to_vec()),
+                44 => cookie = Some(value.to_vec()),
+                _ => {}
             }
         }
+        Ok(Hello {
+            random,
+            session,
+            suites,
+            share,
+            alpn,
+            cookie,
+        })
+    }
+
+    /// A ServerHello, or a HelloRetryRequest with its special random.
+    fn server_hello(
+        random: &[u8; 32],
+        session: &[u8],
+        suite: u16,
+        extensions: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut hello = vec![3, 3];
+        hello.extend_from_slice(random);
+        hello.push(session.len() as u8);
+        hello.extend_from_slice(session);
+        hello.extend_from_slice(&suite.to_be_bytes());
+        hello.push(0);
+        hello.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        hello.extend_from_slice(extensions);
+        handshake_message(2, &hello)
+    }
+
+    fn serve_fixture_inner<S: Read + Write>(
+        mut stream: S,
+        peer: Peer,
+        http: Option<(&[u8], &[u8])>,
+        dialogue: Option<&[(&[u8], &[u8])]>,
+    ) -> Result<()> {
+        let (fault, certificate) = (peer.fault, peer.certificate);
+        let (header, mut client) = read_record(&mut stream)?;
+        let mut hello = parse_client_hello(&header, &client)?;
+        if hello.session.len() != 32 {
+            return Err("A session ID is expected for middlebox compatibility".into());
+        }
+        let offered = peer.alpn.map(alpn_list).transpose()?;
+        if hello.alpn != offered {
+            return Err("Unexpected ALPN offer".into());
+        }
+        if !hello.suites.contains(&peer.suite) || hello.cookie.is_some() {
+            return Err("Unexpected ClientHello".into());
+        }
+        let mut transcript = Sha256::new();
+        if peer.retry != Retry::None {
+            let mut extensions = Vec::new();
+            extension(&mut extensions, 43, &[3, 4])?;
+            match peer.retry {
+                Retry::Group(group) => extension(&mut extensions, 51, &group.to_be_bytes())?,
+                _ => extension(&mut extensions, 44, &[0, 3, 1, 2, 3])?,
+            }
+            let retry = server_hello(&RETRY, &hello.session, peer.suite, &extensions)?;
+            stream
+                .write_all(&plain_record(22, &retry)?)
+                .map_err(|e| e.to_string())?;
+            // One dummy ChangeCipherSpec, then the same ClientHello with
+            // the cookie, in a record of version 3.3.
+            let (header, change) = read_record(&mut stream)?;
+            if header[0] != 20 || change != [1] {
+                return Err("ChangeCipherSpec expected before the second ClientHello".into());
+            }
+            let (header, second) = read_record(&mut stream)?;
+            let again = parse_client_hello(&header, &second)?;
+            if header[1..3] != [3, 3]
+                || again.random != hello.random
+                || again.session != hello.session
+                || again.suites != hello.suites
+                || again.share != hello.share
+                || again.alpn != hello.alpn
+                || again.cookie.as_deref() != Some(&[0, 3, 1, 2, 3][..])
+            {
+                return Err("The second ClientHello must only add the cookie".into());
+            }
+            transcript.update(&handshake_message(254, &sha256(&client))?);
+            transcript.update(&retry);
+            if peer.retry == Retry::Twice {
+                stream
+                    .write_all(&plain_record(22, &retry)?)
+                    .map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            (client, hello) = (second, again);
+        }
+        transcript.update(&client);
         let secret = [0x42; 32];
         let public = x25519_public_key(secret);
-        let shared = x25519(secret, peer.ok_or("Missing client key")?)?;
-        let mut hello = vec![3, 3];
-        hello.extend_from_slice(&[0x73; 32]);
-        hello.push(session.len() as u8);
-        hello.extend_from_slice(&session);
-        hello.extend_from_slice(&[0x13, 3, 0]);
+        let shared = x25519(secret, hello.share.ok_or("Missing client key")?)?;
         let mut ext = Vec::new();
         extension(&mut ext, 43, &[3, 4])?;
         let mut share = vec![0, 29, 0, 32];
         share.extend_from_slice(&public);
         extension(&mut ext, 51, &share)?;
-        hello.extend_from_slice(&(ext.len() as u16).to_be_bytes());
-        hello.extend_from_slice(&ext);
-        let hello = handshake_message(2, &hello)?;
+        let hello = server_hello(&[0x73; 32], &hello.session, peer.suite, &ext)?;
         write_plain_record(&mut stream, 22, &hello)?;
-        let mut transcript = Sha256::new();
-        transcript.update(&client);
         transcript.update(&hello);
         // TLS 1.3 without a PSK starts with the specified all-zero value,
         // not secret key material. Match the client key schedule explicitly.
@@ -1676,10 +2252,28 @@ pub(crate) mod tests {
             derive_secret(&handshake, "s hs traffic", &transcript.clone().finalize())?;
         let receive_secret =
             derive_secret(&handshake, "c hs traffic", &transcript.clone().finalize())?;
-        let mut send_hs = RecordKeys::new(send_secret)?;
-        let mut receive_hs = RecordKeys::new(receive_secret)?;
-        let ee = handshake_message(8, &[0, 0])?;
+        let mut send_hs = RecordKeys::new(peer.suite, send_secret)?;
+        let mut receive_hs = RecordKeys::new(peer.suite, receive_secret)?;
+        let selected = match fault {
+            Fault::Alpn => Some(alpn_list(HTTP_1_1)?),
+            _ => offered,
+        };
+        let mut extensions = Vec::new();
+        if let Some(list) = selected {
+            extension(&mut extensions, 16, &list)?;
+        }
+        let mut ee = (extensions.len() as u16).to_be_bytes().to_vec();
+        ee.extend_from_slice(&extensions);
+        let ee = handshake_message(8, &ee)?;
         transcript.update(&ee);
+        if matches!(fault, Fault::HandshakeAlert) {
+            for (kind, data) in [(22, &ee[..]), (21, &[2, 40][..])] {
+                stream
+                    .write_all(&send_hs.seal(kind, data)?)
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
         let mut flight = ee;
         // A request as servers send it: signature algorithms and an authority.
         let mut extensions = Vec::new();
@@ -1691,7 +2285,9 @@ pub(crate) mod tests {
         let request = handshake_message(13, &request)?;
         let (early, late) = match certificate {
             ClientCertificate::NotRequested => (0, 0),
-            ClientCertificate::Optional | ClientCertificate::Required => (1, 0),
+            ClientCertificate::Optional
+            | ClientCertificate::Required
+            | ClientCertificate::Dropped => (1, 0),
             ClientCertificate::Repeated => (2, 0),
             ClientCertificate::Misplaced => (0, 1),
         };
@@ -1755,6 +2351,14 @@ pub(crate) mod tests {
         } else {
             empty
         };
+        // Middlebox compatibility: one dummy ChangeCipherSpec before the
+        // client's second flight, which after a retry was its ClientHello.
+        if peer.retry == Retry::None {
+            let (header, change) = read_record(&mut stream)?;
+            if header[0] != 20 || change != [1] {
+                return Err("ChangeCipherSpec expected before the client's flight".into());
+            }
+        }
         let mut client_flight = Vec::new();
         while client_flight.len() < expected.len() + 36 {
             let (header, payload) = read_record(&mut stream)?;
@@ -1785,8 +2389,8 @@ pub(crate) mod tests {
         let master = hkdf_extract(&derived, &[0; 32]);
         let server_secret = derive_secret(&master, "s ap traffic", &server_finished)?;
         let client_secret = derive_secret(&master, "c ap traffic", &server_finished)?;
-        let mut send = RecordKeys::new(server_secret)?;
-        let mut receive = RecordKeys::new(client_secret)?;
+        let mut send = RecordKeys::new(peer.suite, server_secret)?;
+        let mut receive = RecordKeys::new(peer.suite, client_secret)?;
         if certificate == ClientCertificate::Required {
             // certificate_required under the application keys, as a TLS 1.3
             // server sends it once it has read the empty Certificate. Wait
@@ -1821,7 +2425,16 @@ pub(crate) mod tests {
             }
             return Ok(());
         }
-        if http.is_some() || matches!(fault, Fault::HttpOk | Fault::HttpDowngrade) {
+        if http.is_some()
+            || matches!(
+                fault,
+                Fault::HttpOk
+                    | Fault::HttpDowngrade
+                    | Fault::Silent
+                    | Fault::Hangup
+                    | Fault::CloseNotify
+            )
+        {
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
                 let (header, payload) = read_record(&mut stream)?;
@@ -1837,6 +2450,21 @@ pub(crate) mod tests {
                 }),
             ) {
                 return Err("Unexpected synthetic HTTPS target".into());
+            }
+            // A server that drops the connection once it has the request,
+            // so that the client is not writing into a closed connection.
+            if matches!(fault, Fault::Hangup) || certificate == ClientCertificate::Dropped {
+                return Ok(());
+            }
+            if matches!(fault, Fault::CloseNotify) {
+                stream
+                    .write_all(&send.seal(21, &[1, 0])?)
+                    .map_err(|e| e.to_string())?;
+            }
+            if matches!(fault, Fault::Silent | Fault::CloseNotify) {
+                let mut rest = [0; 512];
+                while matches!(stream.read(&mut rest), Ok(read) if read > 0) {}
+                return Ok(());
             }
             let response: &[u8] = if let Some((_, response)) = http {
                 response
@@ -1859,6 +2487,14 @@ pub(crate) mod tests {
             let mut record = send.seal(23, b"pong")?;
             record[5] ^= 1;
             stream.write_all(&record).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        if let Fault::Alert(alert) = fault {
+            for (kind, data) in [(21, &alert[..]), (23, &b"pong"[..]), (21, &[1, 0][..])] {
+                stream
+                    .write_all(&send.seal(kind, data)?)
+                    .map_err(|e| e.to_string())?;
+            }
             return Ok(());
         }
         let ticket = handshake_message(4, &[0, 0, 0, 60, 0, 0, 0, 1, 0, 0, 1, 9, 0, 0])?;
@@ -1891,10 +2527,13 @@ pub(crate) mod tests {
         stream
             .set_write_timeout(Some(Duration::from_secs(10)))
             .map_err(|e| e.to_string())?;
+        // Trust anchors that do not parse fail once connected, as a wrong
+        // root does, so that the synthetic server does not wait forever.
         TlsStream::connect_with_roots(
             DeadlineStream::new(stream, Instant::now() + Duration::from_secs(10)),
             hostname,
-            roots,
+            &TrustAnchors::from_pem(roots)?,
+            None,
         )
     }
 
@@ -1930,6 +2569,15 @@ pub(crate) mod tests {
     }
 
     fn connect_custom(address: SocketAddr, hostname: &str, roots: &[u8]) -> Result<TlsStream> {
+        connect_offering(address, hostname, roots, None)
+    }
+
+    fn connect_offering(
+        address: SocketAddr,
+        hostname: &str,
+        roots: &[u8],
+        alpn: Option<&[u8]>,
+    ) -> Result<TlsStream> {
         let stream = TcpStream::connect(address).map_err(|e| e.to_string())?;
         TlsStream::connect_with_roots(
             DeadlineStream::from_stream(
@@ -1937,7 +2585,8 @@ pub(crate) mod tests {
                 Instant::now() + Duration::from_secs(10),
             ),
             hostname,
-            roots,
+            &TrustAnchors::from_pem(roots)?,
+            alpn,
         )
     }
 
@@ -2018,6 +2667,7 @@ pub(crate) mod tests {
         }
         let silent = ClientCertificate::NotRequested;
         let optional = ClientCertificate::Optional;
+        let required = ClientCertificate::Required;
         for (fault, host, expected, certificate) in [
             (Fault::HttpOk, "localhost", None, silent),
             (
@@ -2030,17 +2680,57 @@ pub(crate) mod tests {
             // A server asking for an optional client certificate.
             (Fault::HttpOk, "localhost", None, optional),
             (Fault::HttpOk, "wrong.invalid", Some("hostname"), optional),
+            // A server that requires one: its alert reaches the caller, and
+            // a server that just drops the connection gets a hint.
+            (
+                Fault::HttpOk,
+                "localhost",
+                Some(CERTIFICATE_REQUIRED),
+                required,
+            ),
+            (
+                Fault::HttpOk,
+                "localhost",
+                Some("may require one"),
+                ClientCertificate::Dropped,
+            ),
+            // A deadline, a dropped connection and a clean close differ.
+            (
+                Fault::Silent,
+                "localhost",
+                Some("HTTP deadline exceeded while reading the response"),
+                silent,
+            ),
+            (
+                Fault::Hangup,
+                "localhost",
+                Some("HTTP response: Server closed the TLS connection without close_notify"),
+                silent,
+            ),
+            (
+                Fault::CloseNotify,
+                "localhost",
+                Some("Server closed the connection before the end of the HTTP response"),
+                silent,
+            ),
         ] {
-            let (address, server) = local_server_with(fault, certificate);
+            // The server checks that the client offers ALPN for HTTP/1.1.
+            let (address, server) = local_peer(Peer {
+                certificate,
+                alpn: Some(HTTP_1_1),
+                ..Peer::new(fault)
+            });
             let connector = Arc::new(Mapped {
                 address,
                 hosts: Mutex::new(Vec::new()),
             });
             let result = HttpClient::new()
+                .with_timeout(Duration::from_secs(5))
                 .with_connector(connector.clone())
                 .get(&format!("https://{host}/private"));
             if let Some(message) = expected {
-                assert!(result.unwrap_err().contains(message));
+                let error = result.unwrap_err();
+                assert!(error.contains(message), "{error}");
             } else {
                 assert_eq!(result.unwrap().body, b"pong");
             }
@@ -2140,6 +2830,383 @@ pub(crate) mod tests {
         }
     }
 
+    /// Writes "ping" and reads the server's answer to the end.
+    fn ping(stream: &mut TlsStream) -> io::Result<Vec<u8>> {
+        stream.write_all(b"ping")?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response)?;
+        Ok(response)
+    }
+
+    #[test]
+    fn alerts_are_named_and_warnings_ignored_only_where_tls_allows() {
+        assert_eq!(alert_name(40), "handshake_failure");
+        assert_eq!(alert_name(116), "certificate_required");
+        assert_eq!(alert_name(120), "no_application_protocol");
+        assert_eq!(alert_name(200), "unknown alert 200");
+        // TLS 1.3: only the closure alerts are not errors, whatever the level.
+        assert_eq!(alert(&[1, 0], true), Alert::Close);
+        assert_eq!(alert(&[1, 90], true), Alert::Ignore);
+        assert_eq!(
+            alert(&[1, 112], true),
+            Alert::Fatal("TLS alert from server: unrecognized_name".into())
+        );
+        assert_eq!(
+            alert(&[2, 116], true),
+            Alert::Fatal(CERTIFICATE_REQUIRED.into())
+        );
+        // TLS 1.2: any warning may be ignored.
+        assert_eq!(alert(&[1, 0], false), Alert::Close);
+        assert_eq!(alert(&[1, 112], false), Alert::Ignore);
+        assert_eq!(
+            alert(&[2, 20], false),
+            Alert::Fatal("TLS alert from server: bad_record_mac".into())
+        );
+        for invalid in [&[][..], &[2], &[2, 40, 0]] {
+            assert_eq!(
+                alert(invalid, false),
+                Alert::Fatal("Invalid TLS alert".into())
+            );
+        }
+        // A closure ends a handshake.
+        assert_eq!(handshake_alert(&[1, 112], false), Ok(()));
+        assert_eq!(
+            handshake_alert(&[1, 90], true).unwrap_err(),
+            "TLS alert from server: user_canceled"
+        );
+        assert_eq!(
+            handshake_alert(&[1, 0], false).unwrap_err(),
+            "Server closed the connection during the TLS handshake"
+        );
+        assert_eq!(
+            handshake_alert(&[2, 47], true).unwrap_err(),
+            "TLS alert from server: illegal_parameter"
+        );
+    }
+
+    #[test]
+    fn tls13_reports_alerts_by_name_and_ignores_user_canceled() {
+        // user_canceled, then close_notify (RFC 8446 6.1).
+        let (address, server) = local_server(Fault::Alert([1, 90]));
+        let mut stream = connect_local(address, "localhost", test_fixture::ROOT_PEM).unwrap();
+        assert_eq!(ping(&mut stream).unwrap(), b"pong");
+        server.join().unwrap().unwrap();
+        // Any other alert ends the connection, a warning included.
+        for (alert, expected) in [
+            ([2, 80], "TLS alert from server: internal_error"),
+            ([1, 112], "TLS alert from server: unrecognized_name"),
+            ([2, 116], CERTIFICATE_REQUIRED),
+        ] {
+            let (address, server) = local_server(Fault::Alert(alert));
+            let mut stream = connect_local(address, "localhost", test_fixture::ROOT_PEM).unwrap();
+            let error = ping(&mut stream).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), expected);
+            server.join().unwrap().unwrap();
+        }
+        // An alert in place of the server's Certificate.
+        let (address, server) = local_server(Fault::HandshakeAlert);
+        assert_eq!(
+            connect_local(address, "localhost", test_fixture::ROOT_PEM)
+                .err()
+                .as_deref(),
+            Some("TLS alert from server: handshake_failure")
+        );
+        server.join().unwrap().unwrap();
+    }
+
+    /// A server that answers the ClientHello with these records and closes.
+    fn answering_server(records: Vec<u8>) -> (SocketAddr, JoinHandle<Result<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let thread = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().map_err(|e| e.to_string())?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .map_err(|e| e.to_string())?;
+            read_record(&mut stream)?;
+            stream.write_all(&records).map_err(|e| e.to_string())
+        });
+        (address, thread)
+    }
+
+    #[test]
+    fn alerts_before_the_server_hello_are_named() {
+        for (records, expected) in [
+            (
+                &[21, 3, 3, 0, 2, 2, 40][..],
+                "Server rejected every TLS version and algorithm offered: handshake_failure",
+            ),
+            (
+                &[21, 3, 1, 0, 2, 2, 70][..],
+                "Server rejected every TLS version and algorithm offered: protocol_version",
+            ),
+            // A warning is skipped; the fatal alert after it is the reason.
+            (
+                &[21, 3, 3, 0, 2, 1, 112, 21, 3, 3, 0, 2, 2, 80][..],
+                "TLS alert from server: internal_error",
+            ),
+            (
+                &[21, 3, 3, 0, 2, 1, 0][..],
+                "Server closed the connection during the TLS handshake",
+            ),
+            (
+                &[][..],
+                "Server closed the connection during the TLS handshake",
+            ),
+        ] {
+            let (address, server) = answering_server(records.to_vec());
+            assert_eq!(
+                connect_local(address, "localhost", test_fixture::ROOT_PEM)
+                    .err()
+                    .as_deref(),
+                Some(expected)
+            );
+            server.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn handshake_deadlines_are_reported_as_such() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut rest = [0; 512];
+            while matches!(stream.read(&mut rest), Ok(read) if read > 0) {}
+        });
+        let stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let roots = TrustAnchors::from_pem(test_fixture::ROOT_PEM).unwrap();
+        assert_eq!(
+            TlsStream::connect_with_roots(
+                DeadlineStream::new(stream, Instant::now() + Duration::from_millis(200)),
+                "localhost",
+                &roots,
+                None,
+            )
+            .err()
+            .as_deref(),
+            Some("TLS handshake timed out or deadline exceeded")
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn timeouts_are_told_from_other_failures() {
+        use crate::net::timed_out;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let error = stream.read(&mut [0; 1]).unwrap_err();
+        assert!(timed_out(&error), "{error:?}");
+        assert!(timed_out(&io::Error::new(io::ErrorKind::TimedOut, "Network deadline exceeded")));
+        // A full tunnel queue also says WouldBlock, without a system error.
+        assert!(!timed_out(&io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Tunnel command queue is full",
+        )));
+        assert!(!timed_out(&io::Error::from(io::ErrorKind::UnexpectedEof)));
+        assert!(!timed_out(&io_error(CERTIFICATE_REQUIRED.into())));
+    }
+
+    #[test]
+    fn alpn_is_offered_only_when_asked_and_must_match_the_offer() {
+        let offer = |alpn: Option<&[u8]>| {
+            let hello = client_hello("a.test", &[1; 32], &[2; 32], &[3; 32], alpn, None).unwrap();
+            parse_client_hello(&[22, 3, 1, 0, 0], &hello).unwrap().alpn
+        };
+        assert_eq!(offer(None), None);
+        assert_eq!(offer(Some(HTTP_1_1)), Some(b"\0\x09\x08http/1.1".to_vec()));
+        let selection = |protocol: &[u8]| {
+            let mut extensions = Vec::new();
+            extension(&mut extensions, 16, &alpn_list(protocol).unwrap()).unwrap();
+            [&(extensions.len() as u16).to_be_bytes()[..], &extensions].concat()
+        };
+        parse_encrypted_extensions(&selection(HTTP_1_1), Some(HTTP_1_1)).unwrap();
+        // A server may ignore ALPN, but not select what was not offered.
+        parse_encrypted_extensions(&[0, 0], Some(HTTP_1_1)).unwrap();
+        assert!(parse_encrypted_extensions(&selection(b"h2"), Some(HTTP_1_1)).is_err());
+        assert!(parse_encrypted_extensions(&selection(HTTP_1_1), None).is_err());
+        // The synthetic server checks the offer, then selects it.
+        let (address, server) = local_peer(Peer {
+            alpn: Some(HTTP_1_1),
+            ..Peer::new(Fault::None)
+        });
+        let roots = test_fixture::ROOT_PEM;
+        let mut stream = connect_offering(address, "localhost", roots, Some(HTTP_1_1)).unwrap();
+        assert_eq!(ping(&mut stream).unwrap(), b"pong");
+        server.join().unwrap().unwrap();
+        // Without an offer, a selection is refused.
+        let (address, server) = local_server(Fault::Alpn);
+        assert_eq!(
+            connect_custom(address, "localhost", test_fixture::ROOT_PEM)
+                .err()
+                .as_deref(),
+            Some("Unsolicited or invalid TLS encrypted extension")
+        );
+        let _ = server.join().unwrap();
+    }
+
+    #[test]
+    fn tls13_carries_data_with_aes_128_gcm() {
+        let connects: [Connect; 2] = [connect_local, connect_custom];
+        for connect in connects {
+            let (address, server) = local_peer(Peer {
+                suite: TLS13_AES_128_GCM,
+                ..Peer::new(Fault::None)
+            });
+            let mut stream = connect(address, "localhost", test_fixture::ROOT_PEM).unwrap();
+            assert_eq!(ping(&mut stream).unwrap(), b"pong");
+            server.join().unwrap().unwrap();
+        }
+    }
+
+    /// The synthetic server also checks the middlebox compatibility mode: a
+    /// 32-byte session ID, then exactly one ChangeCipherSpec, before the
+    /// second ClientHello after a retry, or else before the client's flight.
+    #[test]
+    fn tls13_follows_a_cookie_retry_and_refuses_other_retries() {
+        for suite in [TLS13_CHACHA20, TLS13_AES_128_GCM] {
+            let (address, server) = local_peer(Peer {
+                suite,
+                retry: Retry::Cookie,
+                certificate: ClientCertificate::Optional,
+                ..Peer::new(Fault::None)
+            });
+            let mut stream = connect_custom(address, "localhost", test_fixture::ROOT_PEM).unwrap();
+            assert_eq!(ping(&mut stream).unwrap(), b"pong");
+            server.join().unwrap().unwrap();
+        }
+        for (retry, expected) in [
+            (
+                Retry::Group(23),
+                "TLS 1.3 server requires P-256, supported only for TLS 1.2",
+            ),
+            (
+                Retry::Group(29),
+                "TLS HelloRetryRequest asks again for the X25519 share",
+            ),
+            (
+                Retry::Group(24),
+                "TLS HelloRetryRequest selects a group that was not offered",
+            ),
+            (Retry::Twice, "TLS server sent a second HelloRetryRequest"),
+        ] {
+            let (address, server) = local_peer(Peer {
+                retry,
+                ..Peer::new(Fault::None)
+            });
+            assert_eq!(
+                connect_local(address, "localhost", test_fixture::ROOT_PEM)
+                    .err()
+                    .as_deref(),
+                Some(expected)
+            );
+            let _ = server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn hello_retry_requests_are_parsed_strictly() {
+        fn retry(suite: u16, extensions: &[(u16, &[u8])]) -> Vec<u8> {
+            let mut data = Vec::new();
+            for (kind, value) in extensions {
+                extension(&mut data, *kind, value).unwrap();
+            }
+            server_hello(&RETRY, &[7; 32], suite, &data).unwrap()
+        }
+        let version: (u16, &[u8]) = (43, &[3, 4]);
+        let parsed = parse_server_hello(
+            &retry(TLS13_AES_128_GCM, &[version, (44, &[0, 2, 9, 9])]),
+            &[7; 32],
+            None,
+        );
+        let Ok(ServerHello::Retry { suite, cookie }) = parsed else {
+            panic!("HelloRetryRequest expected");
+        };
+        assert_eq!((suite, cookie), (TLS13_AES_128_GCM, vec![9, 9]));
+        for (suite, extensions, expected) in [
+            (
+                TLS13_CHACHA20,
+                vec![version],
+                "TLS HelloRetryRequest changes nothing",
+            ),
+            (
+                TLS13_CHACHA20,
+                vec![version, (44, &[0, 0][..])],
+                "Invalid TLS cookie",
+            ),
+            (
+                TLS13_CHACHA20,
+                vec![version, (44, &[0, 1, 9][..]), (44, &[0, 1, 9][..])],
+                "Duplicate TLS extension",
+            ),
+            (
+                0x1302,
+                vec![version, (44, &[0, 1, 9][..])],
+                "Server selected a TLS 1.3 suite that was not offered",
+            ),
+        ] {
+            assert_eq!(
+                parse_server_hello(&retry(suite, &extensions), &[7; 32], None)
+                    .err()
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn trust_anchors_are_cached_until_their_file_changes() {
+        const OTHER: &[u8] = include_bytes!("pki/fixtures/ec384-root.pem");
+        let directory = crate::pack::tunnel_tests::Directory::new();
+        let path = directory.0.join("roots.pem");
+        let other = String::from_utf8(OTHER.to_vec()).unwrap();
+        let cache = RootsCache::new();
+        std::fs::write(&path, test_fixture::ROOT_PEM).unwrap();
+        let first = cache.load(&path).unwrap();
+        assert_eq!(first.len(), 1);
+        // The same file: its anchors are not read again.
+        assert!(Arc::ptr_eq(&first, &cache.load(&path).unwrap()));
+        // Written to, with another length.
+        let both = [test_fixture::ROOT_PEM, other.as_bytes()].concat();
+        std::fs::write(&path, &both).unwrap();
+        let second = cache.load(&path).unwrap();
+        assert_eq!(second.len(), 2);
+        assert!(Arc::ptr_eq(&second, &cache.load(&path).unwrap()));
+        // Written to, with the same length: the modification time tells.
+        let hidden = other.replace("BEGIN CERTIFICATE", "BEGIN CERTIFICATX");
+        let same = [test_fixture::ROOT_PEM, hidden.as_bytes()].concat();
+        assert_eq!(same.len(), both.len());
+        std::fs::write(&path, &same).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let third = cache.load(&path).unwrap();
+        assert_eq!(third.len(), 1);
+        // Replaced by another file, as a package update does.
+        let staged = directory.0.join("staged.pem");
+        std::fs::write(&staged, &both).unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+        let fourth = cache.load(&path).unwrap();
+        assert_eq!(fourth.len(), 2);
+        assert!(!Arc::ptr_eq(&second, &fourth));
+        // Another file is read on its own; a missing one fails.
+        let single = directory.0.join("single.pem");
+        std::fs::write(&single, other.as_bytes()).unwrap();
+        assert_eq!(cache.load(&single).unwrap().len(), 1);
+        std::fs::remove_file(&path).unwrap();
+        assert!(cache.load(&path).is_err());
+    }
+
     #[test]
     fn certificate_requests_are_framed_strictly_and_answered_empty() {
         let mut extensions = Vec::new();
@@ -2225,48 +3292,112 @@ pub(crate) mod tests {
 
     #[test]
     fn authenticated_record_round_trip_and_tamper() {
-        let mut send = RecordKeys::new([7; 32]).unwrap();
-        let mut receive = RecordKeys::new([7; 32]).unwrap();
-        for data in [&b"hello"[..], &b"second"[..]] {
-            let record = send.seal(23, data).unwrap();
-            let header = record[..5].try_into().unwrap();
-            let (kind, plaintext) = receive.open(&header, &record[5..]).unwrap();
-            assert_eq!(kind, 23);
-            assert_eq!(plaintext, data);
+        for suite in [TLS13_CHACHA20, TLS13_AES_128_GCM] {
+            let mut send = RecordKeys::new(suite, [7; 32]).unwrap();
+            let mut receive = RecordKeys::new(suite, [7; 32]).unwrap();
+            for data in [&b"hello"[..], &b"second"[..]] {
+                let record = send.seal(23, data).unwrap();
+                let header = record[..5].try_into().unwrap();
+                let (kind, plaintext) = receive.open(&header, &record[5..]).unwrap();
+                assert_eq!(kind, 23);
+                assert_eq!(plaintext, data);
+            }
+            let mut corrupt = send.seal(23, b"changed").unwrap();
+            corrupt[5] ^= 1;
+            assert!(
+                receive
+                    .open(&corrupt[..5].try_into().unwrap(), &corrupt[5..])
+                    .is_err()
+            );
         }
-        let mut corrupt = send.seal(23, b"changed").unwrap();
-        corrupt[5] ^= 1;
-        assert!(
-            receive
-                .open(&corrupt[..5].try_into().unwrap(), &corrupt[5..])
-                .is_err()
-        );
     }
 
     #[test]
     fn record_replay_and_key_update() {
-        let mut send = RecordKeys::new([3; 32]).unwrap();
-        let mut receive = RecordKeys::new([3; 32]).unwrap();
-        let record = send.seal(23, b"first").unwrap();
-        let header = record[..5].try_into().unwrap();
-        receive.open(&header, &record[5..]).unwrap();
-        assert!(receive.open(&header, &record[5..]).is_err());
-        send.update().unwrap();
-        receive.update().unwrap();
-        let record = send.seal(23, b"new key").unwrap();
+        for suite in [TLS13_CHACHA20, TLS13_AES_128_GCM] {
+            let mut send = RecordKeys::new(suite, [3; 32]).unwrap();
+            let mut receive = RecordKeys::new(suite, [3; 32]).unwrap();
+            let record = send.seal(23, b"first").unwrap();
+            let header = record[..5].try_into().unwrap();
+            receive.open(&header, &record[5..]).unwrap();
+            assert!(receive.open(&header, &record[5..]).is_err());
+            send.update().unwrap();
+            receive.update().unwrap();
+            let record = send.seal(23, b"new key").unwrap();
+            assert_eq!(
+                receive
+                    .open(&record[..5].try_into().unwrap(), &record[5..])
+                    .unwrap()
+                    .1,
+                b"new key"
+            );
+        }
+    }
+
+    /// TLS_AES_128_GCM_SHA256 records against the traces of RFC 8448
+    /// section 3: keys from a traffic secret, then the application data
+    /// that each side sends, the 50 bytes 0 to 49.
+    #[test]
+    fn tls13_aes_128_gcm_records_match_rfc_8448() {
+        fn bytes(hex: &str) -> Vec<u8> {
+            hex.as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect()
+        }
+        fn secret(hex: &str) -> [u8; 32] {
+            bytes(hex).try_into().unwrap()
+        }
+        let server_handshake = RecordKeys::new(
+            TLS13_AES_128_GCM,
+            secret("b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38"),
+        )
+        .unwrap();
         assert_eq!(
-            receive
-                .open(&record[..5].try_into().unwrap(), &record[5..])
-                .unwrap()
-                .1,
-            b"new key"
+            server_handshake.iv.to_vec(),
+            bytes("5d313eb2671276ee13000b30")
         );
+        let payload: Vec<u8> = (0..50).collect();
+        for (traffic, sequence, record) in [
+            (
+                "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5",
+                0,
+                concat!(
+                    "1703030043a23f7054b62c94d0affafe8228ba55cbefacea42f914aa66bcab3f",
+                    "2b9819a8a5b46b395bd54a9a20441e2b62974e1f5a6292a2977014bd1e3deae6",
+                    "3aeebb21694915e4"
+                ),
+            ),
+            (
+                "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643",
+                1,
+                concat!(
+                    "17030300432e937e11ef4ac740e538ad36005fc4a46932fc3225d05f82aa1b36",
+                    "e30efaf97d90e6dffc602dcb501a59a8fcc49c4bf2e5f0a21c0047c2abf33254",
+                    "0dd032e167c2955d"
+                ),
+            ),
+        ] {
+            let mut send = RecordKeys::new(TLS13_AES_128_GCM, secret(traffic)).unwrap();
+            let mut receive = RecordKeys::new(TLS13_AES_128_GCM, secret(traffic)).unwrap();
+            send.sequence = sequence;
+            receive.sequence = sequence;
+            let record = bytes(record);
+            assert_eq!(send.seal(23, &payload).unwrap(), record);
+            let header = record[..5].try_into().unwrap();
+            assert_eq!(
+                receive.open(&header, &record[5..]).unwrap(),
+                (23, payload.clone())
+            );
+        }
     }
 
     #[test]
     fn malformed_tls_messages_are_bounded() {
-        assert!(parse_server_hello(&[2, 0, 0, 0], &[0; 32]).is_err());
-        assert!(parse_encrypted_extensions(&[0, 5, 0, 16, 0, 0, 0]).is_err());
+        assert!(parse_server_hello(&[2, 0, 0, 0], &[0; 32], None).is_err());
+        assert!(parse_encrypted_extensions(&[0, 5, 0, 16, 0, 0, 0], None).is_err());
         assert!(parse_certificates(&[0, 0, 0, 0]).is_err());
         assert!(validate_ticket(&[0; 8]).is_err());
         assert!(handshake_message(1, &vec![0; MAX_HANDSHAKE + 1]).is_err());
@@ -2312,6 +3443,13 @@ pub(crate) mod tests {
         RequestCertificate,
         /// Asks for a client certificate, then rejects the empty answer.
         RequireCertificate,
+        /// Warnings before the ServerHello and before the data, which TLS 1.2
+        /// lets the client ignore.
+        WarningAlerts,
+        /// An encrypted alert in place of the server's Finished.
+        AlertForFinished,
+        /// Selects HTTP/1.1 through ALPN, whatever the client offered.
+        Alpn,
     }
 
     #[test]
@@ -2331,7 +3469,7 @@ pub(crate) mod tests {
                     records.extend(send.seal(22, fragment).unwrap());
                 }
                 assert_eq!(
-                    read_legacy_finished(&mut records.as_slice(), &mut receive).unwrap(),
+                    read_legacy_finished(&mut records.as_slice(), &mut receive, false).unwrap(),
                     finished
                 );
             }
@@ -2344,7 +3482,33 @@ pub(crate) mod tests {
                 let mut send = LegacyKeys::new(suite, &vec![7; key], &vec![8; iv]).unwrap();
                 let mut receive = LegacyKeys::new(suite, &vec![7; key], &vec![8; iv]).unwrap();
                 let records = send.seal(kind, &message).unwrap();
-                assert!(read_legacy_finished(&mut records.as_slice(), &mut receive).is_err());
+                assert!(
+                    read_legacy_finished(&mut records.as_slice(), &mut receive, false).is_err()
+                );
+            }
+            // A warning before the Finished is ignored; an alert in its
+            // place is reported by name, or as the refusal of the empty
+            // certificate when one was asked for.
+            for (alert, requested, expected) in [
+                ([1, 112], false, None),
+                (
+                    [2, 80],
+                    false,
+                    Some("TLS alert from server: internal_error"),
+                ),
+                ([2, 40], true, Some(CERTIFICATE_REQUIRED)),
+                (
+                    [2, 40],
+                    false,
+                    Some("TLS alert from server: handshake_failure"),
+                ),
+            ] {
+                let mut send = LegacyKeys::new(suite, &vec![7; key], &vec![8; iv]).unwrap();
+                let mut receive = LegacyKeys::new(suite, &vec![7; key], &vec![8; iv]).unwrap();
+                let mut records = send.seal(21, &alert).unwrap();
+                records.extend(send.seal(22, &finished).unwrap());
+                let result = read_legacy_finished(&mut records.as_slice(), &mut receive, requested);
+                assert_eq!(result.err().as_deref(), expected);
             }
         }
     }
@@ -2384,9 +3548,10 @@ pub(crate) mod tests {
                 ),
             ),
         ];
+        let anchors = TrustAnchors::from_pem(test_fixture::ROOT_PEM).unwrap();
         let mut session = Legacy {
             hostname: "localhost",
-            roots: &[],
+            roots: &anchors,
             buffered: Vec::new(),
             transcript: Sha256::new(),
             client_random: [1; 32],
@@ -2425,6 +3590,12 @@ pub(crate) mod tests {
     fn serve_legacy(mut stream: TcpStream, fault: Legacy12) -> Result<()> {
         let (_, client) = read_record(&mut stream)?;
         let client_random: [u8; 32] = client[6..38].try_into().map_err(|_| "Short hello")?;
+        if fault == Legacy12::WarningAlerts {
+            // unrecognized_name, as some servers warn about the SNI name.
+            stream
+                .write_all(&[21, 3, 3, 0, 2, 1, 112])
+                .map_err(|e| e.to_string())?;
+        }
         let mut server_random = [0x5a; 32];
         if fault == Legacy12::Downgrade {
             server_random[24..].copy_from_slice(b"DOWNGRD\x01");
@@ -2446,6 +3617,9 @@ pub(crate) mod tests {
         }
         if extended {
             extension(&mut ext, 23, &[])?;
+        }
+        if fault == Legacy12::Alpn {
+            extension(&mut ext, 16, &alpn_list(HTTP_1_1)?)?;
         }
         hello.extend_from_slice(&(ext.len() as u16).to_be_bytes());
         hello.extend_from_slice(&ext);
@@ -2567,6 +3741,19 @@ pub(crate) mod tests {
             while matches!(stream.read(&mut rest), Ok(read) if read > 0) {}
             return Ok(());
         }
+        if fault == Legacy12::AlertForFinished {
+            // decrypt_error under the new keys, as a server that could not
+            // check the client's Finished sends it.
+            stream
+                .write_all(&[20, 3, 3, 0, 1, 1])
+                .map_err(|e| e.to_string())?;
+            stream
+                .write_all(&send.seal(21, &[2, 51])?)
+                .map_err(|e| e.to_string())?;
+            let mut rest = [0; 512];
+            while matches!(stream.read(&mut rest), Ok(read) if read > 0) {}
+            return Ok(());
+        }
         transcript.update(&finished);
         let mut verify = prf(
             &master,
@@ -2607,6 +3794,11 @@ pub(crate) mod tests {
         stream
             .write_all(&send.seal(22, &[0, 0, 0, 0])?)
             .map_err(|e| e.to_string())?;
+        if fault == Legacy12::WarningAlerts {
+            stream
+                .write_all(&send.seal(21, &[1, 100])?)
+                .map_err(|e| e.to_string())?;
+        }
         stream
             .write_all(&send.seal(23, b"pong")?)
             .map_err(|e| e.to_string())?;
@@ -2679,6 +3871,7 @@ pub(crate) mod tests {
         let exchange = handshake_message(12, &parameters).unwrap();
         let done = handshake_message(14, &[]).unwrap();
         let request = handshake_message(13, &[1, 1, 0, 2, 8, 4, 0, 0]).unwrap();
+        let anchors = TrustAnchors::from_pem(test_fixture::ROOT_PEM).unwrap();
         for (buffered, expected) in [
             (
                 [certificate.clone(), exchange.clone(), vec![14, 0, 2, 0]].concat(),
@@ -2730,7 +3923,7 @@ pub(crate) mod tests {
             );
             let session = Legacy {
                 hostname: "localhost",
-                roots: test_fixture::ROOT_PEM,
+                roots: &anchors,
                 buffered,
                 transcript: Sha256::new(),
                 client_random: [1; 32],
@@ -2816,6 +4009,40 @@ pub(crate) mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(5));
         server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn tls12_ignores_warnings_and_reports_an_alert_in_place_of_finished() {
+        let (address, server) = legacy_server(Legacy12::WarningAlerts);
+        let mut stream = connect_custom(address, "localhost", test_fixture::ROOT_PEM).unwrap();
+        assert!(matches!(stream.send, Protection::Tls12(_)));
+        assert_eq!(ping(&mut stream).unwrap(), b"pong");
+        server.join().unwrap().unwrap();
+        let (address, server) = legacy_server(Legacy12::AlertForFinished);
+        assert_eq!(
+            connect_custom(address, "localhost", test_fixture::ROOT_PEM)
+                .err()
+                .as_deref(),
+            Some("TLS alert from server: decrypt_error")
+        );
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn tls12_accepts_only_the_alpn_protocol_offered() {
+        let (address, server) = legacy_server(Legacy12::Alpn);
+        let roots = test_fixture::ROOT_PEM;
+        let mut stream = connect_offering(address, "localhost", roots, Some(HTTP_1_1)).unwrap();
+        assert_eq!(ping(&mut stream).unwrap(), b"pong");
+        server.join().unwrap().unwrap();
+        let (address, server) = legacy_server(Legacy12::Alpn);
+        assert_eq!(
+            connect_custom(address, "localhost", test_fixture::ROOT_PEM)
+                .err()
+                .as_deref(),
+            Some("Invalid or unsupported TLS ServerHello extension")
+        );
+        let _ = server.join().unwrap();
     }
 
     #[test]

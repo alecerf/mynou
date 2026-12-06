@@ -577,11 +577,50 @@ fn validate_ca(certificate: &Certificate, subordinate_cas: usize, now: u64) -> R
     Ok(())
 }
 
+/// Trust anchors parsed from a PEM bundle, so that many connections can share
+/// one parse. Certificates that do not parse are left out, as before.
+#[derive(Debug)]
+pub struct TrustAnchors(Vec<Certificate>);
+
+impl TrustAnchors {
+    pub fn from_pem(bytes: &[u8]) -> Result<Self> {
+        Ok(Self(
+            certificates_from_pem(bytes)?
+                .iter()
+                .filter_map(|der| parse_anchor(der).ok())
+                .collect(),
+        ))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// Validate an ordered TLS certificate chain against explicit PEM trust roots.
 /// No certificate is trusted merely because it is supplied by the peer.
 pub fn validate_chain(
     chain_der: &[Vec<u8>],
     roots_pem: &[u8],
+    hostname: &str,
+    now: u64,
+) -> Result<PublicKey> {
+    validate_chain_with(
+        chain_der,
+        &TrustAnchors::from_pem(roots_pem)?,
+        hostname,
+        now,
+    )
+}
+
+/// [`validate_chain`] with trust anchors parsed beforehand.
+pub fn validate_chain_with(
+    chain_der: &[Vec<u8>],
+    roots: &TrustAnchors,
     hostname: &str,
     now: u64,
 ) -> Result<PublicKey> {
@@ -602,10 +641,6 @@ pub fn validate_chain(
     if !matches_hostname(leaf, hostname)? {
         return Err("TLS: certificate does not match the server hostname".into());
     }
-    let roots: Vec<Certificate> = certificates_from_pem(roots_pem)?
-        .iter()
-        .filter_map(|der| parse_anchor(der).ok())
-        .collect();
     // The shortest trusted path wins: certificates the peer sends beyond it,
     // such as a root cross-signed by an older authority, are never needed and
     // never trusted. Only the exact bytes of a stored root end a path at itself.
@@ -619,7 +654,7 @@ pub fn validate_chain(
             verify_signature(&chain[end - 1], &issuer.public_key)?;
         }
         let last = &chain[end];
-        for root in &roots {
+        for root in &roots.0 {
             if end > 0 && root.encoded == last.encoded {
                 validate_ca(root, end - 1, now)?;
                 if root.issuer == root.subject && root.algorithm != SignatureAlgorithm::Unsupported
