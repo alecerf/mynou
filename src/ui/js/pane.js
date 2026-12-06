@@ -2,6 +2,7 @@ import { formatBytes, relativeTime, dateTime, label, fractionOf } from './format
 import { $, h, icon } from './dom.js';
 import { act, copyText, toast } from './components.js';
 import { link } from './link.js';
+import { itemsOf } from './store.js';
 
 // The details pane under the transfer table: one transfer at a time, read
 // from its own topic every second while it is open, in four tabs.
@@ -35,6 +36,9 @@ function table(caption, headings, rows, empty) {
     h('thead', {}, h('tr', {}, headings.map(([text, className]) => h('th', { scope: 'col', class: className }, text)))),
     h('tbody', {}, rows)));
 }
+/** Which identity a transfer shows its trackers and peers: never what it sends. */
+const identityOf = (identity) => (identity === undefined ? null : identity
+  ? `Entry ${Number(identity.index) + 1} of Settings, Downloads: ${itemsOf(identity.trackers).join(', ')}` : 'Mynou’s own');
 /** Facts as a grid, each label above its value; empty values are left out. */
 const facts = (pairs) => h('dl', { class: 'fact-grid tx-facts' },
   pairs.filter(([, value]) => value !== null && value !== undefined && value !== '')
@@ -68,6 +72,7 @@ function general(t, row) {
     ['Pieces', Number(t.piece_count) ? `${t.piece_count} × ${formatBytes(Number(t.piece_bytes))}` : 'Waiting for the metadata'],
     ['Finds peers through', t.private ? 'Trackers only: private torrent' : ['Trackers', t.dht && 'DHT', t.pex && 'peer exchange'].filter(Boolean).join(', ')],
     ['Speed limits', limits || 'None'],
+    ['Client identity', identityOf(t.client_identity)],
     ['Priority', Number(t.priority) ? String(t.priority) : null],
     ['Seed only', row?.seed_only ? 'Yes: it checks and shares files already here' : null],
     ['Info hash', (Array.isArray(t.info_hashes) ? t.info_hashes : [t.id]).join('\n')],
