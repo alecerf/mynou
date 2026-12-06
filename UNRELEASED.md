@@ -1,3 +1,7 @@
 ## Fixed: A feed poll that finds its source busy no longer counts as a failure
 
 When a watched feed was due while its source was busy with another request, such as a search, Mynou skipped the poll but counted it as a failure. The log repeated "Feed <name>: poll failed (busy), N in a row", and the next real failure waited longer because of those rounds. A busy round is now only skipped and tried again soon. It adds no failure and no backoff, and no longer logs a warning.
+
+## Added: Find damaged files in the library and replace them
+
+**Library → Damaged files** checks every video file of the library, or one series, for damage: blocks that read as zero bytes, or a container that cannot be read. It reads a few blocks of each file, one file at a time and read-only, leaves the disk to imports and seeding between files, and can be cancelled and resumed. Each damaged file can then be replaced, alone, by season, or all at once from the list, as can any film or episode from its page: Mynou downloads a new copy at the same quality or better, under the quality profile and the exclusions, and the old file is swapped out only once the new one is complete, checked and imported. A failed or cancelled replacement leaves the old file as it was. Adoption now refuses a damaged file with the action `damaged`. Use `GET /api/library/check`, `POST /api/library/check/control`, `GET /api/library/replace` and `POST /api/library/replace/control` to do the same through the API.
