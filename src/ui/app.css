@@ -649,7 +649,7 @@
   .setting-intro .hint { margin-top: 0.6rem; font-size: 0.9375rem; color: var(--muted); max-width: 44rem; }
   .setting-list { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
   .setting-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 17rem); gap: 0.5rem 1.5rem; align-items: center; padding: 1.4rem 1.5rem; }
-  .setting-list > * + *, #settings-indexers > * + * { border-block-start: 1px solid var(--line); }
+  .setting-list > * + *, :is(#settings-indexers, #settings-identities) > * + * { border-block-start: 1px solid var(--line); }
   .setting-row[hidden] { display: none; }
   .setting-row.toggle { grid-template-columns: minmax(0, 1fr) auto; }
   .setting-label label, .setting-label > span { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; font-size: 0.875rem; font-weight: 500; color: var(--text); }
@@ -692,6 +692,11 @@
   .indexer-rules-grid .toggle-field .switch { grid-row: 1 / span 2; }
   .indexer-rules-grid .toggle-field .hint { grid-column: 2; margin: 0; }
   #settings-indexers:empty::before { content: "No indexer yet."; display: block; padding: 0.9rem 1rem; color: var(--subtle); font-size: 0.875rem; }
+  .identity { grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+  .identity-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: 0.6rem; }
+  .identity-grid .field { display: grid; gap: 0.3rem; font-size: 0.8125rem; color: var(--muted); }
+  .identity-grid .field:first-child { grid-column: 1 / -1; }
+  #settings-identities:empty::before { content: "None: every tracker sees Mynou’s own identity."; display: block; padding: 0.9rem 1rem; color: var(--subtle); font-size: 0.875rem; }
   .setting-add {
     display: flex; align-items: center; gap: 0.5rem; width: 100%; min-height: 0; padding: 1.1rem 1.5rem;
     border: 0; border-radius: 0; background: none; color: var(--accent); font-size: 0.875rem; font-weight: 550; text-align: start;
@@ -1825,6 +1830,7 @@
   .setting-row:not(.wide, .toggle) > .field-problem { grid-column: 2; }
   .switch { box-shadow: inset 0 1px 2px light-dark(#2a10141f, #00000059); }
   #settings-indexers:empty::before { content: "No indexer yet. Add the one you use, and Mynou starts finding releases."; padding: 2rem 1.5rem; text-align: center; color: var(--muted); }
+  #settings-identities:empty::before { padding: 1.5rem; text-align: center; color: var(--muted); }
   .setting-add { justify-content: center; border-block-start: 1px solid var(--line); }
 
   /* Search results: every page at once, each group saying where it lives. */
