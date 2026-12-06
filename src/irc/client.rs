@@ -648,7 +648,8 @@ fn connected(engine: &Arc<Engine>, source: &Source, attempt: &mut Attempt) -> Re
     let stream = DeadlineStream::from_stream(Box::new(wire.clone()), deadline);
     let opened = Instant::now();
     let mut stream = if tls {
-        match crate::tls::TlsStream::connect_stream(stream, &url.host) {
+        // IRC has no ALPN name: an ALPN offer could route it to a web server.
+        match crate::tls::TlsStream::connect_stream(stream, &url.host, None) {
             Ok(stream) => Stream::Tls(Box::new(stream)),
             Err(error) => {
                 let failure = Failure {

@@ -419,7 +419,9 @@ impl HttpClient {
         }
         let mut transport = if url.scheme == "https" {
             Transport::Tls(Box::new(crate::tls::TlsStream::connect_stream(
-                stream, &url.host,
+                stream,
+                &url.host,
+                Some(crate::tls::HTTP_1_1),
             )?))
         } else {
             Transport::Tcp(stream)
@@ -741,14 +743,35 @@ fn validate_header(name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether a read failed for lack of time: a deadline, or a socket timeout,
+/// which macOS reports as WouldBlock. A WouldBlock that does not come from
+/// the system, such as a full tunnel queue, is not a timeout.
+pub(crate) fn timed_out(error: &std::io::Error) -> bool {
+    match error.kind() {
+        std::io::ErrorKind::TimedOut => true,
+        std::io::ErrorKind::WouldBlock => error.raw_os_error().is_some(),
+        _ => false,
+    }
+}
+
 fn read_line<R: BufRead>(reader: &mut R, budget: &mut usize) -> Result<String> {
     let limit = MAX_LINE.min(*budget);
     let mut line = Vec::new();
+    // A TLS failure, such as a server's alert, keeps its own message.
     let read = reader
         .take((limit + 1) as u64)
         .read_until(b'\n', &mut line)
-        .map_err(|_| "Unable to read HTTP response or deadline exceeded")?;
-    if read == 0 || read > limit || !line.ends_with(b"\r\n") {
+        .map_err(|error| {
+            if timed_out(&error) {
+                "HTTP deadline exceeded while reading the response".to_owned()
+            } else {
+                format!("Unable to read HTTP response: {error}")
+            }
+        })?;
+    if read == 0 {
+        return Err("Server closed the connection before the end of the HTTP response".into());
+    }
+    if read > limit || !line.ends_with(b"\r\n") {
         return Err("HTTP line is missing, too long or invalid".into());
     }
     *budget -= read;
