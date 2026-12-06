@@ -156,8 +156,9 @@ pub enum Event {
 }
 pub struct Protocol {
     source: super::Source,
-    /// The nickname the server confirmed: the configured one, or the start
-    /// of it that a server with a shorter NICKLEN kept.
+    /// The nickname the server confirmed: the configured one, the start of
+    /// it that a server with a shorter NICKLEN kept, or the one the server
+    /// changed it to since.
     nick: String,
     /// Whether the log was told that the server's NICKLEN is shorter.
     nicklen_noted: bool,
@@ -301,6 +302,11 @@ impl Protocol {
         let start = self.source.nickname.get(..nick.len());
         !nick.is_empty() && start.is_some_and(|start| start.eq_ignore_ascii_case(nick))
     }
+    /// Whether the welcome names this client: as configured or shortened,
+    /// or as the server renamed it before the welcome.
+    fn named(&self, nick: &str) -> bool {
+        self.ours(nick) || nick.eq_ignore_ascii_case(&self.nick)
+    }
     /// Once, when the server's ISUPPORT reply allows shorter nicknames than
     /// the configured one: an invite bot may expect it whole.
     fn nicklen(&mut self, m: &Message) -> Option<String> {
@@ -368,10 +374,24 @@ impl Protocol {
                 "PONG :{}",
                 m.params.last().ok_or("IRC: missing ping token")?
             ))),
+            // The server, or a service it lets rename users, may give this
+            // client another nickname: INVITE, JOIN and replies then name it.
+            "NICK"
+                if self.own_sender(m)
+                    && m.params.len() == 1
+                    && !m.params[0].is_empty()
+                    && !m.params[0].eq_ignore_ascii_case(&self.nick) =>
+            {
+                let before = std::mem::replace(&mut self.nick, m.params[0].clone());
+                Ok(Event::Note(format!(
+                    "the server changed this client's nickname from {before} to {}",
+                    self.nick
+                )))
+            }
             "001"
                 if !self.registered
                     && m.prefix.as_ref().is_some_and(|p| !p.contains(['!', '@']))
-                    && m.params.first().is_some_and(|p| self.ours(p)) =>
+                    && m.params.first().is_some_and(|p| self.named(p)) =>
             {
                 // A server with a shorter NICKLEN names the nickname it kept.
                 self.nick = m.params[0].clone();
