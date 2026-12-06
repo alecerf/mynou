@@ -345,6 +345,13 @@
         <form id="settings-form" class="settings" autocomplete="off">
           <p id="settings-no-match" class="settings-no-match" role="status" hidden></p>
           <div id="settings-groups"></div>
+          <section class="setting-group" data-page="downloads">
+            <div class="setting-intro"><h2>Client identity</h2><p class="hint">The trackers named here, and the peers of their torrents, see the identity you set instead of Mynou’s own: its user agent and peer ID in every announce, its peer ID and name in every peer handshake. A name covers its subdomains too. A torrent uses an identity as soon as one of its trackers matches, for all its trackers and peers; when several match, the first one wins. Other torrents keep Mynou’s own identity. A change applies from the next announce and the next peer connections.</p></div>
+            <div class="setting-list">
+              <ol id="settings-identities"></ol>
+              <button type="button" id="identity-add" class="setting-add"><svg class="icon" aria-hidden="true"><use href="#i-requests"></use></svg>Add a client identity</button>
+            </div>
+          </section>
           <section class="setting-group" data-page="vpn">
             <div class="setting-intro"><h2>VPN</h2><p class="hint">Choose what goes through your WireGuard tunnel. With the VPN off, everything uses your own connection. Plex and this page never go through it.</p></div>
             <div id="settings-vpn" class="setting-list"></div>

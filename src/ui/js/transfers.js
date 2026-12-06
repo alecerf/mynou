@@ -114,6 +114,9 @@ const stat = (value, text) => h('div', { class: 'stat' }, h('dt', {}, text), h('
 const factGrid = (pairs) => h('dl', { class: 'fact-grid' },
   pairs.filter(([, value]) => value !== null && value !== undefined && value !== '')
     .map(([term, value]) => h('div', {}, h('dt', {}, term), h('dd', {}, String(value)))));
+/** Which identity a transfer shows its trackers and peers: never what it sends. */
+const identityOf = (identity) => (identity === undefined ? null : identity
+  ? `Entry ${Number(identity.index) + 1} of Settings, Downloads: ${itemsOf(identity.trackers).join(', ')}` : 'Mynou’s own');
 const share = (progress) => (progress === null || progress === undefined ? '–' : `${Math.round(progress * 100)}%`);
 
 // ---------------------------------------------------------------- page --
@@ -181,6 +184,7 @@ function paintPage(t) {
     ['Pieces', Number(t.piece_count) ? `${t.piece_count} × ${formatBytes(Number(t.piece_bytes))}` : 'Waiting for the metadata'],
     ['Finds peers through', sources],
     ['Speed limits', limits || 'None'],
+    ['Client identity', identityOf(t.client_identity)],
   ]));
   // Downloading, the peers it takes from; complete, the peers it seeds to.
   if (t.running) {

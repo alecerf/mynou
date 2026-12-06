@@ -395,6 +395,56 @@ function indexerRow(indexer) {
   return row;
 }
 
+// Client identities: for the trackers an entry names, the identity Mynou
+// shows instead of its own. Fields are checked as the service checks them.
+const MAX_IDENTITIES = 16;
+const HOST_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const printable = (text) => text.length > 0 && text.length <= 128 && /^[\x20-\x7e]+$/.test(text);
+/** The tracker host names typed in a list, as the service keeps them. */
+const hostNames = (text) => [...new Set(text.split(/[\s,]+/).map((name) => name.toLowerCase().replace(/\.+$/, '')).filter(Boolean))];
+function hostsProblem(text) {
+  const names = hostNames(text);
+  if (!names.length || names.length > 64) return 'From 1 to 64 tracker host names, such as tracker.example';
+  const wrong = names.find((name) => name.length > 253 || !name.split('.').every((label) => HOST_LABEL.test(label)));
+  return wrong ? `${wrong}: a host name only, without scheme, port or path` : null;
+}
+const IDENTITY_FIELDS = [
+  ['trackers', 'Trackers', 'tracker.example, other.example', hostsProblem],
+  ['user_agent', 'User agent, in announces', 'ExampleClient/1.0', (text) => (printable(text.trim()) ? null : 'From 1 to 128 ASCII characters')],
+  ['peer_id_prefix', 'Peer ID prefix', '-XX1234-', (text) => (/^[\x21-\x7e]{1,12}$/.test(text) ? null : 'From 1 to 12 ASCII characters, without spaces')],
+  ['client_name', 'Name, in peer handshakes', 'The user agent', (text) => (!text.trim() || printable(text.trim()) ? null : 'Up to 128 ASCII characters')],
+];
+
+function identityRow(identity) {
+  const fields = IDENTITY_FIELDS.map(([key, label, placeholder, problem]) => {
+    const saved = key === 'trackers' ? itemsOf(identity.trackers).join(', ') : identity[key];
+    const input = h('input', { type: 'text', value: saved ?? '', placeholder, spellcheck: false, autocapitalize: 'off', dataset: { identity: key } });
+    input._check = () => problem(input.value);
+    return h('label', { class: 'field' }, label, input);
+  });
+  return h('li', { class: 'indexer identity' },
+    h('div', { class: 'identity-grid' }, fields),
+    h('button', { type: 'button', class: 'icon-button danger', 'aria-label': 'Remove this client identity', dataset: { act: 'remove' } }, icon('close')));
+}
+
+/** The client identities of the form, in their order: the first that matches a torrent wins. */
+function readIdentities(document) {
+  const rows = [...$('#settings-identities').children];
+  if (rows.length > MAX_IDENTITIES) throw new FieldError(null, `At most ${MAX_IDENTITIES} client identities`);
+  const list = rows.map((row) => {
+    const typed = {};
+    for (const input of row.querySelectorAll('[data-identity]')) {
+      check(input);
+      typed[input.dataset.identity] = input.value;
+    }
+    const identity = { trackers: hostNames(typed.trackers), user_agent: typed.user_agent.trim(), peer_id_prefix: typed.peer_id_prefix };
+    if (typed.client_name.trim()) identity.client_name = typed.client_name.trim();
+    return identity;
+  });
+  // A document without the list keeps it out until an entry is added.
+  if (list.length || getPath(document, 'downloads.client_identities') !== undefined) setPath(document, 'downloads.client_identities', list);
+}
+
 function readSettingsForm() {
   const document = structuredClone(settings.document);
   for (const input of $('#settings-form').querySelectorAll('[data-path]')) {
@@ -429,6 +479,7 @@ function readSettingsForm() {
     if (on !== Boolean(settingValue(path))) setPath(document, path, on);
   }
   readNetwork(document);
+  readIdentities(document);
   readQuality(document, $('#settings-form'));
   document.indexers = [...$('#settings-indexers').children].map((row) => {
     const indexer = { ...row._indexer };
@@ -768,12 +819,13 @@ const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // Each word of the search starts a word of the setting: "port" finds Port, not Import.
 const wordStart = (term, flags = 'u') => new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegExp(term)}`, flags);
 const highlights = typeof Highlight === 'function' && CSS.highlights ? CSS.highlights : null;
-const UNITS = '.setting-row, #settings-indexers > li, .quality-profile';
+const UNITS = '.setting-row, #settings-indexers > li, #settings-identities > li, .quality-profile';
 // A quality profile is found by its name; its own rows go with it.
 const unitsOf = (group) => [...group.querySelectorAll(UNITS)].filter((unit) => !unit.parentElement.closest('.quality-profile'));
 
 /** What a search reads in a setting: its label and hint, its buttons, an indexer's name and address. */
 function unitText(unit) {
+  if (unit.matches('.identity')) return [unit.textContent, ...[...unit.querySelectorAll('input')].map((input) => input.value)].join(' ');
   if (unit.matches('.indexer')) return [...unit.querySelectorAll('[data-field="name"], [data-field="url"], .indexer-state')].map((el) => el.value ?? el.textContent).join(' ');
   if (unit.matches('.quality-profile')) return unit.querySelector('summary').textContent;
   return [...unit.querySelectorAll('.setting-label, button, output')].map((el) => el.textContent).join(' ');
@@ -1306,12 +1358,19 @@ views.settings = {
       $('input', row).focus();
       queueRefresh();
     });
+    $('#identity-add').addEventListener('click', () => {
+      const row = identityRow({});
+      $('#settings-identities').append(row);
+      Motion.animate(row, [{ opacity: 0, transform: 'translateY(-8px) scale(.98)' }, { opacity: 1, transform: 'none' }], { duration: 420, easing: Motion.spring() });
+      $('input', row).focus();
+      queueRefresh();
+    });
     form.addEventListener('click', (event) => {
       const plex = event.target.closest('[data-plex-act]');
       if (plex) { act(plex, () => plexAction(plex)); return; }
       const server = event.target.closest('[data-plex-server]');
       if (server) { act(server, () => useServer(server.dataset.plexServer)); return; }
-      const remove = event.target.closest('#settings-indexers [data-act="remove"]');
+      const remove = event.target.closest(':is(#settings-indexers, #settings-identities) [data-act="remove"]');
       if (remove) {
         const row = remove.closest('li');
         const leaving = Motion.animate(row, [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'scale(.97)' }], { duration: 180, fill: 'forwards' });
@@ -1356,6 +1415,7 @@ views.settings = {
       ...qualityGroups(settings.document, plainRow).map(([title, about, rows]) => group('quality', title, about, rows)));
     // Saved indexers keep their position, which is also the order of the live reports.
     $('#settings-indexers').replaceChildren(...itemsOf(settings.document.indexers).map((indexer, i) => Object.assign(indexerRow(indexer), { _saved: i })));
+    $('#settings-identities').replaceChildren(...itemsOf(settingValue('downloads.client_identities')).map(identityRow));
     $('#settings-network').replaceChildren(...networkRows());
     $('#settings-vpn-uses').replaceChildren(...VPN_USES.map(settingRow));
     syncDependents();
