@@ -1779,7 +1779,9 @@ fn torznab_details_before(
     entries
 }
 
-/// Download one `.torrent` from the indexer's own origin, without redirects.
+/// Download one `.torrent` the indexer linked to, without redirects. A link
+/// may point to another host of the site; the source's credentials go only
+/// to its own origin.
 pub(crate) fn indexer_metainfo_before(
     source: &Source,
     url: &str,
@@ -1789,7 +1791,8 @@ pub(crate) fn indexer_metainfo_before(
     if url.starts_with("magnet:") {
         return Err("Indexer: invalid download".into());
     }
-    let response = crate::indexers::fetch(source, &url, "application/x-bittorrent", deadline)?;
+    let accept = "application/x-bittorrent";
+    let response = crate::indexers::fetch_link(source, &url, accept, deadline)?;
     remaining_search_time(deadline)?;
     Ok(response.body)
 }

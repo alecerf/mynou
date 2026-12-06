@@ -233,6 +233,75 @@ fn protected_authentication_search_feed_detail_and_metainfo_use_virtual_tls_dns(
 }
 
 #[test]
+fn a_download_link_on_another_host_is_fetched_without_the_source_key() {
+    if child(
+        "source_network::tests::a_download_link_on_another_host_is_fetched_without_the_source_key",
+    ) {
+        return;
+    }
+    // A Torznab source on one host whose items link to another host of the
+    // same site.
+    let pair = Pair::new();
+    let dir = Directory::new();
+    let service = listener(&pair);
+    let port = service.port();
+    let mut s = source(&format!("http://api.example:{port}/api"), false);
+    s.insert("api_key_env", "MYNOU_FIXTURE_PASS");
+    let engine = open(&dir, &pair, &settings(s));
+    let link = format!("http://www.example:{port}/download/7?passkey=link-key");
+    let feed = format!(
+        "<rss><channel><item><title>Fixture.Movie.2024.1080p.WEB-DL</title>\
+         <guid>fixture-7</guid><enclosure url=\"{link}\" length=\"1048576\" \
+         type=\"application/x-bittorrent\"/></item></channel></rss>"
+    );
+    let worker = thread::spawn(move || {
+        let replies = [
+            response(feed.as_bytes(), ""),
+            response(b"synthetic-metainfo", ""),
+        ];
+        let mut heads = Vec::new();
+        for reply in replies {
+            let mut stream = accept(&*service);
+            heads.push(read_http(&mut *stream));
+            let _ = stream.write_all(&reply);
+            let _ = stream.read(&mut [0]);
+        }
+        heads
+    });
+    let s = &engine.config.sources[0];
+    let offers = integrations::offers_before(s, None, deadline()).unwrap();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].url, link);
+    let body = integrations::indexer_metainfo_before(s, &offers[0].url, deadline()).unwrap();
+    assert_eq!(body, b"synthetic-metainfo");
+    let heads = worker.join().unwrap();
+    let (search, download) = (&heads[0], &heads[1]);
+    assert!(search.starts_with("GET /api?t=search&apikey=fixture-pass "));
+    let host = format!("Host: api.example:{port}\r\n");
+    assert!(search.contains(&host), "{search}");
+    // The link carries its own key; the source's key and host stay home.
+    let target = "GET /download/7?passkey=link-key HTTP/1.1\r\n";
+    assert!(download.starts_with(target), "{download}");
+    let host = format!("Host: www.example:{port}\r\n");
+    assert!(download.contains(&host), "{download}");
+    assert!(!download.contains("fixture-pass"), "{download}");
+    assert!(!download.contains("api.example"), "{download}");
+    // A request the source builds itself never goes there: it is refused
+    // before any name is looked up, naming only the two hosts.
+    let count = pair.dns.load(Ordering::Relaxed);
+    let error = indexers::fetch(s, &link, "text/plain", deadline()).unwrap_err();
+    assert_eq!(pair.dns.load(Ordering::Relaxed), count);
+    let hosts = format!("from api.example port {port} to www.example port {port}");
+    assert_eq!(error, format!("Indexer: request origin changed {hosts}"));
+    let report = json::stringify(&engine.indexers().unwrap());
+    let code = "\"last_error\":\"origin_rejected\"";
+    assert!(report.contains(code), "{report}");
+    for secret in ["fixture-pass", "link-key", "api.example", "www.example"] {
+        assert!(!report.contains(secret), "{report}");
+    }
+}
+
+#[test]
 fn protected_feed_cursors_and_pending_demand_survive_restart_and_loss_without_host_io() {
     if child(
         "source_network::tests::protected_feed_cursors_and_pending_demand_survive_restart_and_loss_without_host_io",

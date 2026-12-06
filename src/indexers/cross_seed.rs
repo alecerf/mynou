@@ -44,6 +44,10 @@ const MAX_KEPT: usize = 50;
 const RENAMED_SIZE_PERCENT: u64 = 5;
 /// Why an indexer refuses one download, while it still answers.
 const REFUSED_DOWNLOADS: &[&str] = &["Indexer: invalid download", "Indexer: response rejected"];
+/// Whether an error refuses one download while the indexer still answers.
+fn refused_download(error: &str) -> bool {
+    REFUSED_DOWNLOADS.contains(&error) || error.starts_with(crate::indexers::LINK_REFUSED)
+}
 /// Entries of one scanned folder listed at most.
 const MAX_SCANNED: usize = 10_000;
 /// Files of one scanned entry counted at most; a larger entry is left out.
@@ -1306,7 +1310,7 @@ impl Engine {
         cx.last_request = Some(Instant::now());
         let deadline = Instant::now() + REQUEST_BUDGET;
         integrations::indexer_metainfo_before(cx.source, &offer.url, deadline)
-            .map_err(|error| !REFUSED_DOWNLOADS.contains(&error.as_str()))
+            .map_err(|error| !refused_download(&error))
     }
 
     /// An offer found for a scanned entry: a release of the same name whose
