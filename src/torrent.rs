@@ -911,6 +911,42 @@ fn settle_seed_clock(job: &mut Job) {
     job.seed_partial = partial;
     job.seed_clock = None;
 }
+/// Whether a transfer owes its swarm the rest of its download and its
+/// seeding, whether or not a request still owns it: a private torrent that
+/// already took payload from its peers. Its trackers count that download,
+/// and one that never announces again is held against the account. Both
+/// facts are durable, the metadata's private flag and the downloaded counter
+/// its catalog record keeps, so the answer survives a restart. A cross-seed
+/// reads another transfer's files, and a transfer being removed is going
+/// away: neither owes anything of its own.
+fn owes_swarm(job: &Job) -> bool {
+    let downloaded = job.counters.downloaded.load(Ordering::Relaxed);
+    job.cross_seed.is_none()
+        && job.removing.is_none()
+        && job.meta.as_ref().is_some_and(|meta| meta.private)
+        && downloaded.max(job.control.downloaded_bytes) > 0
+}
+/// What a catalog record tells of `owes_swarm` without the metadata: a
+/// transfer of its own that took payload. Only a seed slot rests on it; the
+/// transfer runs only once its loaded state owes its swarm.
+fn may_owe_swarm(record: &index::Record) -> bool {
+    !record.cross_seed && record.control.downloaded_bytes > 0
+}
+/// Whether a transfer may run: the admission gate, the requests' word, lets
+/// it, or it owes its swarm whatever they say.
+fn admit(admission: Option<&AdmissionGate>, id: &str, job: &Job) -> bool {
+    owes_swarm(job) || admission.is_none_or(|gate| gate(id).unwrap_or(false))
+}
+/// Pauses a transfer on Mynou's behalf, apart from a pause by hand: a marker
+/// keeps it paused across a restart. Its files and metadata stay.
+fn pause_job(config: &DownloadConfig, id: &str, job: &mut Job) -> Result<()> {
+    atomic_write(&config.state_dir.join(format!("{id}.paused")), b"paused\n")?;
+    settle_seed_clock(job);
+    job.paused = true;
+    job.cancel.store(true, Ordering::Release);
+    job.status.message = "Download paused".into();
+    persist_control(config, job)
+}
 fn persist_index(job: &Job) -> Result<()> {
     if let Some(index) = &job.index {
         let result = index
@@ -1426,6 +1462,8 @@ fn transfer_value(
         config.max_active.to_string(),
     );
     value.insert("failed", job.failed);
+    // Whether it finishes and seeds even once no request owns it.
+    value.insert("owes_seeding", owes_swarm(job));
     value.insert("queue_position", Json::Number(queue_position as f64));
     value.insert("progress", Json::Number(job.status.progress));
     value.insert(
@@ -2315,10 +2353,7 @@ impl Client {
         }
         if let Some(job) = jobs.get_mut(&id) {
             job.index = Some(self.index.clone());
-            job.admitted = self
-                .admission
-                .as_ref()
-                .is_none_or(|gate| gate(&id).unwrap_or(false));
+            job.admitted = admit(self.admission.as_ref(), &id, job);
             if let Err(error) = persist_index(job) {
                 jobs.remove(&id);
                 return Err(error);
@@ -2427,16 +2462,41 @@ impl Client {
             .map_err(|_| "BitTorrent state lock is poisoned")?;
         self.load(&mut jobs, id)?;
         let job = jobs.get_mut(id).ok_or("Unknown download")?;
-        atomic_write(
-            &self.config.state_dir.join(format!("{id}.paused")),
-            b"paused\n",
-        )?;
-        settle_seed_clock(job);
-        job.paused = true;
-        job.cancel.store(true, Ordering::Release);
-        job.status.message = "Download paused".into();
-        persist_control(&self.config, job)?;
-        Ok(())
+        pause_job(&self.config, id, job)
+    }
+    /// Settles a transfer that no live request owns anymore, whose requests
+    /// were cancelled or moved on. One that owes its swarm (`owes_swarm`)
+    /// keeps going: it finishes its selected files, then seeds under its
+    /// policy and limits, and a pause that an earlier settlement left on it
+    /// is lifted. A pause by hand always stays, as does a failure. Any other
+    /// transfer is paused as `cancel` pauses it. Nothing is ever deleted.
+    /// Returns whether it was kept rather than paused; a pause by hand still
+    /// holds a kept transfer.
+    pub fn release(&self, id: &str) -> Result<bool> {
+        let gate = cross_seed::gate(self, id)?;
+        let _admission = gate
+            .as_ref()
+            .map(|gate| {
+                gate.lock()
+                    .map_err(|_| "Cross-seed activity lock is poisoned")
+            })
+            .transpose()?;
+        let mut jobs = self
+            .jobs
+            .lock()
+            .map_err(|_| "BitTorrent state lock is poisoned")?;
+        self.load(&mut jobs, id)?;
+        let job = jobs.get_mut(id).ok_or("Unknown download")?;
+        if !owes_swarm(job) {
+            pause_job(&self.config, id, job)?;
+            return Ok(false);
+        }
+        job.admitted = true;
+        if job.paused && !job.control.user_paused && !job.failed {
+            resume_job(&self.config, job)?;
+            persist_index(job)?;
+        }
+        Ok(true)
     }
     /// Stops a transfer for good. The manager forgets it once its peers,
     /// announces and workers have drained, with its files when asked; until
@@ -2799,6 +2859,7 @@ impl Client {
                     value.insert("selected_ready", false);
                     value.insert("running", false);
                     value.insert("failed", true);
+                    value.insert("owes_seeding", false);
                     value.insert("paused", record.paused || record.control.user_paused);
                     value.insert("status", "failed");
                     value.insert("seed_only", record.cross_seed);
@@ -2976,10 +3037,7 @@ impl Client {
                 return Err("Native transfer working set is busy; retry later".into());
             }
             let mut job = indexed_job(&self.config, &self.index, id, &self.policy.policy)?;
-            job.admitted = self
-                .admission
-                .as_ref()
-                .is_none_or(|gate| gate(id).unwrap_or(false));
+            job.admitted = admit(self.admission.as_ref(), id, &job);
             job.seed_queued = self.policy.seed_queue.waiting(self.config.seed, &job);
             if job.seed_queued {
                 job.cancel.store(true, Ordering::Release);
@@ -3825,9 +3883,7 @@ fn manager_loop(
         if let Ok(mut map) = jobs.lock() {
             for (id, job) in map.iter_mut() {
                 if !job.admitted {
-                    job.admitted = admission
-                        .as_ref()
-                        .is_none_or(|gate| gate(id).unwrap_or(false));
+                    job.admitted = admit(admission.as_ref(), id, job);
                 }
             }
         }
@@ -5191,7 +5247,7 @@ fn serve_peer(
                 if policy.seed_queue.waiting(true, &job) {
                     return Err("Torrent is waiting in the seed queue".into());
                 }
-                job.admitted = admission.is_none_or(|gate| gate(&id).unwrap_or(false));
+                job.admitted = admit(admission, &id, &job);
                 if job.needs_rehash {
                     job.status.ready = false;
                     job.status.selected_ready = false;
@@ -6800,6 +6856,100 @@ mod control_runtime_tests {
         assert!(job.paused);
         assert!(!job.running);
         drop(map);
+        drop(client);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_private_transfer_with_payload_runs_whatever_its_requests_say() {
+        let root = std::env::temp_dir().join(format!(
+            "mynou-transfer-owed-{}-{}",
+            std::process::id(),
+            hex(&crate::crypto::random_bytes::<8>().unwrap())
+        ));
+        let config = DownloadConfig {
+            data_dir: root.join("data"),
+            state_dir: root.join("state"),
+            listen_port: 0,
+            seed: true,
+            dht: false,
+            pex: false,
+            max_active: 1,
+            max_seeding: 0,
+            max_peers: 1,
+            min_free_bytes: 0,
+        };
+        // A one-piece torrent that names no tracker, retained with `downloaded`
+        // payload bytes counted.
+        let retain = |name: &[u8], private: bool, downloaded: u64, order: u64| {
+            let mut info = vec![
+                (&b"name"[..], Value::Bytes(name.to_vec())),
+                (b"length", Value::Int(BLOCK as i64)),
+                (b"piece length", Value::Int(BLOCK as i64)),
+                (b"pieces", Value::Bytes(vec![0; 20])),
+            ];
+            if private {
+                info.push((b"private", Value::Int(1)));
+            }
+            let info = discovery::value_dict(&info);
+            let metainfo = crate::bencode::encode(&discovery::value_dict(&[(b"info", info)]));
+            let id = hex(&Meta::parse(&metainfo).unwrap().v1.unwrap());
+            atomic_write(&config.state_dir.join(format!("{id}.torrent")), &metainfo).unwrap();
+            let mut control = TorrentControl::new(id.clone(), order).unwrap();
+            control.downloaded_bytes = downloaded;
+            atomic_write(
+                &config.state_dir.join(format!("{id}.control")),
+                &control.encode().unwrap(),
+            )
+            .unwrap();
+            index_handmade_transfer(&config, &id).unwrap();
+            id
+        };
+        let owed = retain(b"owed.bin", true, 1, 1);
+        let empty = retain(b"empty.bin", true, 0, 2);
+        let public = retain(b"public.bin", false, 1, 3);
+        // Every request of every transfer was cancelled.
+        let client = Client::open_with_policy_and_admission(
+            config.clone(),
+            TransferPolicy::default(),
+            Arc::new(|_| Ok(false)),
+            transport::direct(),
+        )
+        .unwrap();
+        let admitted = |id: &str| {
+            client.check(id).unwrap();
+            client.jobs.lock().unwrap().get(id).unwrap().admitted
+        };
+        assert!(admitted(&owed));
+        assert!(!admitted(&empty));
+        assert!(!admitted(&public));
+        assert!(client.release(&owed).unwrap());
+        assert!(!client.release(&empty).unwrap());
+        assert!(!client.release(&public).unwrap());
+        let paused = |id: &str| client.jobs.lock().unwrap().get(id).unwrap().paused;
+        assert!(!paused(&owed));
+        assert!(paused(&empty) && paused(&public));
+        assert!(!config.state_dir.join(format!("{owed}.paused")).exists());
+        // A pause by hand outlasts any release.
+        client.pause(&owed).unwrap();
+        assert!(client.release(&owed).unwrap());
+        assert!(client.controls(&owed).unwrap().user_paused);
+        drop(client);
+        // A restart keeps both answers.
+        let client = Client::open_with_policy_and_admission(
+            config.clone(),
+            TransferPolicy::default(),
+            Arc::new(|_| Ok(false)),
+            transport::direct(),
+        )
+        .unwrap();
+        client.check(&owed).unwrap();
+        client.check(&public).unwrap();
+        let jobs = client.jobs.lock().unwrap();
+        assert!(jobs.get(&owed).unwrap().admitted);
+        assert!(!jobs.get(&public).unwrap().admitted);
+        assert!(jobs.get(&public).unwrap().paused);
+        drop(jobs);
         drop(client);
         fs::remove_dir_all(root).unwrap();
     }
