@@ -169,6 +169,16 @@ impl Calls {
         blocked.sort_by_key(|root| std::cmp::Reverse(root.waited));
         blocked
     }
+
+    /// Fine while no call has waited `after`. Else the error of what must
+    /// not start before every root answers, such as a stop that would wait
+    /// on those calls: `then` says what becomes of it.
+    pub(crate) fn answering(&self, after: Duration, then: &str) -> Result<()> {
+        match self.blocked(after).first() {
+            Some(blocked) => Err(format!("{BLOCKED}{}; {then}", blocked.hint())),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Notes a call on `root` until the returned guard drops.
@@ -191,6 +201,12 @@ pub(crate) fn blocked() -> Vec<Blocked> {
 /// Every root with a call in flight for `after` or longer.
 pub(crate) fn blocked_after(after: Duration) -> Vec<Blocked> {
     CALLS.blocked(after)
+}
+
+/// Fine while every root answers; else an error that answers 503 with the
+/// code `storage_blocked`, ending with `then`.
+pub(crate) fn answering(then: &str) -> Result<()> {
+    CALLS.answering(BLOCKED_AFTER, then)
 }
 
 /// What status says of storage: null while every root answers, else the
@@ -456,6 +472,38 @@ pub(crate) mod tests {
             assert!(episodes.reported.iter().all(Option::is_none));
             assert!(episodes.look(&calls, after).is_empty());
         });
+    }
+
+    #[test]
+    fn an_install_is_refused_while_a_call_does_not_return() {
+        let directory = Directory::new("storage-install");
+        let fifo = directory.0.join("volume");
+        crate::store::open_tests::fifo(&fifo);
+        let calls = Calls::new();
+        let after = Duration::from_millis(50);
+        let then = crate::update::WAITS_FOR_STORAGE;
+        assert!(calls.answering(after, then).is_ok());
+        thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let _call = calls.enter(Root::State);
+                fs::File::open(&fifo).map(drop)
+            });
+            until(|| calls.answering(after, then).is_err());
+            let error = calls.answering(after, then).unwrap_err();
+            assert_eq!(status(&error), 503);
+            let body = failure(&error);
+            assert_eq!(
+                body.get("code").and_then(Value::as_str),
+                Some("storage_blocked")
+            );
+            assert!(error.contains("on the transfer state folder"), "{error}");
+            assert!(error.ends_with(then), "{error}");
+            assert!(!error.contains(&*directory.0.to_string_lossy()));
+            let writer = release(&fifo);
+            reader.join().unwrap().unwrap();
+            drop(writer);
+        });
+        assert!(calls.answering(after, then).is_ok());
     }
 
     #[test]

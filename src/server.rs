@@ -4,9 +4,10 @@
 use crate::{
     Result,
     access::{self, Access, SignIn},
-    engine::{Engine, lock, public_job},
+    engine::{Engine, Workers, lock, public_job},
     integrations,
     json::{self, Value},
+    stopping::{self, Then},
     store::Request,
     ui, ws,
 };
@@ -78,7 +79,7 @@ impl Startup {
                 allowed_hosts: config.allowed_hosts.clone(),
                 local_network_open: config.local_network_open,
             };
-            thread::spawn(move || starting(&listener, &gate, &ready))
+            thread::spawn(move || interim(&listener, &gate, &ready, Interim::Starting))
         };
         Ok(Self {
             listener,
@@ -159,15 +160,25 @@ fn local(stream: &TcpStream) -> bool {
     matches!((stream.peer_addr(), stream.local_addr()), (Ok(peer), Ok(local)) if access::local_peer(peer, local))
 }
 
-fn starting(listener: &TcpListener, gate: &Gate, ready: &AtomicBool) {
+/// What the listener answers while the full API does not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Interim {
+    /// Storage is being opened.
+    Starting,
+    /// Mynou stops, or reopens its engine for new settings.
+    Stopping,
+}
+
+/// Answers health, status and refusals until `done`, for `phase`.
+fn interim(listener: &TcpListener, gate: &Gate, done: &AtomicBool, phase: Interim) {
     let mut threads: Vec<JoinHandle<()>> = Vec::new();
-    while !ready.load(Ordering::Acquire) {
+    while !done.load(Ordering::Acquire) {
         threads.retain(|thread| !thread.is_finished());
         match listener.accept() {
             Ok((mut stream, _)) if threads.len() < 8 => {
                 let gate = gate.clone();
                 threads.push(thread::spawn(move || {
-                    let _ = starting_connection(&mut stream, &gate);
+                    let _ = interim_connection(&mut stream, &gate, phase);
                 }));
             }
             Ok((mut stream, _)) => {
@@ -190,7 +201,7 @@ fn starting(listener: &TcpListener, gate: &Gate, ready: &AtomicBool) {
     }
 }
 
-fn starting_connection(stream: &mut TcpStream, gate: &Gate) -> Result<()> {
+fn interim_connection(stream: &mut TcpStream, gate: &Gate, phase: Interim) -> Result<()> {
     let HttpRequest {
         method,
         target: path,
@@ -200,27 +211,99 @@ fn starting_connection(stream: &mut TcpStream, gate: &Gate) -> Result<()> {
         Ok(v) => v,
         Err(e) => return respond(stream, 400, error(&e)),
     };
+    let starting = phase == Interim::Starting;
     let mut status = Value::object();
-    status.insert("status", "starting");
+    status.insert("status", if starting { "starting" } else { "stopping" });
     status.insert("version", env!("CARGO_PKG_VERSION"));
     if method == "GET" && (path == "/healthz" || path == "/readyz") {
-        return respond(stream, if path == "/healthz" { 200 } else { 503 }, status);
+        // Alive while storage opens; never ready, and stopping is not alive.
+        let alive = starting && path == "/healthz";
+        return respond(stream, if alive { 200 } else { 503 }, status);
     }
     if !gate.addressed(&headers) {
         return respond(stream, 403, error(FOREIGN));
     }
     // Signing in waits for storage; the interface keeps asking until then.
-    if path != "/api/session" && !gate.admitted(gate.free(stream, local(stream)), &headers) {
+    let session = starting && path == "/api/session";
+    if !session && !gate.admitted(gate.free(stream, local(stream)), &headers) {
         return respond(stream, 401, error(SIGN_IN));
     }
     if method == "GET" && path == "/api/status" {
+        if !starting {
+            status.insert("stopping", stopping::report());
+            let blocked = crate::storage::report(crate::store::now());
+            status.insert("storage_blocked", blocked);
+        }
         return respond(stream, 200, status);
     }
-    respond(
-        stream,
-        503,
-        error("Mynou is starting: storage is being opened"),
-    )
+    let refusal = if starting {
+        "Mynou is starting: storage is being opened"
+    } else {
+        "Mynou is stopping"
+    };
+    respond(stream, 503, error(refusal))
+}
+
+/// Health and status, answered on their own while the full API does not:
+/// as Mynou stops, or reopens its engine for new settings. A stop waiting
+/// on calls that do not return still answers.
+struct Holding {
+    done: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Holding {
+    fn start(listener: &TcpListener, gate: Gate) -> Option<Self> {
+        let listener = listener.try_clone().ok()?;
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = done.clone();
+        let thread = thread::Builder::new()
+            .spawn(move || interim(&listener, &gate, &stop, Interim::Stopping))
+            .ok()?;
+        Some(Self {
+            done,
+            thread: Some(thread),
+        })
+    }
+
+    /// Keeps answering until the process exits or runs its update.
+    fn keep(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Waits until `deadline` at most for the API requests in flight, then for
+/// the workers. Returns the parts of Mynou that did not stop by then.
+fn stop_by(
+    threads: &mut Vec<JoinHandle<()>>,
+    workers: Option<Workers>,
+    deadline: Instant,
+) -> Vec<&'static str> {
+    stopping::waiting_for("API requests");
+    let requests = threads.drain(..).map(|thread| ("API requests", thread));
+    let mut unfinished = stopping::join_by(requests.collect(), deadline);
+    if let Some(workers) = workers {
+        stopping::waiting_for("workers");
+        unfinished.extend(workers.stop_by(deadline));
+    }
+    unfinished
+}
+
+/// Drops `engine`, with its native transfers and storage, waiting until
+/// `deadline` at most: the part that did not stop by then, if any.
+fn release_by(engine: Arc<Engine>, deadline: Instant) -> Option<&'static str> {
+    const PART: &str = "native transfers and storage";
+    stopping::waiting_for(PART);
+    stopping::run_by(PART, deadline, move || drop(engine)).err()
 }
 
 impl Api {
@@ -263,10 +346,10 @@ impl Api {
                 // drop the old client/listener before constructing its successor.
                 self.engine.retire_vpn_generation();
                 self.engine.stopped.store(true, Ordering::Release);
-                for handle in threads.drain(..) {
-                    let _ = handle.join();
-                }
-                drop(workers.take());
+                stopping::begin();
+                let holding = Holding::start(&self.listener, self.gate(listener));
+                let deadline = Instant::now() + stopping::STOP_WITHIN;
+                let mut unfinished = stop_by(&mut threads, workers.take(), deadline);
                 let previous = self.engine.config.clone();
                 let settings = self.engine.take_pending_settings().map(|mut config| {
                     // The listener stays bound until the next start.
@@ -283,7 +366,12 @@ impl Api {
                 let operator = self.engine.vpn.as_ref().filter(|v| !v.changed()).cloned();
                 // Destroy the old Arc before reopening storage and its
                 // exclusive process lock.
-                drop(self.engine);
+                unfinished.extend(release_by(self.engine, deadline));
+                if !unfinished.is_empty() {
+                    // What did not stop may still hold the storage.
+                    stopping::note(&unfinished);
+                    return Err("Settings were not applied: part of Mynou did not stop".into());
+                }
                 self.engine = match settings {
                     None => Engine::open_operator(previous, true, false, true, operator)?,
                     Some(config) => {
@@ -309,6 +397,7 @@ impl Api {
                     }
                 };
                 self.engine.supervised.store(true, Ordering::Release);
+                drop(holding);
                 workers = Some(self.engine.start());
                 continue;
             }
@@ -324,13 +413,7 @@ impl Api {
             match self.listener.accept() {
                 Ok((mut stream, _)) if threads.len() < 32 => {
                     let engine = self.engine.clone();
-                    // Allowed names follow the settings the engine runs with.
-                    let gate = Gate {
-                        access: self.access.clone(),
-                        listener,
-                        allowed_hosts: engine.config.allowed_hosts.clone(),
-                        local_network_open: engine.config.local_network_open,
-                    };
+                    let gate = self.gate(listener);
                     threads.push(thread::spawn(move || {
                         let local = local(&stream);
                         let _ = connection(&mut stream, &engine, &gate, local);
@@ -351,10 +434,37 @@ impl Api {
                 Err(e) => return Err(format!("Cannot accept an API connection: {e}")),
             }
         }
-        for h in threads {
-            let _ = h.join();
+        // Health and status keep answering while Mynou stops; a stop that
+        // waits on calls that do not return gives up on them at its deadline.
+        stopping::begin();
+        let holding = Holding::start(&self.listener, self.gate(listener));
+        if supervised {
+            let then = if crate::update::restart_requested() {
+                Then::Restart
+            } else {
+                Then::Exit(0)
+            };
+            stopping::guard(stopping::STOP_WITHIN, then);
+        }
+        let deadline = Instant::now() + stopping::STOP_WITHIN;
+        let mut unfinished = stop_by(&mut threads, workers.take(), deadline);
+        unfinished.extend(release_by(self.engine, deadline));
+        stopping::note(&unfinished);
+        if supervised && let Some(holding) = holding {
+            holding.keep();
         }
         Ok(())
+    }
+
+    /// Who may ask what: allowed names follow the settings the engine runs
+    /// with.
+    fn gate(&self, listener: SocketAddr) -> Gate {
+        Gate {
+            access: self.access.clone(),
+            listener,
+            allowed_hosts: self.engine.config.allowed_hosts.clone(),
+            local_network_open: self.engine.config.local_network_open,
+        }
     }
 }
 
@@ -861,6 +971,8 @@ pub(crate) fn route(
             if crate::update::staged().is_none() {
                 return Ok((409, error("No update is ready to install")));
             }
+            // A stop would wait on calls that do not return: 503.
+            crate::storage::answering(crate::update::WAITS_FOR_STORAGE)?;
             // Mynou stops cleanly, backs up its state and restarts updated.
             crate::update::request_restart();
             engine.stopped.store(true, Ordering::Release);
@@ -2402,5 +2514,50 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn health_and_status_answer_while_mynou_stops() {
+        let listener = listen("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let gate = Gate {
+            access: Arc::new(Access::default()),
+            listener: address,
+            allowed_hosts: Vec::new(),
+            local_network_open: false,
+        };
+        let holding = Holding::start(&listener, gate).unwrap();
+        let get = |path: &str, host: &str| {
+            let mut stream = TcpStream::connect(address).unwrap();
+            write!(stream, "GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+            let mut text = String::new();
+            stream.read_to_string(&mut text).unwrap();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head[9..12].parse().unwrap();
+            (status, json::parse(body).unwrap())
+        };
+        let (status, body) = get("/healthz", "localhost");
+        assert_eq!(
+            (status, body.get("status").and_then(Value::as_str)),
+            (503, Some("stopping"))
+        );
+        assert_eq!(get("/api/status", "evil.example").0, 403);
+        let (status, body) = get("/api/status", "localhost");
+        assert_eq!(
+            (status, body.get("status").and_then(Value::as_str)),
+            (200, Some("stopping"))
+        );
+        let report = body.get("stopping").unwrap();
+        assert!(report.get("unfinished").is_some());
+        assert!(body.get("storage_blocked").is_some());
+        let (status, body) = get("/api/jobs", "localhost");
+        assert_eq!(status, 503);
+        let refusal = body.get("error").and_then(Value::as_str);
+        assert_eq!(refusal, Some("Mynou is stopping"));
+        // Closed, it stops answering; the full API takes the listener back.
+        drop(holding);
+        drop(listener);
+        let refused = TcpStream::connect_timeout(&address, Duration::from_millis(200));
+        assert!(refused.is_err());
     }
 }

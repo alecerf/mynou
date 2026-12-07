@@ -2,10 +2,11 @@
 //! up with 503, and transfers that are still starting say so. A FIFO opened
 //! for reading without a writer blocks `open()` the way a volume that does
 //! not answer does.
-use super::Engine;
+use super::{Engine, Workers};
 use crate::{
     config,
     json::Value,
+    stopping,
     storage::{
         self, API_WAIT, Root,
         tests::{Directory, release, until},
@@ -14,7 +15,7 @@ use crate::{
 };
 use std::{
     fs,
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, atomic::Ordering, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -158,4 +159,47 @@ fn a_library_disk_that_does_not_answer_holds_no_answer() {
     let writer = release(&movies);
     until(|| !crate::disk::reading(&movies));
     drop(writer);
+}
+
+#[test]
+fn a_stop_gives_up_on_a_worker_blocked_on_a_volume_and_names_it() {
+    let directory = Directory::new("engine-stop");
+    let volume = directory.0.join("volume");
+    fifo(&volume);
+    let engine = Engine::open_for_management(config(&directory)).unwrap();
+    // A worker blocked on a volume that does not answer, beside one that
+    // stops with the engine.
+    let stuck = {
+        let volume = volume.clone();
+        thread::spawn(move || {
+            let _call = storage::enter(Root::Library);
+            let _ = fs::File::open(volume);
+        })
+    };
+    let quick = {
+        let engine = engine.clone();
+        thread::spawn(move || {
+            while !engine.stopped.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(10));
+            }
+        })
+    };
+    let threads = vec![("library repair", stuck), ("maintenance", quick)];
+    let workers = Workers {
+        engine: engine.clone(),
+        launcher: None,
+        threads: Arc::new(Mutex::new(threads)),
+    };
+    let started = Instant::now();
+    let unfinished = workers.stop_by(started + Duration::from_millis(500));
+    let waited = started.elapsed();
+    assert_eq!(unfinished, ["library repair"]);
+    assert!(waited >= Duration::from_millis(500), "{waited:?}");
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
+    assert!(engine.stopped.load(Ordering::Acquire));
+    // The log names the part, never a path.
+    let warning = stopping::warning(&unfinished, stopping::STOP_WITHIN);
+    assert!(warning.contains("library repair did not stop"), "{warning}");
+    assert!(!warning.contains(&*directory.0.to_string_lossy()));
+    drop(release(&volume));
 }

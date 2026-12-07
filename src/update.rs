@@ -373,6 +373,10 @@ pub fn stage(target: &Path, bytes: &[u8], digest: &[u8; 32], version: Version) -
     Ok(file)
 }
 
+/// Why an update does not start while storage does not answer: stopping for
+/// it would wait on calls that do not return.
+pub(crate) const WAITS_FOR_STORAGE: &str = "the update was not started, since stopping would wait on these calls; it can be installed once the storage answers";
+
 pub fn request_restart() {
     RESTART.store(true, Ordering::Release);
 }

@@ -18,7 +18,7 @@ use crate::{
     config::Config,
     integrations::{self, SweepCursor},
     json::Value,
-    media, organizer, storage,
+    media, organizer, stopping, storage,
     store::{self, Job, RecordedRelease, Request, Store},
     torrent::{Client, FilePriority, SelectionUpdate, TransferPolicy},
 };
@@ -1230,6 +1230,8 @@ impl Engine {
     pub fn start(self: &Arc<Self>) -> Workers {
         storage::watch();
         let engine = self.clone();
+        let threads = Arc::new(Mutex::new(Vec::new()));
+        let started = threads.clone();
         let launcher = thread::spawn(move || {
             match engine.finish_startup() {
                 Ok(true) => {}
@@ -1239,26 +1241,35 @@ impl Engine {
                     return;
                 }
             }
-            let mut handles = Vec::new();
+            let mut parts = Vec::new();
             engine.maintain_manual_torrents();
-            engine.spawn_workers(&mut handles);
-            for handle in handles {
-                let _ = handle.join();
+            engine.spawn_workers(&mut parts);
+            // Workers stop with the engine; a poisoned list leaves them so.
+            if let Ok(mut threads) = started.lock() {
+                threads.extend(parts);
             }
         });
         Workers {
             engine: self.clone(),
-            handles: vec![launcher],
+            launcher: Some(launcher),
+            threads,
         }
     }
 
-    fn spawn_workers(self: &Arc<Self>, handles: &mut Vec<JoinHandle<()>>) {
+    fn spawn_workers(self: &Arc<Self>, parts: &mut Vec<stopping::Part>) {
+        // Each thread is named by its part of Mynou: a stop that does not
+        // finish names the parts that did not stop.
+        let mut handles = Vec::new();
+        let mut name = |handles: &mut Vec<JoinHandle<()>>, part: &'static str| {
+            parts.extend(handles.drain(..).map(|handle| (part, handle)));
+        };
         if self.vpn.is_some() {
             let engine = self.clone();
             handles.push(thread::spawn(move || {
                 engine.start_protected_transfers();
                 engine.maintain_manual_torrents();
             }));
+            name(&mut handles, "protected transfers");
         }
         {
             let engine = self.clone();
@@ -1270,30 +1281,51 @@ impl Engine {
                     engine.wait(60_000);
                 }
             }));
+            name(&mut handles, "maintenance");
         }
-        crate::irc::client::start(self, handles);
-        crate::irc::routing::start(self, handles);
-        crate::irc::lookup::start(self, handles);
-        crate::indexers::watch::start(self, handles);
-        crate::indexers::cross_seed::start(self, handles);
-        crate::wanted::start(self, handles);
-        crate::library::start_damage_work(self, handles);
+        crate::irc::client::start(self, &mut handles);
+        name(&mut handles, "IRC client");
+        crate::irc::routing::start(self, &mut handles);
+        name(&mut handles, "IRC routing");
+        crate::irc::lookup::start(self, &mut handles);
+        name(&mut handles, "IRC lookups");
+        crate::indexers::watch::start(self, &mut handles);
+        name(&mut handles, "indexer feeds");
+        crate::indexers::cross_seed::start(self, &mut handles);
+        name(&mut handles, "cross-seed search");
+        crate::wanted::start(self, &mut handles);
+        name(&mut handles, "wanted titles");
+        crate::library::start_damage_work(self, &mut handles);
+        name(&mut handles, "library repair");
         if self.config.updates_automatic && crate::update::executable().is_ok() {
             let engine = self.clone();
             handles.push(thread::spawn(move || {
+                let mut deferred = false;
                 while !engine.stopped.load(Ordering::Acquire) {
                     if crate::update::due() {
                         crate::update::check_in_background();
                     }
                     if crate::update::staged().is_some() && engine.idle() {
-                        // Stop cleanly; the caller backs up and restarts.
-                        crate::update::request_restart();
-                        engine.stopped.store(true, Ordering::Release);
-                        break;
+                        // A stop would wait on calls that do not return.
+                        let waits = crate::update::WAITS_FOR_STORAGE;
+                        match storage::answering(waits) {
+                            Ok(()) => {
+                                // Stop cleanly; the caller backs up and restarts.
+                                crate::update::request_restart();
+                                engine.stopped.store(true, Ordering::Release);
+                                break;
+                            }
+                            Err(reason) if !deferred => {
+                                crate::warn!("Update deferred: {reason}");
+                                deferred = true;
+                            }
+                            Err(_) => {}
+                        }
                     }
                     engine.wait(60_000);
                 }
             }));
+            name(&mut handles, "automatic updates");
         }
         if self.config.catalog.enabled {
             let engine = self.clone();
@@ -1304,6 +1336,7 @@ impl Engine {
                     engine.wait(60_000);
                 }
             }));
+            name(&mut handles, "series refresh");
         }
         for _ in 0..self.config.workers {
             let engine = self.clone();
@@ -1320,6 +1353,7 @@ impl Engine {
                 }
             }));
         }
+        name(&mut handles, "request workers");
         if self.config.plex.enabled || !self.config.requesters.accounts.is_empty() {
             let engine = self.clone();
             handles.push(thread::spawn(move || {
@@ -1332,6 +1366,7 @@ impl Engine {
                     engine.wait(60_000);
                 }
             }));
+            name(&mut handles, "watchlist sync");
         }
         // Looking for better versions searches indexers: not while downloads
         // are off, and not at all when only feeds and IRC bring them.
@@ -1347,6 +1382,7 @@ impl Engine {
                     engine.wait(60_000);
                 }
             }));
+            name(&mut handles, "upgrade checks");
         }
     }
 
@@ -2043,13 +2079,41 @@ fn import_source<'a>(
 
 pub struct Workers {
     engine: Arc<Engine>,
-    handles: Vec<JoinHandle<()>>,
+    /// Finishes startup, then starts the workers.
+    launcher: Option<JoinHandle<()>>,
+    /// The workers, each with its part of Mynou.
+    threads: Arc<Mutex<Vec<stopping::Part>>>,
+}
+impl Workers {
+    fn take_threads(&self) -> Vec<stopping::Part> {
+        let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *threads)
+    }
+
+    /// Stops the workers and waits for them until `deadline` at most. Returns
+    /// the parts of Mynou that had not stopped by then: those are left to run
+    /// to the end of the process, as a worker blocked in a file system call
+    /// that does not return would hold the stop forever.
+    pub(crate) fn stop_by(mut self, deadline: Instant) -> Vec<&'static str> {
+        self.engine.stopped.store(true, Ordering::Release);
+        let launcher = self.launcher.take().map(|thread| ("startup", thread));
+        let mut unfinished = stopping::join_by(launcher.into_iter().collect(), deadline);
+        for part in stopping::join_by(self.take_threads(), deadline) {
+            if !unfinished.contains(&part) {
+                unfinished.push(part);
+            }
+        }
+        unfinished
+    }
 }
 impl Drop for Workers {
     fn drop(&mut self) {
         self.engine.stopped.store(true, Ordering::Release);
-        for h in self.handles.drain(..) {
-            let _ = h.join();
+        if let Some(launcher) = self.launcher.take() {
+            let _ = launcher.join();
+        }
+        for (_, thread) in self.take_threads() {
+            let _ = thread.join();
         }
     }
 }
