@@ -715,10 +715,29 @@ to 500 at a time; `pause`, `recheck` and `remove` work the same way, and
 
 Yes: **Transfers** lists them all in one table that sorts on any column and
 filters by status, category or tracker, with the transfers whose tracker
-reports an error in a group of their own. Select rows to pause, resume, check
-or remove them together, and press `?` for the keyboard shortcuts. Scripts read
-the same rows with `GET /api/transfers/rows`, which takes `state`, `tracker`,
-`tracker_status`, `category`, `q`, `sort`, `order`, `offset` and `limit`.
+reports an error in a group of their own. A transfer whose trackers answer
+with an error, and none without, shows **Error** as its status and counts
+with the errored ones; a paused one contacts no tracker, so it stays paused
+unless its last answer was an error. Click a transfer to see its details,
+select rows with the checkboxes, Shift or ⌘/Ctrl to pause, resume, check or
+remove them together, and press `?` for the keyboard shortcuts.
+
+A `×3` by a name says that three transfers seed the same data: a cross-seed
+and its source, torrents added over the same files, or hard links of them.
+Hover it for their trackers and since when; the details list them under
+**Shared with**, marking the original download and its cross-seeds when
+Mynou knows which is which, and the **Cross-seeded** status filter shows them
+all. Mynou groups transfers whose files are at the same path, or are the same
+file on disk (one device and inode, as its last check of them found), and a
+cross-seed with the transfer whose files it reads.
+
+Scripts read the same rows with `GET /api/transfers/rows`, which takes
+`state` (a status, `seed_only` or `cross_seeded`), `tracker`,
+`tracker_status`, `category`, `q`, `sort`, `order`, `offset` and `limit`;
+each row gives `shared_count`, the other transfers that seed its data, and
+`shared_group`, a key they share. `GET /api/transfers/{id}` lists them in
+`shared_with`, each with its `id`, `tracker_host`, `name`, `added_at` and
+`role` (`original`, `cross_seed` or null), and gives its own `shared_role`.
 Tracker hosts never include the announce path, so passkeys stay private.
 </details>
 

@@ -232,7 +232,8 @@ fn checkpoint_path(config: &DownloadConfig, id: &str) -> PathBuf {
     config.state_dir.join(format!("{id}.check"))
 }
 
-fn load(config: &DownloadConfig, id: &str, meta: &Meta) -> Option<Checkpoint> {
+/// The saved checkpoint, as written, if there is one.
+fn saved(config: &DownloadConfig, id: &str) -> Option<Vec<u8>> {
     let path = checkpoint_path(config, id);
     let metadata = fs::symlink_metadata(&path).ok()?;
     private_state_file(&metadata).ok()?;
@@ -245,7 +246,44 @@ fn load(config: &DownloadConfig, id: &str, meta: &Meta) -> Option<Checkpoint> {
         .take(MAX_CHECKPOINT + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    Checkpoint::decode(&bytes, meta)
+    Some(bytes)
+}
+
+fn load(config: &DownloadConfig, id: &str, meta: &Meta) -> Option<Checkpoint> {
+    Checkpoint::decode(&saved(config, id)?, meta)
+}
+
+/// The device and inode of each file that is not empty, as the last check or
+/// completed download of the transfer found them: what tells hard links of
+/// one file apart from copies. Read from the state folder only, never from
+/// the files; empty without a checkpoint.
+pub(super) fn identities(config: &DownloadConfig, id: &str) -> Vec<(u64, u64)> {
+    let parsed = saved(config, id).and_then(|bytes| crate::bencode::parse(&bytes).ok());
+    let Some(Value::Dict(fields)) = parsed else {
+        return Vec::new();
+    };
+    let Some(Value::List(files)) = fields.get(b"files".as_slice()) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(u64, u64)> = files
+        .iter()
+        .filter_map(|file| match file {
+            Value::List(parts) => match parts.as_slice() {
+                [
+                    Value::Int(length),
+                    Value::Int(_),
+                    Value::Int(_),
+                    Value::Int(device),
+                    Value::Int(inode),
+                ] if *length > 0 && *inode != 0 => Some((*device as u64, *inode as u64)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 fn save(config: &DownloadConfig, id: &str, point: &Checkpoint) -> Result<()> {

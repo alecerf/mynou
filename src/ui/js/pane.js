@@ -11,6 +11,8 @@ const TABS = [['general', 'General'], ['trackers', 'Trackers'], ['peers', 'Peers
 const TRACKER_STATES = {
   working: ['Working', 'ok'], error: ['Error', 'bad'], announcing: ['Announcing', 'accent'], waiting: ['Not contacted yet', 'warn'],
 };
+/** What a transfer is among those that seed the same data, when Mynou knows. */
+const ROLES = { original: 'Original download', cross_seed: 'Cross-seed' };
 
 const pane = { id: '', topic: '', tab: 'general', transfer: null, row: null, error: '', last: '', el: null, body: null, hooks: {} };
 
@@ -44,6 +46,26 @@ const facts = (pairs) => h('dl', { class: 'fact-grid tx-facts' },
   pairs.filter(([, value]) => value !== null && value !== undefined && value !== '')
     .map(([term, value]) => h('div', {}, h('dt', {}, term), h('dd', {}, value instanceof Node ? value : String(value)))));
 
+/** The other transfers that seed the same data: on which tracker, under
+ *  which name when it differs, since when, and which one is the original. */
+function sharedWith(t, row) {
+  const others = Array.isArray(t.shared_with) ? t.shared_with : [];
+  if (!others.length) return null;
+  const name = row?.name || t.name;
+  const own = ROLES[t.shared_role];
+  return h('section', { class: 'tx-shared-with' },
+    h('h3', {}, 'Shared with', h('small', {}, [`${others.length} other transfer${others.length === 1 ? '' : 's'} seed the same data`,
+      own && `this one: ${own.toLowerCase()}`].filter(Boolean).join(' · '))),
+    table('Transfers that seed the same data', [['Tracker'], ['Name'], ['Added'], ['Role']], others.map((other) => {
+      const renamed = other.name && other.name !== name;
+      return h('tr', {},
+        h('td', { class: 'mono' }, h('a', { href: `#transfers/${encodeURIComponent(other.id)}`, title: 'Show this transfer' }, other.tracker_host ?? 'No tracker')),
+        cell(renamed ? other.name : 'Same name', renamed ? 'path' : 'quiet'),
+        cell(other.added_at ? dateTime(other.added_at) : '–'),
+        cell(ROLES[other.role] ?? '–', other.role ? '' : 'quiet'));
+    }), ''));
+}
+
 function general(t, row) {
   const total = Number(t.total_bytes) || Number(row?.size_bytes) || 0;
   const received = Number(t.downloaded_bytes) || 0;
@@ -54,7 +76,7 @@ function general(t, row) {
   const copy = folder ? h('button', { type: 'button', class: 'text-link tx-copy', onclick: async () => {
     try { await copyText(folder); toast('Folder copied'); } catch { toast('This browser does not allow copying here', 'bad'); }
   } }, folder) : null;
-  return facts([
+  return h('div', { class: 'tx-general' }, facts([
     ['Downloaded for', row?.title],
     ['Status', [label('transfer', t.status ?? row?.status ?? 'queued'), t.message].filter(Boolean).join(': ')],
     ['Progress', `${share(t.progress)}${total ? ` of ${formatBytes(total)}` : ''}`],
@@ -77,7 +99,7 @@ function general(t, row) {
     ['Seed only', row?.seed_only ? 'Yes: it checks and shares files already here' : null],
     ['Info hash', (Array.isArray(t.info_hashes) ? t.info_hashes : [t.id]).join('\n')],
     ['Save folder', copy],
-  ]);
+  ]), sharedWith(t, row));
 }
 
 function trackers(t) {

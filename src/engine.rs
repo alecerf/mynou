@@ -783,6 +783,7 @@ impl Engine {
     pub fn transfer_page(&self, id: &str, after: Option<&str>, limit: usize) -> Result<Value> {
         let deadline = storage::deadline();
         let value = self.native_client()?.transfer_until(id, deadline)?;
+        let value = self.with_shares(value, id, deadline);
         self.with_requests(value, id, after, limit, Some(deadline))
     }
 

@@ -6,7 +6,11 @@
 //! record, again only when that record changed, and its metadata is read
 //! once: name, size, trackers and folder never change for a torrent. Speeds
 //! are measured here, between two readings of each transfer's counters at
-//! least `SAMPLE` apart, whoever asks.
+//! least `SAMPLE` apart, whoever asks. The transfers that seed the same data
+//! are grouped here too, again only when one of them came, left or moved.
+#[path = "rows/shares.rs"]
+mod shares;
+
 use super::*;
 use crate::json::Value as Json;
 use std::cmp::Ordering as Cmp;
@@ -33,6 +37,20 @@ pub(crate) struct Cache {
     ids: Vec<String>,
     revision: Option<u64>,
     meters: BTreeMap<String, Meter>,
+    /// The device and inode of each transfer's files, from its checkpoint.
+    identities: BTreeMap<String, Identity>,
+    /// The transfers that seed the same data, as of the summaries and
+    /// identities above, unless `regroup` says they changed since.
+    groups: shares::Groups,
+    regroup: bool,
+}
+
+/// The device and inode of a transfer's files, as its checkpoint says.
+struct Identity {
+    /// Whether the transfer was complete, and checking, when it was read:
+    /// a check that ends or a download that completes saves another.
+    read_when: (bool, bool),
+    inodes: Vec<(u64, u64)>,
 }
 
 /// A torrent's identity, files and place, read once.
@@ -53,8 +71,21 @@ struct Summary {
     seed_only: bool,
     /// The transfer whose files a cross-seed reuses.
     source_id: Option<String>,
+    /// Downloaded by Mynou into a folder of its own, not added to a folder
+    /// and not a cross-seed.
+    own: bool,
     /// Built from the metadata: a magnet still waiting for it is read again.
     complete: bool,
+}
+
+impl Summary {
+    /// Whether the two say the same of where the transfer's data is.
+    fn same_place(&self, other: &Self) -> bool {
+        self.folder == other.folder
+            && self.files == other.files
+            && self.source_id == other.source_id
+            && self.own == other.own
+    }
 }
 
 /// What a catalog record says of a transfer that is not loaded.
@@ -131,6 +162,10 @@ pub(crate) struct Row {
     pub folder: String,
     pub message: String,
     pub priority: i32,
+    /// The key of the transfers that seed the same data as this one.
+    pub shared_group: Option<String>,
+    /// How many other transfers seed the same data.
+    pub shared_count: usize,
 }
 
 /// Every row, and what all of them move together.
@@ -141,9 +176,18 @@ pub(crate) struct Table {
 }
 
 impl Row {
-    /// The group a status belongs to, as the table's filters name it.
+    /// The group a status belongs to, as the table's filters name it. A
+    /// transfer whose trackers last answered with an error, and none without,
+    /// is errored, whatever it does: that swarm no longer lists it. Only the
+    /// report changes; the transfer runs as before. A paused transfer
+    /// contacts no tracker, so it stays paused unless the last answer it had
+    /// was an error.
     pub fn state(&self) -> &'static str {
-        state_of(self.status)
+        if self.tracker_status == "error" {
+            "errored"
+        } else {
+            state_of(self.status)
+        }
     }
     /// Seconds left at the current download speed, while downloading.
     pub fn eta(&self) -> Option<u64> {
@@ -202,6 +246,8 @@ impl Row {
         value.insert("folder", self.folder.as_str());
         value.insert("message", self.message.as_str());
         value.insert("priority", Json::Number(f64::from(self.priority)));
+        value.insert("shared_group", text(&self.shared_group));
+        value.insert("shared_count", Json::Number(self.shared_count as f64));
         value
     }
 }
@@ -228,6 +274,9 @@ const STATES: [&str; 7] = [
     "errored",
     "finished",
 ];
+/// Filters over every status: transfers added to seed only, and those whose
+/// data other transfers seed too.
+const EXTRA_STATES: [&str; 2] = ["seed_only", "cross_seeded"];
 const TRACKER_STATES: [&str; 7] = [
     "working",
     "warning",
@@ -323,6 +372,7 @@ fn summary_of(config: &DownloadConfig, job: &Job) -> Summary {
         added_at: None,
         seed_only: job.check.seed_only,
         source_id: job.cross_seed.as_ref().map(|seed| seed.source_id.clone()),
+        own: job.check.folder.is_none() && job.cross_seed.is_none(),
         complete: job.meta.is_some(),
     }
 }
@@ -616,6 +666,7 @@ impl Client {
                     let known = cache.summaries.get(id);
                     if known.is_none_or(|summary| !summary.complete) {
                         let summary = summary_of(&self.config, job);
+                        cache.regroup |= known.is_none_or(|known| !known.same_place(&summary));
                         cache.summaries.insert(id.clone(), summary);
                         fresh.push(id.clone());
                     }
@@ -656,6 +707,7 @@ impl Client {
                 },
             };
             cache.summaries.insert(id.clone(), summary);
+            cache.regroup = true;
             fresh.push(id.clone());
         }
         for id in fresh {
@@ -664,9 +716,62 @@ impl Client {
                 summary.added_at = at;
             }
         }
+        // The device and inode of a transfer's files are read from its
+        // checkpoint again only once a check ended or a download completed.
+        let mut unread = Vec::new();
+        for raw in &raws {
+            let (id, when) = match raw {
+                Raw::Loaded(live) => (&live.id, (live.complete, live.status == "verifying")),
+                Raw::Stored(id) => {
+                    let stored = cache.stored.get(id);
+                    let complete = stored.is_some_and(|known| known.ready || known.selected_ready);
+                    (id, (complete, false))
+                }
+            };
+            if cache
+                .identities
+                .get(id)
+                .is_none_or(|known| known.read_when != when)
+            {
+                unread.push((id.clone(), when));
+            }
+        }
+        for (id, read_when) in unread {
+            let inodes = check::identities(&self.config, &id);
+            let known = cache.identities.get(&id);
+            cache.regroup |= known.map_or(!inodes.is_empty(), |known| known.inodes != inodes);
+            cache.identities.insert(id, Identity { read_when, inodes });
+        }
         let listed: BTreeSet<&str> = cache.ids.iter().map(String::as_str).collect();
+        let summaries = cache.summaries.len();
         cache.summaries.retain(|id, _| listed.contains(id.as_str()));
+        cache.regroup |= cache.summaries.len() != summaries;
+        cache
+            .identities
+            .retain(|id, _| listed.contains(id.as_str()));
         cache.stored.retain(|id, _| listed.contains(id.as_str()));
+        if cache.regroup {
+            let places: Vec<shares::Place> = cache
+                .ids
+                .iter()
+                .take(MAX_ROWS)
+                .filter_map(|id| {
+                    let summary = cache.summaries.get(id)?;
+                    let inodes = cache.identities.get(id);
+                    Some(shares::Place {
+                        id,
+                        folder: &summary.folder,
+                        files: &summary.files,
+                        source_id: summary.source_id.as_deref(),
+                        own: summary.own,
+                        inodes: inodes.map_or(&[][..], |known| known.inodes.as_slice()),
+                        added_at: summary.added_at,
+                    })
+                })
+                .collect();
+            cache.groups = shares::Groups::build(&places);
+            cache.regroup = false;
+        }
         let loaded: BTreeSet<String> = raws
             .iter()
             .filter_map(|raw| match raw {
@@ -786,7 +891,66 @@ impl Client {
                 }
             });
         }
+        for row in &mut rows {
+            if let Some(group) = cache.groups.of(&row.id) {
+                row.shared_group = Some(group.key.clone());
+                row.shared_count = group.members.len() - 1;
+            }
+        }
         Ok(Table { rows, truncated })
+    }
+
+    /// What `GET /api/transfers/{id}` says of the transfers that seed the
+    /// same data as `id`: its own role among them, and each of the others,
+    /// the oldest first. The table is read again first when the catalog
+    /// changed since it was last read. It gives up at `deadline` behind a
+    /// lock another call holds.
+    pub(crate) fn shares(&self, id: &str, deadline: Instant) -> Result<(Json, Json)> {
+        use crate::storage::lock_until;
+        const TABLE: &str = "Transfer table lock is poisoned";
+        let current = {
+            let cache = lock_until(&self.rows, deadline, TABLE)?;
+            let poisoned = "Native transfer index lock is poisoned";
+            let revision = lock_until(&self.index, deadline, poisoned)?.revision()?;
+            cache.revision == Some(revision) && !cache.regroup
+        };
+        if !current {
+            self.rows(deadline)?;
+        }
+        let cache = lock_until(&self.rows, deadline, TABLE)?;
+        let Some(group) = cache.groups.of(id) else {
+            return Ok((Json::Null, Json::Array(Vec::new())));
+        };
+        let role = |member: &shares::Member| member.role.map_or(Json::Null, Json::from);
+        let text = |value: Option<&String>| value.cloned().map_or(Json::Null, Json::String);
+        let mut own = Json::Null;
+        let mut others = Vec::new();
+        for member in &group.members {
+            if member.id == id {
+                own = role(member);
+                continue;
+            }
+            let summary = cache.summaries.get(&member.id);
+            let added = summary.and_then(|summary| summary.added_at);
+            let mut value = Json::object();
+            value.insert("id", member.id.as_str());
+            // A host only: an announce URL may carry a private passkey.
+            value.insert(
+                "tracker_host",
+                text(summary.and_then(|summary| summary.tracker.as_ref())),
+            );
+            value.insert(
+                "name",
+                text(summary.and_then(|summary| summary.name.as_ref())),
+            );
+            value.insert(
+                "added_at",
+                added.map_or(Json::Null, |at| Json::Number(at as f64)),
+            );
+            value.insert("role", role(member));
+            others.push(value);
+        }
+        Ok((own, Json::Array(others)))
     }
 }
 
@@ -842,7 +1006,8 @@ impl Sort {
 /// The filters, order and page of a `GET /api/transfers/rows`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct RowQuery {
-    /// A group of `STATES`, or `seed_only`.
+    /// A group of `STATES`, `seed_only`, or `cross_seeded` for the
+    /// transfers whose data other transfers seed too.
     pub state: Option<String>,
     /// A tracker host, matched whole and in any case.
     pub tracker: Option<String>,
@@ -877,7 +1042,10 @@ impl RowQuery {
                     .filter(|n| *n <= limit && (value == "0" || !value.starts_with('0')))
             };
             match name {
-                "state" if value == "seed_only" || STATES.contains(&value.as_str()) => {
+                "state"
+                    if EXTRA_STATES.contains(&value.as_str())
+                        || STATES.contains(&value.as_str()) =>
+                {
                     query.state = Some(value);
                 }
                 "state" if value == "all" => {}
@@ -922,10 +1090,10 @@ impl RowQuery {
 
     fn keeps(&self, row: &Row) -> bool {
         if let Some(state) = &self.state {
-            let kept = if state == "seed_only" {
-                row.seed_only
-            } else {
-                row.state() == state.as_str()
+            let kept = match state.as_str() {
+                "seed_only" => row.seed_only,
+                "cross_seeded" => row.shared_count > 0,
+                state => row.state() == state,
             };
             if !kept {
                 return false;
@@ -1035,7 +1203,7 @@ fn compare(a: &Row, b: &Row, sort: Sort, descending: bool) -> Cmp {
 /// order and page, with counts and speeds over every transfer.
 pub(crate) fn respond(table: Table, query: &RowQuery, free_bytes: Option<u64>) -> Json {
     let mut counts = BTreeMap::new();
-    for state in STATES.iter().chain(["seed_only"].iter()) {
+    for state in STATES.iter().chain(EXTRA_STATES.iter()) {
         counts.insert((*state).to_owned(), Json::Number(0.0));
     }
     let mut down = 0_u64;
@@ -1043,10 +1211,11 @@ pub(crate) fn respond(table: Table, query: &RowQuery, free_bytes: Option<u64>) -
     for row in &table.rows {
         down = down.saturating_add(row.down_bps);
         up = up.saturating_add(row.up_bps);
-        for state in [Some(row.state()), row.seed_only.then_some("seed_only")]
-            .into_iter()
-            .flatten()
-        {
+        let extra = [
+            row.seed_only.then_some("seed_only"),
+            (row.shared_count > 0).then_some("cross_seeded"),
+        ];
+        for state in [Some(row.state())].into_iter().chain(extra).flatten() {
             if let Some(Json::Number(count)) = counts.get_mut(state) {
                 *count += 1.0;
             }
@@ -1200,13 +1369,15 @@ mod tests {
         assert_eq!(all.get("down_bps").and_then(Json::as_u64), Some(50));
         assert_eq!(all.get("up_bps").and_then(Json::as_u64), Some(2_000));
         let counts = all.get("counts").unwrap();
+        // Its tracker's error makes the transfer that downloads errored.
         for (state, count) in [
             ("seeding", 1),
-            ("downloading", 1),
+            ("downloading", 0),
             ("paused", 1),
             ("finished", 1),
-            ("errored", 0),
+            ("errored", 1),
             ("seed_only", 1),
+            ("cross_seeded", 0),
         ] {
             let found = counts.get(state).and_then(Json::as_u64);
             assert_eq!(found, Some(count), "{state}");
@@ -1223,7 +1394,8 @@ mod tests {
         );
         let second = &all.get("rows").unwrap().as_array().unwrap()[1];
         let text = |key: &str| second.get(key).and_then(Json::as_str);
-        assert_eq!(text("state"), Some("downloading"));
+        assert_eq!(text("state"), Some("errored"));
+        assert_eq!(text("status"), Some("downloading"));
         assert_eq!(text("size_bytes"), Some("1000"));
         assert_eq!(text("tracker_message"), Some("Unregistered torrent"));
         assert_eq!(text("category"), Some("series"));
@@ -1304,6 +1476,100 @@ mod tests {
                 .and_then(Json::as_u64),
             Some(1)
         );
+    }
+
+    #[test]
+    fn a_tracker_error_makes_a_transfer_errored_while_it_keeps_its_status() {
+        let mut refused = row("e", "Synthetic Echo", "ready");
+        refused.tracker_status = "error";
+        refused.tracker_message = Some("Synthetic refusal".into());
+        let mut warned = row("f", "Synthetic Foxtrot", "ready");
+        warned.tracker_status = "warning";
+        // Paused: no tracker is contacted, so only an error it last had counts.
+        let mut quiet = row("g", "Synthetic Golf", "paused");
+        quiet.tracker_status = "idle";
+        let mut refused_before = row("h", "Synthetic Hotel", "paused");
+        refused_before.tracker_status = "error";
+        let table = || Table {
+            rows: vec![
+                refused.clone(),
+                warned.clone(),
+                quiet.clone(),
+                refused_before.clone(),
+            ],
+            truncated: false,
+        };
+        let all = respond(table(), &RowQuery::default(), None);
+        let counts = all.get("counts").unwrap();
+        for (state, count) in [("errored", 2), ("seeding", 1), ("paused", 1)] {
+            let found = counts.get(state).and_then(Json::as_u64);
+            assert_eq!(found, Some(count), "{state}");
+        }
+        let rows = all.get("rows").and_then(Json::as_array).unwrap();
+        let field = |at: usize, key: &str| rows[at].get(key).and_then(Json::as_str).unwrap();
+        assert_eq!(
+            (field(0, "state"), field(0, "status")),
+            ("errored", "ready")
+        );
+        assert_eq!(field(0, "tracker_message"), "Synthetic refusal");
+        assert_eq!(
+            (field(1, "state"), field(1, "status")),
+            ("seeding", "ready")
+        );
+        assert_eq!(
+            (field(2, "state"), field(2, "status")),
+            ("paused", "paused")
+        );
+        assert_eq!(
+            (field(3, "state"), field(3, "status")),
+            ("errored", "paused")
+        );
+        // The filter the pages use agrees with the counts.
+        let query = |text: &str| respond(table(), &RowQuery::parse(text).unwrap(), None);
+        let errored = query("state=errored&sort=name");
+        assert_eq!(ids(&errored), ["Synthetic Echo", "Synthetic Hotel"]);
+        assert_eq!(errored.get("matched").and_then(Json::as_u64), Some(2));
+        assert_eq!(ids(&query("state=seeding")), ["Synthetic Foxtrot"]);
+        assert_eq!(ids(&query("state=paused")), ["Synthetic Golf"]);
+        // A sort by status puts them with the other errors, last.
+        assert_eq!(
+            ids(&query("sort=status")),
+            [
+                "Synthetic Foxtrot",
+                "Synthetic Golf",
+                "Synthetic Hotel",
+                "Synthetic Echo"
+            ]
+        );
+    }
+
+    #[test]
+    fn rows_name_the_group_of_the_transfers_that_seed_their_data() {
+        let shared = || {
+            let mut table = table();
+            let key = table.rows[0].id.clone();
+            for at in [0, 2] {
+                table.rows[at].shared_group = Some(key.clone());
+                table.rows[at].shared_count = 1;
+            }
+            table
+        };
+        let key = "a".repeat(40);
+        let all = respond(shared(), &RowQuery::default(), None);
+        let counts = all.get("counts").unwrap();
+        assert_eq!(counts.get("cross_seeded").and_then(Json::as_u64), Some(2));
+        let rows = all.get("rows").and_then(Json::as_array).unwrap();
+        for (at, group, count) in [(0, Some(key.as_str()), 1), (1, None, 0), (2, Some(&key), 1)] {
+            assert_eq!(rows[at].get("shared_group").and_then(Json::as_str), group);
+            assert_eq!(
+                rows[at].get("shared_count").and_then(Json::as_u64),
+                Some(count)
+            );
+        }
+        assert_eq!(rows[1].get("shared_group"), Some(&Json::Null));
+        let query = RowQuery::parse("state=cross_seeded").unwrap();
+        let kept = respond(shared(), &query, None);
+        assert_eq!(ids(&kept), ["Synthetic Alpha", "Synthetic Charlie"]);
     }
 
     #[test]
