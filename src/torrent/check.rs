@@ -188,6 +188,7 @@ impl Checkpoint {
 
 /// Each file of the torrent as it is now under `base`.
 fn stamps(meta: &Meta, base: &Path) -> Result<Vec<Option<Stamp>>> {
+    let _call = storage::enter(Root::Downloads);
     meta.files
         .iter()
         .map(|file| -> Result<Option<Stamp>> {

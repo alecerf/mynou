@@ -48,7 +48,11 @@ pub use inspection::{MetadataFile, TorrentMetadata, inspect_metadata};
 pub use link::{LINK_OTHER_DISK, LINK_TAKEN};
 pub use selection::{FileSelection, SelectionUpdate};
 
-use crate::{Result, bencode::Value};
+use crate::{
+    Result,
+    bencode::Value,
+    storage::{self, Root},
+};
 use metainfo::{BLOCK, MAX_META, Meta, confined};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -669,6 +673,7 @@ fn job_base(config: &DownloadConfig, job: &Job) -> PathBuf {
 /// private; a folder a torrent was added to is the user's: created when it is
 /// missing, never changed.
 fn prepare_base(base: &Path, own: bool) -> Result<()> {
+    let _call = storage::enter(Root::Downloads);
     if own {
         return mkdir_private(base);
     }
@@ -705,6 +710,7 @@ pub fn pause_persisted(config: &DownloadConfig, id: &str) -> Result<()> {
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    let _call = storage::enter(Root::State);
     let parent = path.parent().ok_or("State path has no parent directory")?;
     mkdir_private(parent)?;
     match fs::symlink_metadata(path) {
@@ -1500,6 +1506,7 @@ pub fn index_handmade_transfer(config: &DownloadConfig, id: &str) -> Result<()> 
 }
 
 fn load_job(config: &DownloadConfig, id: &str) -> Result<Job> {
+    let _call = storage::enter(Root::State);
     if ![40, 64].contains(&id.len())
         || !id.bytes().all(|b| b.is_ascii_hexdigit())
         || id != id.to_ascii_lowercase()
@@ -1973,11 +1980,14 @@ impl Client {
         ClientIdentity::validate_all(&mode.identities)?;
         let download = Arc::new(RateGate::new(policy.download_limit_bps)?);
         let upload = Arc::new(RateGate::new(policy.upload_limit_bps)?);
-        mkdir_private(&config.state_dir)?;
-        mkdir_private(&config.data_dir)?;
+        // A folder that does not answer holds the opening here: status
+        // tells, as it does for every file system call on these folders.
+        storage::during(Root::State, || mkdir_private(&config.state_dir))?;
+        storage::during(Root::Downloads, || mkdir_private(&config.data_dir))?;
         let listener = network.listen(SocketAddr::from(([0, 0, 0, 0], config.listen_port)))?;
         config.listen_port = listener.port();
-        let index = Arc::new(Mutex::new(index::TransferIndex::open(&mut config)?));
+        let index = storage::during(Root::State, || index::TransferIndex::open(&mut config))?;
+        let index = Arc::new(Mutex::new(index));
         let map = BTreeMap::new();
         let jobs = Arc::new(Mutex::new(map));
         let stop = Arc::new(AtomicBool::new(false));
@@ -2705,6 +2715,15 @@ impl Client {
         let job = jobs.get(id).ok_or("Unknown download")?;
         Ok(self.transfer_json(id, job))
     }
+    /// As `transfer`, giving up at `until` behind a lock another call holds,
+    /// as one that waits on a disk that does not answer.
+    pub(crate) fn transfer_until(&self, id: &str, until: Instant) -> Result<crate::json::Value> {
+        let poisoned = "BitTorrent state lock is poisoned";
+        let mut jobs = crate::storage::lock_until(&self.jobs, until, poisoned)?;
+        self.load(&mut jobs, id)?;
+        let job = jobs.get(id).ok_or("Unknown download")?;
+        Ok(self.transfer_json(id, job))
+    }
     fn transfer_json(&self, id: &str, job: &Job) -> crate::json::Value {
         let mut value = transfer_value(
             job,
@@ -2730,82 +2749,91 @@ impl Client {
             .ok_or("Missing transfer page")?)
     }
     pub fn transfers_page(&self, limit: usize, after: Option<&str>) -> Result<crate::json::Value> {
+        self.transfers_page_until(limit, after, crate::storage::deadline())
+    }
+    /// One page of transfers, giving up at `deadline` behind a lock another
+    /// call holds. A transfer not loaded is read from its state, and its
+    /// files are looked at, after the state lock is released: a disk that
+    /// does not answer then holds this answer only, not the transfer
+    /// manager, the peers and status, which need that lock.
+    pub(crate) fn transfers_page_until(
+        &self,
+        limit: usize,
+        after: Option<&str>,
+        deadline: Instant,
+    ) -> Result<crate::json::Value> {
         use crate::json::Value as Json;
-        let jobs = self
-            .jobs
-            .lock()
-            .map_err(|_| "BitTorrent state lock is poisoned")?;
-        let (ids, next, total, sequence) = self
-            .index
-            .lock()
-            .map_err(|_| "Native transfer index lock is poisoned")?
-            .page(after, limit)?;
-        let mut values = Vec::with_capacity(ids.len());
-        for (position, id) in ids.iter().enumerate() {
-            if let Some(job) = jobs.get(id) {
-                values.push(transfer_value(
-                    job,
-                    position,
-                    &self.policy.policy,
-                    &self.config,
-                    &self.policy.seed_queue,
-                ));
-            } else {
-                match indexed_job(&self.config, &self.index, id, &self.policy.policy) {
-                    Ok(job) => values.push(transfer_value(
-                        &job,
-                        position,
-                        &self.policy.policy,
-                        &self.config,
-                        &self.policy.seed_queue,
-                    )),
-                    Err(error) => {
-                        // A damaged inactive metadata file must not hide every
-                        // following transfer by preventing a continuation page.
-                        // The descriptor remains authenticated by the index;
-                        // reporting it grants no payload or network authority.
-                        let record = self
-                            .index
-                            .lock()
-                            .map_err(|_| "Native transfer index lock is poisoned")?
-                            .get(id)?
-                            .ok_or("Missing indexed transfer")?;
-                        let mut value = record.control.to_json();
-                        value.insert("ready", false);
-                        value.insert("selected_ready", false);
-                        value.insert("running", false);
-                        value.insert("failed", true);
-                        value.insert("paused", record.paused || record.control.user_paused);
-                        value.insert("status", "failed");
-                        value.insert("seed_only", record.cross_seed);
-                        value.insert("cross_seed_source_id", Json::Null);
-                        value.insert("queue_position", Json::Number(position as f64));
-                        value.insert("progress", Json::Number(0.0));
-                        value.insert("verified_bytes", "0");
-                        value.insert("message", error);
-                        value.insert("files", Json::Array(Vec::new()));
-                        values.push(value);
+        use crate::storage::lock_until;
+        const INDEX: &str = "Native transfer index lock is poisoned";
+        let (mut values, cold, next, total, sequence, (active, left)) = {
+            let jobs = lock_until(&self.jobs, deadline, "BitTorrent state lock is poisoned")?;
+            let mut index = lock_until(&self.index, deadline, INDEX)?;
+            let (ids, next, total, sequence) = index.page(after, limit)?;
+            drop(index);
+            let mut values = Vec::with_capacity(ids.len());
+            let mut cold = Vec::new();
+            for (position, id) in ids.into_iter().enumerate() {
+                match jobs.get(&id) {
+                    Some(job) => values.push(Some(self.listed(job, position))),
+                    None => {
+                        values.push(None);
+                        cold.push((position, id));
                     }
                 }
             }
+            (values, cold, next, total, sequence, incoming(&jobs))
+        };
+        for (position, id) in cold {
+            let value = match indexed_job(&self.config, &self.index, &id, &self.policy.policy) {
+                Ok(job) => self.listed(&job, position),
+                Err(error) => {
+                    // A damaged inactive metadata file must not hide every
+                    // following transfer by preventing a continuation page.
+                    // The descriptor remains authenticated by the index;
+                    // reporting it grants no payload or network authority.
+                    let record = lock_until(&self.index, deadline, INDEX)?
+                        .get(&id)?
+                        .ok_or("Missing indexed transfer")?;
+                    let mut value = record.control.to_json();
+                    value.insert("ready", false);
+                    value.insert("selected_ready", false);
+                    value.insert("running", false);
+                    value.insert("failed", true);
+                    value.insert("paused", record.paused || record.control.user_paused);
+                    value.insert("status", "failed");
+                    value.insert("seed_only", record.cross_seed);
+                    value.insert("cross_seed_source_id", Json::Null);
+                    value.insert("queue_position", Json::Number(position as f64));
+                    value.insert("progress", Json::Number(0.0));
+                    value.insert("verified_bytes", "0");
+                    value.insert("message", error);
+                    value.insert("files", Json::Array(Vec::new()));
+                    value
+                }
+            };
+            values[position] = Some(value);
         }
-        let (active, left) = incoming(&jobs);
+        let transfers = values.into_iter().flatten().collect();
         let mut page = Json::object();
-        page.insert("transfers", Json::Array(values));
+        page.insert("transfers", Json::Array(transfers));
         page.insert("next", next.map(Json::String).unwrap_or(Json::Null));
         page.insert("total", Json::Number(total as f64));
         page.insert("active", Json::Number(active as f64));
         page.insert("left_bytes", left.to_string());
         page.insert("sequence", sequence.to_string());
-        page.insert(
-            "revision",
-            self.index
-                .lock()
-                .map_err(|_| "Native transfer index lock is poisoned")?
-                .revision()?
-                .to_string(),
-        );
+        let revision = lock_until(&self.index, deadline, INDEX)?.revision()?;
+        page.insert("revision", revision.to_string());
         Ok(page)
+    }
+    /// A transfer as a page of transfers lists it, at `position`.
+    fn listed(&self, job: &Job, position: usize) -> crate::json::Value {
+        transfer_value(
+            job,
+            position,
+            &self.policy.policy,
+            &self.config,
+            &self.policy.seed_queue,
+        )
     }
     pub fn check(&self, id: &str) -> Result<DownloadStatus> {
         let mut jobs = self
@@ -3519,8 +3547,11 @@ fn download_room(config: &DownloadConfig, full_at: u64) -> Option<String> {
     if config.min_free_bytes == 0 {
         return None;
     }
+    // Read on a thread of its own: a download folder that does not answer
+    // must not hold this manager, which schedules every announce and seed.
     crate::disk::short(
         &config.data_dir,
+        Root::Downloads,
         0,
         config.min_free_bytes,
         "in the download folder",
@@ -4516,7 +4547,8 @@ fn prepare_selected_files(
                         return Err("Special media directories are not allowed".into());
                     }
                 } else {
-                    fs::create_dir(&current).map_err(|_| "Could not create media directory")?;
+                    storage::during(Root::Downloads, || fs::create_dir(&current))
+                        .map_err(|_| "Could not create media directory")?;
                 }
             }
         }
@@ -4527,8 +4559,7 @@ fn prepare_selected_files(
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let file = options
-            .open(&path)
+        let file = storage::during(Root::Downloads, || options.open(&path))
             .map_err(|_| "Could not open media file")?;
         let metadata = file.metadata().map_err(|_| "Media file is inaccessible")?;
         if !metadata.is_file() {
@@ -4674,7 +4705,8 @@ fn media_files(
     move |index| {
         let path = confined(base, &meta.files[index].path)?;
         readable_media_file(&path)?;
-        let file = File::open(path).map_err(|_| "Could not read media file")?;
+        let file = storage::during(Root::Downloads, || File::open(path))
+            .map_err(|_| "Could not read media file")?;
         Ok(Some((file, "Truncated media read")))
     }
 }
@@ -4779,7 +4811,8 @@ fn write_piece(meta: &Meta, base: &Path, index: usize, data: &[u8]) -> Result<()
         let path = confined(base, &f.path)?;
         if shared_file(&path)?.is_some() {
             // Never written: a verified piece only needs the bytes it holds.
-            let mut file = File::open(&path).map_err(|_| "Could not read media file")?;
+            let mut file = storage::during(Root::Downloads, || File::open(&path))
+                .map_err(|_| "Could not read media file")?;
             let offset = SeekFrom::Start(a - f.offset);
             file.seek(offset).map_err(|_| SHARED)?;
             let mut held = vec![0; block.len().min(CHUNK)];
@@ -4793,10 +4826,10 @@ fn write_piece(meta: &Meta, base: &Path, index: usize, data: &[u8]) -> Result<()
             continue;
         }
         inspect_media_file(&path)?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(path)
-            .map_err(|_| "Could not write media file")?;
+        let mut options = OpenOptions::new();
+        options.write(true);
+        let opened = storage::during(Root::Downloads, || options.open(path));
+        let mut file = opened.map_err(|_| "Could not write media file")?;
         file.seek(SeekFrom::Start(a - f.offset))
             .and_then(|_| file.write_all(block))
             .map_err(|error| write_error(&error, "Could not write media file"))?;

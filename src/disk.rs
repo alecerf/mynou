@@ -5,10 +5,15 @@
 //! the only call outside the standard library, and the only `unsafe` code
 //! besides the SHA instructions.
 
+use crate::storage::{self, Root};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// What every error that waits for disk space starts with. A job with such
 /// an error spends no attempt, and a transfer with it is not failed.
@@ -52,6 +57,94 @@ pub fn free_bytes(path: &Path) -> io::Result<u64> {
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
     let stats = stats(&File::open(existing)?)?;
     Ok(stats.bavail.saturating_mul(u64::from(stats.bsize)))
+}
+
+/// How old a reading of free space shown by the API or checked by the
+/// transfer manager may be.
+pub(crate) const FREE_FRESH: Duration = Duration::from_secs(5);
+/// How long a caller waits for a reading of free space before it goes on
+/// with the last one, or none.
+const PROBE_WAIT: Duration = Duration::from_secs(1);
+/// Folders whose last reading is kept; beyond, idle ones are forgotten.
+const PROBES_KEPT: usize = 32;
+
+/// The free space last read on the disk of a folder.
+#[derive(Default)]
+struct Probe {
+    bytes: Option<u64>,
+    read_at: Option<Instant>,
+    /// When the reading in flight started.
+    running: Option<Instant>,
+}
+
+/// Readings by folder. Never held across a reading.
+static PROBES: Mutex<BTreeMap<PathBuf, Probe>> = Mutex::new(BTreeMap::new());
+/// Signalled when a reading ends.
+static READ: Condvar = Condvar::new();
+
+/// Bytes free for Mynou on the disk holding `path`, read `fresh` ago at
+/// most, or `None` while unknown. The disk is read on a thread of its own,
+/// noted as a call on `root`: a disk that does not answer holds that thread
+/// only. A caller waits for it `PROBE_WAIT` at most, then goes on with the
+/// last reading; while a reading has not returned, none other starts, and
+/// later callers do not wait for it.
+pub(crate) fn free_bytes_within(path: &Path, root: Root, fresh: Duration) -> Option<u64> {
+    let called = Instant::now();
+    let mut probes = PROBES.lock().ok()?;
+    if !probes.contains_key(path) {
+        if probes.len() >= PROBES_KEPT {
+            probes.retain(|_, probe| probe.running.is_some());
+        }
+        probes.insert(path.to_path_buf(), Probe::default());
+    }
+    loop {
+        let probe = probes.get_mut(path)?;
+        let read_at = probe.read_at;
+        if read_at.is_some_and(|at| at >= called || at.elapsed() < fresh) {
+            return probe.bytes;
+        }
+        let started = match probe.running {
+            Some(started) => started,
+            None => {
+                let started = Instant::now();
+                probe.running = Some(started);
+                let folder = path.to_path_buf();
+                let spawned = thread::Builder::new().spawn(move || {
+                    let bytes = storage::during(root, || free_bytes(&folder)).ok();
+                    if let Ok(mut probes) = PROBES.lock()
+                        && let Some(probe) = probes.get_mut(&folder)
+                    {
+                        probe.bytes = bytes;
+                        probe.read_at = Some(Instant::now());
+                        probe.running = None;
+                    }
+                    READ.notify_all();
+                });
+                if spawned.is_err() {
+                    probe.running = None;
+                    return probe.bytes;
+                }
+                started
+            }
+        };
+        // A reading that outlasted `PROBE_WAIT` holds no one any more.
+        let until = started + PROBE_WAIT;
+        let now = Instant::now();
+        if now >= until {
+            return probe.bytes;
+        }
+        probes = READ.wait_timeout(probes, until - now).ok()?.0;
+    }
+}
+
+/// Whether a reading of the free space of `path` has not returned yet.
+#[cfg(test)]
+pub(crate) fn reading(path: &Path) -> bool {
+    PROBES
+        .lock()
+        .unwrap()
+        .get(path)
+        .is_some_and(|probe| probe.running.is_some())
 }
 
 /// Whether `file` is on an APFS volume. Asking the volume of the open file
@@ -103,12 +196,19 @@ pub fn waits(error: &str) -> bool {
     error.starts_with(WAITING)
 }
 
-/// Why writing `size` more bytes to the disk holding `folder` must wait: it
-/// would leave less than `minimum` free there. `place` names the folder in
-/// the message. A disk whose free space cannot be read holds nothing back:
-/// a write that still finds it full waits all the same.
-pub fn short(folder: &Path, size: u64, minimum: u64, place: &str) -> Option<String> {
-    let free = free_bytes(folder).ok()?;
+/// Why writing `size` more bytes to the disk holding `folder`, under `root`,
+/// must wait: it would leave less than `minimum` free there. `place` names
+/// the folder in the message. A disk whose free space cannot be read, or
+/// does not answer in time, holds nothing back: a write that still finds it
+/// full waits all the same.
+pub(crate) fn short(
+    folder: &Path,
+    root: Root,
+    size: u64,
+    minimum: u64,
+    place: &str,
+) -> Option<String> {
+    let free = free_bytes_within(folder, root, Duration::ZERO)?;
     (free < size.saturating_add(minimum)).then(|| {
         let needed = if size == 0 {
             String::new()
@@ -142,6 +242,35 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_that_does_not_answer_holds_no_caller() {
+        use crate::storage::tests::{Directory, release, until};
+        // Opening a FIFO for reading blocks until a writer comes, as a call
+        // on a volume that does not answer.
+        let directory = Directory::new("disk-probe");
+        let fifo = directory.0.join("volume");
+        crate::store::open_tests::fifo(&fifo);
+        let started = Instant::now();
+        assert_eq!(free_bytes_within(&fifo, Root::State, FREE_FRESH), None);
+        let waited = started.elapsed();
+        assert!(waited >= PROBE_WAIT && waited < PROBE_WAIT * 3, "{waited:?}");
+        // The reading is noted as a call on its root while it waits.
+        assert!(reading(&fifo));
+        let blocked = storage::blocked_after(PROBE_WAIT / 2);
+        assert!(blocked.iter().any(|b| b.root == Root::State), "{blocked:?}");
+        // A later caller does not wait for it, and starts no other reading.
+        let started = Instant::now();
+        assert_eq!(free_bytes_within(&fifo, Root::State, Duration::ZERO), None);
+        assert!(started.elapsed() < PROBE_WAIT / 2);
+        let writer = release(&fifo);
+        until(|| !reading(&fifo));
+        drop(writer);
+        // A disk that answers is read at once.
+        let folder = std::env::temp_dir();
+        let free = free_bytes_within(&folder, Root::State, Duration::ZERO);
+        assert!(free.is_some_and(|bytes| bytes > 0));
+    }
+
+    #[test]
     fn the_file_system_of_an_open_file_is_named_by_the_system() {
         // macOS starts from an APFS volume; its devices are on devfs.
         assert!(apfs(&File::open("/").unwrap()).unwrap());
@@ -151,8 +280,8 @@ mod tests {
     #[test]
     fn a_write_waits_only_when_it_would_leave_less_than_the_minimum() {
         let folder = std::env::temp_dir();
-        assert!(short(&folder, 0, 0, "here").is_none());
-        let message = short(&folder, 1, u64::MAX, "in the library").unwrap();
+        assert!(short(&folder, Root::Library, 0, 0, "here").is_none());
+        let message = short(&folder, Root::Library, 1, u64::MAX, "in the library").unwrap();
         assert!(waits(&message), "{message}");
         let expected = "free in the library, 0.0 GB to write";
         assert!(message.contains(expected), "{message}");

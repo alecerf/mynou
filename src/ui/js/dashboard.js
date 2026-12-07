@@ -93,7 +93,10 @@ views.dashboard = {
         $('#now-count').textContent = active ? `${active} on ${active === 1 ? 'its' : 'their'} way` : 'All quiet';
         $('#now-count').dataset.tone = active ? 'accent' : '';
       }
-      const alerts = [status.maintenance_error && `Maintenance: ${status.maintenance_error}`,
+      // Words that stay the same while the wait grows, so the alert is not redrawn.
+      const blocked = status.storage_blocked;
+      const alerts = [blocked && `File system calls on the ${blocked.root} are not returning: the volume may be unresponsive, or the system may be waiting for a privacy permission for Mynou.`,
+        status.maintenance_error && `Maintenance: ${status.maintenance_error}`,
         status.last_sync_error && `Plex watchlist: ${plexError(status.last_sync_error)}`, status.earlier_kept, ...sourceProblems(), status.stopped && 'The service is stopping.'].filter(Boolean);
       const paused = status.downloads_enabled === false && h('p', { class: 'notice', role: 'status' },
         'Downloads are off: requests wait until you turn them on in ', h('a', { href: '#settings/downloads' }, 'Settings, Downloads'), '.');

@@ -9,6 +9,7 @@
 
 use crate::Result;
 use crate::crypto::Sha256;
+use crate::storage::{self, Root};
 use crate::store::{Request, private_options, reject_symlinks, sync_directory, try_lock_file};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -1372,10 +1373,14 @@ fn import_destination(
         {
             return Err("media source must be a regular file".to_owned());
         }
-        let mut input = private_options()
-            .read(true)
-            .open(source)
-            .map_err(|error| format!("cannot access media source: {error}"))?;
+        // The calls a folder that does not answer would hold are noted, so
+        // status tells which one: the source's, then the library's.
+        let mut options = private_options();
+        options.read(true);
+        let mut input = match storage::during(Root::Downloads, || options.open(source)) {
+            Ok(input) => input,
+            Err(error) => return Err(format!("cannot access media source: {error}")),
+        };
         if !input
             .metadata()
             .map_err(|error| error.to_string())?
@@ -1383,6 +1388,7 @@ fn import_destination(
         {
             return Err("media source must be a regular file".to_owned());
         }
+        let library_call = storage::enter(Root::Library);
         create_directory(library)?;
         let lock_path = library.join(".organizer.lock");
         validate_path(&lock_path)?;
@@ -1405,11 +1411,12 @@ fn import_destination(
         {
             return Err("import lock must be a regular file".to_owned());
         }
+        drop(library_call);
         wait_for_import_lock(&lock, active)?;
         let directory = destination
             .parent()
             .ok_or_else(|| "missing destination directory".to_owned())?;
-        create_directory(directory)?;
+        storage::during(Root::Library, || create_directory(directory))?;
         if destination
             .try_exists()
             .map_err(|error| error.to_string())?

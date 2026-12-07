@@ -2,8 +2,9 @@
 //! the title it was downloaded for, and whether that is a film or a series.
 use super::{Engine, lock, try_lock};
 use crate::{
-    Result,
+    Result, disk,
     json::Value,
+    storage::{self, Root},
     store::Request,
     torrent::rows::{self, RowQuery},
 };
@@ -66,17 +67,22 @@ impl Label {
 }
 
 impl Engine {
-    /// Every transfer as a row, labelled with the requests it serves.
+    /// Every transfer as a row, labelled with the requests it serves. It
+    /// gives up after `storage::API_WAIT` behind a lock that another call
+    /// holds, as one that waits on a disk that does not answer.
     pub(crate) fn transfer_table(&self) -> Result<rows::Table> {
-        let mut table = self.native_client()?.rows()?;
+        let mut table = self.native_client()?.rows(storage::deadline())?;
         self.label_rows(&mut table.rows)?;
         Ok(table)
     }
 
-    /// The reply of `GET /api/transfers/rows`.
+    /// The reply of `GET /api/transfers/rows`. The free space is read lately
+    /// or on a thread of its own, so a disk that does not answer holds no
+    /// reply: the space is then unknown.
     pub(crate) fn transfer_rows(&self, query: &RowQuery) -> Result<Value> {
         let table = self.transfer_table()?;
-        let free = crate::disk::free_bytes(&self.config.downloads.data_dir).ok();
+        let folder = &self.config.downloads.data_dir;
+        let free = disk::free_bytes_within(folder, Root::Downloads, disk::FREE_FRESH);
         Ok(rows::respond(table, query, free))
     }
 
