@@ -61,7 +61,6 @@ const MODULES: &[(&str, &str)] = modules![
     "session",
     "settings",
     "sources",
-    "stats",
     "storage",
     "store",
     "theme",

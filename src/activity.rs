@@ -1214,6 +1214,106 @@ pub fn respond(digest: &Digest, query: &Query, names: &Names) -> Value {
     value
 }
 
+/// Days `GET /api/upcoming` covers when none are asked for, and at most.
+pub const UPCOMING_DAYS: i64 = 14;
+pub const MAX_UPCOMING_DAYS: i64 = 62;
+
+/// The window of `GET /api/upcoming`: from a day, a number of days, both
+/// ends included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Upcoming {
+    pub from: String,
+    pub to: String,
+}
+
+impl Upcoming {
+    /// `from=YYYY-MM-DD` (today by default) and `days=N`, 1 to
+    /// [`MAX_UPCOMING_DAYS`].
+    pub fn parse(text: &str) -> Result<Self> {
+        if text.len() > 256 {
+            return Err("Upcoming query is too large".into());
+        }
+        let mut fields = BTreeMap::new();
+        for pair in text.split('&').filter(|pair| !pair.is_empty()) {
+            let (name, value) = pair.split_once('=').ok_or("Invalid upcoming query")?;
+            if !["from", "days"].contains(&name) {
+                return Err(format!("Unknown upcoming query field: {name}"));
+            }
+            if fields.insert(name, value).is_some() {
+                return Err(format!("Duplicate upcoming query field: {name}"));
+            }
+        }
+        let from = match fields.get("from") {
+            Some(day) => {
+                crate::date::day(day)?;
+                (*day).to_owned()
+            }
+            None => crate::date::today(),
+        };
+        let days = match fields.get("days") {
+            Some(days) => i64::try_from(whole(days, "days")?)
+                .ok()
+                .filter(|days| (1..=MAX_UPCOMING_DAYS).contains(days))
+                .ok_or_else(|| format!("days must be 1 to {MAX_UPCOMING_DAYS}"))?,
+            None => UPCOMING_DAYS,
+        };
+        let to = crate::date::add(&from, days - 1)?;
+        Ok(Self { from, to })
+    }
+}
+
+/// Wanted films that come out within `window`, each title once, by day then
+/// title, and how many come out after it. A film's day is the UTC day of
+/// the date it can be found from.
+pub fn upcoming_films(rows: &[Row], window: &Upcoming) -> Result<(Vec<(String, Value)>, u64)> {
+    let first = crate::date::day(&window.from)?;
+    let last = crate::date::day(&window.to)?;
+    let mut seen = BTreeSet::new();
+    let mut films = Vec::new();
+    let mut later = 0_u64;
+    for row in rows {
+        if row.internal
+            || row.group != "not_released"
+            || row.request.kind != "movie"
+            || row.available_at == 0
+            || !seen.insert(row.media.as_str())
+        {
+            continue;
+        }
+        let day = i64::try_from(row.available_at / 86_400).unwrap_or(i64::MAX);
+        if day > last {
+            later += 1;
+            continue;
+        }
+        if day < first {
+            continue;
+        }
+        let date = crate::date::from_day(day)?;
+        let mut value = Value::object();
+        value.insert("kind", "movie");
+        value.insert("date", date.clone());
+        value.insert("title", report_text(&row.request.title, 4096));
+        value.insert("year", row.request.year);
+        value.insert(
+            "tmdb_id",
+            row.request.tmdb_id.map_or(Value::Null, report_integer),
+        );
+        value.insert("job_id", row.id.clone());
+        value.insert("state", row.group);
+        films.push((date, value));
+    }
+    films.sort_by(|(a, x), (b, y)| {
+        let title = |value: &Value| {
+            value
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_lowercase)
+        };
+        a.cmp(b).then_with(|| title(x).cmp(&title(y)))
+    });
+    Ok((films, later))
+}
+
 const SUBJECT_FIELDS: [&str; 5] = ["job", "kind", "tmdb_id", "season", "episode"];
 const NAMED_SUBJECT: &str = "A timeline names a job, or a kind and a TMDB ID";
 

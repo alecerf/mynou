@@ -1382,6 +1382,11 @@ pub(crate) fn route(
                 let query = crate::activity::Query::parse(query)?;
                 return Ok((200, engine.activity(&query)?));
             }
+            if method == "GET" && (path == "/api/upcoming" || path.starts_with("/api/upcoming?")) {
+                let query = path.split_once('?').map_or("", |(_, query)| query);
+                let window = crate::activity::Upcoming::parse(query)?;
+                return Ok((200, engine.upcoming(&window)?));
+            }
             if method == "GET" && path.starts_with("/api/activity/timeline?") {
                 let query = path.split_once('?').map_or("", |(_, query)| query);
                 let subject = crate::activity::Subject::parse(query)?;

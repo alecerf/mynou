@@ -196,6 +196,10 @@ impl Row {
             state_of(self.status)
         }
     }
+    /// Downloading, with bytes left, but receiving none at the last reading.
+    pub fn stalled(&self) -> bool {
+        self.status == "downloading" && self.running && self.left > 0 && self.down_bps == 0
+    }
     /// Seconds left at the current download speed, while downloading.
     pub fn eta(&self) -> Option<u64> {
         (self.status == "downloading" && self.down_bps > 0 && self.left > 0)
@@ -1224,7 +1228,8 @@ fn compare(a: &Row, b: &Row, sort: Sort, descending: bool) -> Cmp {
 }
 
 /// The reply of `GET /api/transfers/rows`: the rows the query keeps, in its
-/// order and page, with counts and speeds over every transfer.
+/// order and page, with counts and speeds over every transfer, and how many
+/// have a tracker error or wait for data that does not come.
 pub(crate) fn respond(table: Table, query: &RowQuery, free_bytes: Option<u64>) -> Json {
     let mut counts = BTreeMap::new();
     for state in STATES.iter().chain(EXTRA_STATES.iter()) {
@@ -1234,9 +1239,13 @@ pub(crate) fn respond(table: Table, query: &RowQuery, free_bytes: Option<u64>) -
     let mut up = 0_u64;
     // Each tracker host: its transfers, and those only on it.
     let mut trackers: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    let mut tracker_errors = 0_u64;
+    let mut stalled = 0_u64;
     for row in &table.rows {
         down = down.saturating_add(row.down_bps);
         up = up.saturating_add(row.up_bps);
+        tracker_errors += u64::from(row.tracker_status == "error");
+        stalled += u64::from(row.stalled());
         if let Some(host) = &row.tracker {
             let (total, only) = trackers.entry(host.as_str()).or_default();
             *total += 1;
@@ -1299,6 +1308,8 @@ pub(crate) fn respond(table: Table, query: &RowQuery, free_bytes: Option<u64>) -
     value.insert("trackers", Json::Object(hosts));
     value.insert("down_bps", Json::Number(down as f64));
     value.insert("up_bps", Json::Number(up as f64));
+    value.insert("tracker_errors", Json::Number(tracker_errors as f64));
+    value.insert("stalled", Json::Number(stalled as f64));
     value.insert(
         "free_bytes",
         free_bytes.map_or(Json::Null, |bytes| Json::String(bytes.to_string())),
@@ -1388,6 +1399,37 @@ mod tests {
     }
 
     #[test]
+    fn a_running_download_that_receives_nothing_is_stalled() {
+        let mut waiting = row("e", "Synthetic Echo", "downloading");
+        waiting.running = true;
+        waiting.left = 500;
+        let mut moving = waiting.clone();
+        moving.id = "f".repeat(40);
+        moving.down_bps = 10;
+        let mut stopped = waiting.clone();
+        stopped.id = "0".repeat(40);
+        stopped.running = false;
+        let mut done = waiting.clone();
+        done.id = "1".repeat(40);
+        done.left = 0;
+        let mut seeding = waiting.clone();
+        seeding.id = "2".repeat(40);
+        seeding.status = "ready";
+        let rows = vec![waiting, moving, stopped, done, seeding];
+        let flags: Vec<bool> = rows.iter().map(Row::stalled).collect();
+        assert_eq!(flags, [true, false, false, false, false]);
+        let table = Table {
+            rows,
+            truncated: false,
+        };
+        let all = respond(table, &RowQuery::parse("limit=1").unwrap(), None);
+        assert_eq!(all.get("stalled").and_then(Json::as_u64), Some(1));
+        assert_eq!(all.get("tracker_errors").and_then(Json::as_u64), Some(0));
+        // The counts hold over every transfer, whatever the page shows.
+        assert_eq!(all.get("rows").unwrap().as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     fn eta_and_ratio_follow_the_counters() {
         let rows = table().rows;
         assert_eq!(rows[1].eta(), Some(15));
@@ -1407,6 +1449,8 @@ mod tests {
         assert_eq!(all.get("free_bytes").and_then(Json::as_str), Some("5000"));
         assert_eq!(all.get("down_bps").and_then(Json::as_u64), Some(50));
         assert_eq!(all.get("up_bps").and_then(Json::as_u64), Some(2_000));
+        assert_eq!(all.get("tracker_errors").and_then(Json::as_u64), Some(1));
+        assert_eq!(all.get("stalled").and_then(Json::as_u64), Some(0));
         let counts = all.get("counts").unwrap();
         // Its tracker's error makes the transfer that downloads errored.
         for (state, count) in [

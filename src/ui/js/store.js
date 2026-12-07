@@ -37,7 +37,6 @@ export function emptyOrError(topic, container, empty) {
   return false;
 }
 
-export const byUpdated = (a, b) => (Number(b.updated_at) || 0) - (Number(a.updated_at) || 0);
 export const transferOf = (job) => job.download_id && itemsOf(data.get('transfers')?.data).find((t) => t.id === job.download_id);
 /** Verified and selected sizes of a transfer, from its file list. */
 export function transferSizes(transfer) {
