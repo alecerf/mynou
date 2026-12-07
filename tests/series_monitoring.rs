@@ -3,6 +3,7 @@ use crate::library_support;
 use crate::series_support;
 use library_support::Directory;
 use mynou::{
+    activity::Upcoming,
     date,
     engine::{Engine, lock},
     json::{self, Value},
@@ -144,6 +145,57 @@ fn aired_future_and_undated_episodes_keep_distinct_acquisition_states() {
         episodes(&calendar)[0].get("state"),
         Some(&Value::String("scheduled".into()))
     );
+}
+
+#[test]
+fn upcoming_lists_the_followed_episodes_of_its_window_by_day() {
+    let directory = Directory::new();
+    let today = date::today();
+    let tomorrow = date::add(&today, 1).unwrap();
+    let later = date::add(&today, 20).unwrap();
+    let catalog = Catalog::open(vec![
+        episode(1, 3, Some(&tomorrow), "Third"),
+        episode(1, 1, Some("2024-01-01"), "Aired"),
+        episode(1, 2, Some(&tomorrow), "Second"),
+        episode(1, 4, Some(&later), "Later"),
+    ]);
+    let cfg = catalog.config(&directory.0);
+    let engine = Engine::open_for_management(cfg.clone()).unwrap();
+    let record = engine.track_series(&request(), false, true).unwrap();
+    let snapshot = series_state(&cfg.store_dir);
+    let window = Upcoming::parse("").unwrap();
+    let value = engine.upcoming(&window).unwrap();
+    assert_eq!(
+        value.get("from").and_then(Value::as_str),
+        Some(today.as_str())
+    );
+    let items = value.get("items").unwrap().as_array().unwrap();
+    let numbers: Vec<_> = items
+        .iter()
+        .map(|item| item.get("episode").and_then(Value::as_u64).unwrap())
+        .collect();
+    assert_eq!(numbers, [2, 3]);
+    let first = &items[0];
+    let text = |name: &str| first.get(name).and_then(Value::as_str);
+    assert_eq!(text("kind"), Some("episode"));
+    assert_eq!(text("date"), Some(tomorrow.as_str()));
+    assert_eq!(text("title"), Some("Fixture Series"));
+    assert_eq!(text("episode_title"), Some("Second"));
+    assert_eq!(text("state"), Some("scheduled"));
+    assert_eq!(first.get("tmdb_id").and_then(Value::as_u64), Some(42));
+    assert_eq!(value.get("truncated"), Some(&Value::Bool(false)));
+    assert_eq!(value.get("films_later").and_then(Value::as_u64), Some(0));
+    let wide = engine
+        .upcoming(&Upcoming::parse("days=30").unwrap())
+        .unwrap();
+    assert_eq!(wide.get("items").unwrap().as_array().unwrap().len(), 3);
+    assert_eq!(series_state(&cfg.store_dir), snapshot);
+    // A series no longer followed has nothing coming.
+    engine
+        .configure_series(id(&record), Some(false), None, None)
+        .unwrap();
+    let quiet = engine.upcoming(&window).unwrap();
+    assert!(quiet.get("items").unwrap().as_array().unwrap().is_empty());
 }
 
 #[test]

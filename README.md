@@ -182,7 +182,7 @@ Mac.
 | **Series** | TMDB episode plans, read from Plex's catalog in a few requests when Plex is connected, automatic requests for newly aired episodes, an episode calendar, explicit numbering, season packs and multi-episode files. |
 | **Library** | Imports that never overwrite, into the folders Plex already uses, with subtitles and a length check, Plex confirmation, monitored quality upgrades, a check that finds damaged files and replaces them with a new copy, and a Storage view to free up space. |
 | **Media analysis** | Metadata of MP4/MOV, Matroska/WebM, AVI, WAV/RF64, FLAC and MP3 files. |
-| **Web interface** | Overview, Library, Transfers, Activity and Settings, updated live. Find a film or a series on TMDB and add it, as in Radarr and Sonarr. **Choose a release**, from a job or any episode of a followed series, lists what the indexers offer and why each release was kept or rejected. Plain HTML, CSS and JavaScript built into the executable, with no build step. |
+| **Web interface** | Overview, Library, Transfers, Activity and Settings, updated live. The Overview is one screen of what runs, what is stuck, what needs you, what airs or comes out in the next two weeks and what just arrived, each linked to the page where you act on it. Find a film or a series on TMDB and add it, as in Radarr and Sonarr. **Choose a release**, from a job or any episode of a followed series, lists what the indexers offer and why each release was kept or rejected. Plain HTML, CSS and JavaScript built into the executable, with no build step. |
 | **API** | Everything over HTTP under `/api`, with `/healthz` and `/readyz` for health checks. |
 
 ## Good to know
@@ -303,6 +303,32 @@ figures of each tab, group and origin, and what became of each requester's
 titles. `GET /api/activity/timeline?job=ID`, or `?kind=movie&tmdb_id=N`,
 `?kind=episode&tmdb_id=N&season=S&episode=E` or `?kind=series&tmdb_id=N`,
 tells each version of a title from its request to the library.
+</details>
+
+<details>
+<summary><strong>What does the Overview show?</strong></summary>
+
+One screen, without tabs, that says whether everything runs and what needs
+you. **Services** shows the VPN, the indexers that work, failing feeds, IRC,
+Plex, free space and updates. **Transfers** counts them by state, with their
+speeds, the transfers whose tracker reports an error and the stalled
+downloads. **Attention** lists the groups of titles that wait for you, and
+what stops Mynou itself, such as a full disk. **Upcoming** lists, day by day
+for the next 14 days, the episodes of followed series that will air and the
+wanted films that will come out. **Recent activity** shows what is being
+fetched now, then the latest imports, failures and cross-seeded transfers, with
+a small chart of what was fetched over 12 weeks. Each line opens the page where
+you act on it, such as the transfers whose tracker reports an error.
+
+Scripts read the same calendar with `GET /api/upcoming`, which takes `from`
+(a day, `YYYY-MM-DD`, today by default) and `days` (1 to 62, 14 by default). It
+answers `from`, `to`, the monitored episodes that air and the wanted films
+that come out in that window as `items`, sorted by day (each with `kind`,
+`date`, `title` and `tmdb_id`, plus `season`, `episode`, `episode_title` and
+`state` for an episode, or `year` and `job_id` for a film), up to 200
+with `truncated` saying whether more were left out, and `films_later`, the
+wanted films that come out after the window. It only reads the series
+calendar and the activity rows Mynou already keeps.
 </details>
 
 <details>
@@ -748,7 +774,9 @@ keeps the transfers whose data is on their tracker host and no other; with
 `sort`, `order`, `offset` and `limit`; each row gives `shared_count`, the
 other transfers that seed its data, `shared_group`, a key they share, and
 `only_tracker`, and the reply gives `trackers`, each host's `total` and
-`only` over every transfer. `GET /api/transfers/{id}` lists them in
+`only` over every transfer, with every transfer whose
+tracker reports an error (`tracker_errors`) and every running download that
+receives nothing (`stalled`). `GET /api/transfers/{id}` lists them in
 `shared_with`, each with its `id`, `tracker_host`, `name`, `added_at` and
 `role` (`original`, `cross_seed` or null), and gives its own `shared_role`.
 Tracker hosts never include the announce path, so passkeys stay private.
@@ -833,7 +861,7 @@ friend who left it stops being read, and what was already requested stays.
 <details>
 <summary><strong>Where are the logs?</strong></summary>
 
-In the interface: **Overview → Tracking & statistics → Read the logs**. The
+In the interface: **Logs**, in the navigation. The
 newest records come first, and new ones appear at the top as Mynou writes
 them. Choose **Errors**, **Warnings**, **Activity** or **Everything** (each
 says how many records it holds; the address keeps your choice, as
@@ -879,8 +907,7 @@ an adoption or an exclusion pass. Its counters (`jobs`, `active`, `ready`,
 `downloaded_bytes` and `uploaded_bytes`) then keep their last reading:
 `stale` is true, `stale_fields` names them and `stale_read_at` says when they
 were read. They are null only if the store has been busy since Mynou started.
-The overview dims such a figure until it is read again. The store's other
-readings say `busy`.
+The store's other readings say `busy`.
 
 Each unit of `inventory` is a queue that a scan works through. `due` counts
 its waiting work, `oldest_due_age_secs` says how long the oldest has waited,

@@ -546,3 +546,84 @@ fn a_timeline_tells_each_version_of_a_title() {
     assert_eq!(text("jobs.1.steps.1.indexer"), Some("Synthetic indexer"));
     assert_eq!(at(&answer, "truncated").as_bool(), Some(false));
 }
+
+#[test]
+fn the_upcoming_window_is_a_bounded_range_of_days() {
+    let window = Upcoming::parse("from=2026-12-28&days=7").unwrap();
+    assert_eq!(
+        (window.from.as_str(), window.to.as_str()),
+        ("2026-12-28", "2027-01-03")
+    );
+    let one = Upcoming::parse("days=1&from=2024-02-29").unwrap();
+    assert_eq!(one.to, "2024-02-29");
+    let default = Upcoming::parse("").unwrap();
+    assert_eq!(default.from, crate::date::today());
+    assert_eq!(
+        default.to,
+        crate::date::add(&default.from, UPCOMING_DAYS - 1).unwrap()
+    );
+    for invalid in [
+        "days=0",
+        "days=63",
+        "days=-1",
+        "days=",
+        "from=2026-02-30",
+        "from=tomorrow",
+        "from=2026-12-01&from=2026-12-02",
+        "to=2026-12-31",
+        "days",
+    ] {
+        assert!(Upcoming::parse(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn upcoming_films_are_wanted_films_by_their_release_day() {
+    let from = crate::date::from_day((NOW / DAY) as i64).unwrap();
+    let window = Upcoming::parse(&format!("from={from}&days=14")).unwrap();
+    let out_in = |number: u64, days: u64| {
+        let mut film = job("movie", number);
+        film.state = "wanted".into();
+        film.availability = Some(crate::wanted::Availability {
+            at: NOW + days * DAY,
+            checked_at: NOW,
+            basis: "digital".into(),
+        });
+        film
+    };
+    let soon = out_in(40, 3);
+    let mut first = out_in(41, 1);
+    first.request.title = "another synthetic title".into();
+    // A second request for the same film counts once.
+    let mut again = out_in(41, 1);
+    again.id = format!("{:032x}", 141);
+    again.request.title = first.request.title.clone();
+    let later = out_in(42, 40);
+    let mut out = job("movie", 43);
+    out.state = "wanted".into();
+    let mut episode = out_in(44, 2);
+    episode.request = request("episode", 44);
+    let mut imported = out_in(45, 2);
+    imported.origin = Some(Origin::new("import"));
+    let rows: Vec<Row> = [soon, first, again, later, out, episode, imported]
+        .iter()
+        .map(|job| Row::new(job, NOW))
+        .collect();
+    let (films, after) = upcoming_films(&rows, &window).unwrap();
+    let days: Vec<_> = films.iter().map(|(day, _)| day.as_str()).collect();
+    let tomorrow = crate::date::add(&from, 1).unwrap();
+    let in_three = crate::date::add(&from, 3).unwrap();
+    assert_eq!(days, [tomorrow.as_str(), in_three.as_str()]);
+    let film = &films[0].1;
+    let text = |path: &str| at(film, path).as_str();
+    assert_eq!(text("kind"), Some("movie"));
+    assert_eq!(text("title"), Some("another synthetic title"));
+    assert_eq!(text("date"), Some(tomorrow.as_str()));
+    assert_eq!(text("state"), Some("not_released"));
+    assert_eq!(at(film, "tmdb_id").as_u64(), Some(9_041));
+    assert_eq!(
+        at(&films[1].1, "title").as_str(),
+        Some("Synthetic title 40")
+    );
+    assert_eq!(after, 1);
+}

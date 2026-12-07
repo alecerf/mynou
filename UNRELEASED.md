@@ -33,3 +33,11 @@ On a large monitor, the library, a search and the logs use the whole width of th
 ## Removed: The line of description under each page's name
 
 The pages other than the Overview show only their name and their actions at the top.
+
+## Changed: A new Overview, with what runs, what needs you and what comes next
+
+The Overview is now one screen without tabs or introductions. Services shows the VPN, the working indexers, failing feeds, IRC, Plex, free space and updates. Transfers counts them by state with their speeds, the transfers whose tracker reports an error and the stalled downloads. Attention lists what waits for you. Upcoming lists, day by day for the next 14 days, the episodes of followed series that will air and the wanted films that will come out, today first. Recent activity shows what is being fetched, then the latest imports, failures and cross-seeded transfers, with a small chart of 12 weeks. Each line opens the page where you act on it: for instance, the tracker errors open Transfers filtered on them. The former statistics tab is gone; the logs stay in the navigation.
+
+## Added: `GET /api/upcoming`, the releases of the coming days
+
+`GET /api/upcoming?from=YYYY-MM-DD&days=N` (today and 14 days by default, up to 62) lists the monitored episodes that air and the wanted films that come out in that window, by day, up to 200, with `truncated` and `films_later`, the wanted films that come out after it. It reads the series calendar and the activity rows Mynou already keeps. Calendar episodes now carry their series' `tmdb_id`, and `GET /api/transfers/rows` also counts the transfers whose tracker reports an error (`tracker_errors`) and the running downloads that receive nothing (`stalled`), over every transfer.
