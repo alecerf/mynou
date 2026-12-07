@@ -10,7 +10,7 @@
 //! only when a transfer comes, leaves or changes place, never for each reply,
 //! and building them reads nothing on disk.
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::path::{Path, PathBuf};
 
 /// What tells whether a transfer seeds the same data as another.
@@ -27,6 +27,8 @@ pub(super) struct Place<'a> {
     /// The device and inode of its files, as its last check found them.
     pub inodes: &'a [(u64, u64)],
     pub added_at: Option<u64>,
+    /// The host of its first tracker; none for a trackerless torrent.
+    pub tracker: Option<&'a str>,
 }
 
 /// A transfer of a group, and what Mynou knows of its part in it.
@@ -47,6 +49,9 @@ pub(super) struct Group {
     pub key: String,
     /// The oldest first.
     pub members: Vec<Member>,
+    /// How many tracker hosts its transfers are on, trackerless ones left
+    /// out: with one, that tracker is the only one this data is on.
+    pub hosts: usize,
 }
 
 /// Every group of two transfers or more, and the group of each of them.
@@ -144,6 +149,7 @@ impl Groups {
             let original = set
                 .iter()
                 .any(|at| places[*at].own && places[*at].source_id.is_none());
+            let hosts: BTreeSet<&str> = set.iter().filter_map(|at| places[*at].tracker).collect();
             let number = groups.groups.len();
             let mut members = Vec::with_capacity(set.len());
             for at in set {
@@ -158,6 +164,7 @@ impl Groups {
             groups.groups.push(Group {
                 key: key.cloned().unwrap_or_default(),
                 members,
+                hosts: hosts.len(),
             });
         }
         groups
@@ -181,6 +188,7 @@ mod tests {
         own: bool,
         inodes: Vec<(u64, u64)>,
         added_at: Option<u64>,
+        tracker: Option<String>,
     }
 
     fn id(letter: char) -> String {
@@ -200,6 +208,7 @@ mod tests {
             own: false,
             inodes: Vec::new(),
             added_at: Some(at),
+            tracker: None,
         }
     }
 
@@ -222,6 +231,7 @@ mod tests {
                 own: fixture.own,
                 inodes: &fixture.inodes,
                 added_at: fixture.added_at,
+                tracker: fixture.tracker.as_deref(),
             })
             .collect();
         Groups::build(&places)
@@ -297,5 +307,47 @@ mod tests {
         for letter in ['a', 'b', 'c', 'd', 'f'] {
             assert!(groups.of(&id(letter)).is_none(), "{letter}");
         }
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    fn place<'a>(id: &'a str, path: &'a [(String, u64)], tracker: Option<&'a str>) -> Place<'a> {
+        Place {
+            id,
+            folder: "/data/seeds",
+            files: path,
+            source_id: None,
+            own: false,
+            inodes: &[],
+            added_at: None,
+            tracker,
+        }
+    }
+
+    #[test]
+    fn a_group_counts_the_tracker_hosts_its_transfers_are_on() {
+        let one = [("One/data.bin".to_owned(), 300)];
+        let two = [("Two/data.bin".to_owned(), 300)];
+        let three = [("Three/data.bin".to_owned(), 300)];
+        let ids: Vec<String> = ('a'..='f')
+            .map(|letter| letter.to_string().repeat(40))
+            .collect();
+        let places = [
+            // Two torrents of one release on one tracker, and a trackerless one.
+            place(&ids[0], &one, Some("tracker-one.example")),
+            place(&ids[1], &one, Some("tracker-one.example")),
+            place(&ids[2], &one, None),
+            // One release on two trackers.
+            place(&ids[3], &two, Some("tracker-one.example")),
+            place(&ids[4], &two, Some("tracker-two.example")),
+            place(&ids[5], &three, Some("tracker-two.example")),
+        ];
+        let groups = Groups::build(&places);
+        assert_eq!(groups.of(&ids[0]).map(|group| group.hosts), Some(1));
+        assert_eq!(groups.of(&ids[3]).map(|group| group.hosts), Some(2));
+        assert!(groups.of(&ids[5]).is_none());
     }
 }

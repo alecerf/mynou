@@ -736,11 +736,19 @@ all. Mynou groups transfers whose files are at the same path, or are the same
 file on disk (one device and inode, as its last check of them found), and a
 cross-seed with the transfer whose files it reads.
 
+Under **Trackers**, each host shows its transfers and how many of them are
+only there, as `112 · 9 only`: no transfer that seeds the same data is on
+another tracker host, so closing that tracker would lose them. Choose the
+host, then **Only on this tracker** below it, to list them.
+
 Scripts read the same rows with `GET /api/transfers/rows`, which takes
-`state` (a status, `seed_only` or `cross_seeded`), `tracker`,
-`tracker_status`, `category`, `q`, `sort`, `order`, `offset` and `limit`;
-each row gives `shared_count`, the other transfers that seed its data, and
-`shared_group`, a key they share. `GET /api/transfers/{id}` lists them in
+`state` (a status, `seed_only` or `cross_seeded`), `tracker`, `only` (`1`
+keeps the transfers whose data is on their tracker host and no other; with
+`tracker`, those only on that tracker), `tracker_status`, `category`, `q`,
+`sort`, `order`, `offset` and `limit`; each row gives `shared_count`, the
+other transfers that seed its data, `shared_group`, a key they share, and
+`only_tracker`, and the reply gives `trackers`, each host's `total` and
+`only` over every transfer. `GET /api/transfers/{id}` lists them in
 `shared_with`, each with its `id`, `tracker_host`, `name`, `added_at` and
 `role` (`original`, `cross_seed` or null), and gives its own `shared_role`.
 Tracker hosts never include the announce path, so passkeys stay private.
