@@ -6,13 +6,14 @@
 //! each answer.
 use super::{adopted, assess_current, regular_file};
 use crate::{
-    Result,
+    Result, disk,
     engine::{Engine, lock, public_job},
     exclusions::{self, Exclusion, Scope, Set},
     integrations::{self, report_text},
     json::Value,
     profiles::{self, Title},
     series::Record,
+    storage::{self, Root},
     store::{Job, RecordedRelease, Request, Store},
 };
 use std::{
@@ -735,21 +736,38 @@ impl Titles {
 impl Engine {
     /// A page of the library's titles, filtered and sorted on the server,
     /// with a summary of the whole library.
+    ///
+    /// It gives up after `storage::API_WAIT` while another answer holds the
+    /// titles, as one that waits on a disk that does not answer.
     pub fn library_titles(&self, query: &TitleQuery) -> Result<Value> {
-        let mut titles = lock(&self.library_titles)?;
-        self.build_titles(&mut titles)?;
-        let overlay = self.title_overlay(&titles)?;
-        let mut value = titles.page(query, &overlay);
-        // The free space of the disks the library is on.
+        let mut value = {
+            let mut titles = self.titles_within()?;
+            self.build_titles(&mut titles)?;
+            let overlay = self.title_overlay(&titles)?;
+            titles.page(query, &overlay)
+        };
+        // The free space of the disks the library is on, read out of the
+        // titles' lock and lately or on a thread of its own: a disk that does
+        // not answer holds no answer, and its space is then unknown.
         let mut free = Value::object();
         for (name, root) in [
             ("movies", &self.config.movies_root),
             ("series", &self.config.series_root),
         ] {
-            free.insert(name, number(crate::disk::free_bytes(root).ok()));
+            let bytes = disk::free_bytes_within(root, Root::Library, disk::FREE_FRESH);
+            free.insert(name, number(bytes));
         }
         value.insert("free_bytes", free);
         Ok(value)
+    }
+
+    /// The titles, waited for `storage::API_WAIT` at most.
+    fn titles_within(&self) -> Result<std::sync::MutexGuard<'_, Titles>> {
+        storage::lock_until(
+            &self.library_titles,
+            storage::deadline(),
+            "Internal lock poisoned",
+        )
     }
 
     /// What the damage check and the replacements say of the rows now.
@@ -1029,7 +1047,7 @@ impl Engine {
         let mut size = 0;
         let mut present = !job.imports.is_empty();
         for file in &job.imports {
-            match fs::symlink_metadata(file) {
+            match storage::during(Root::Library, || fs::symlink_metadata(file)) {
                 Ok(metadata) if metadata.is_file() => size += metadata.len(),
                 _ => present = false,
             }
@@ -1108,7 +1126,7 @@ impl Engine {
         if !valid_id(id) || (episode.is_some() && kind != "series") {
             return Ok(None);
         }
-        let mut titles = lock(&self.library_titles)?;
+        let mut titles = self.titles_within()?;
         self.build_titles(&mut titles)?;
         let overlay = self.title_overlay(&titles)?;
         let found = titles.keys.get(&(kind, id.to_owned())).copied();

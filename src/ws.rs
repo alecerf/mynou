@@ -390,10 +390,8 @@ fn call(engine: &Arc<Engine>, route: Route, message: &Value) -> String {
     if method == "GET" && !body.is_empty() {
         return reply(&id, 400, &failure("GET calls have no body"));
     }
-    let (status, value) = route(engine, method, path, &body).unwrap_or_else(|e| {
-        let status = crate::exclusions::status(&e);
-        (status, json::parse(&failure(&e)).unwrap_or(Value::Null))
-    });
+    let (status, value) = route(engine, method, path, &body)
+        .unwrap_or_else(|e| (crate::storage::status(&e), crate::storage::failure(&e)));
     reply(&id, status, &json::stringify(&value))
 }
 
@@ -561,8 +559,9 @@ pub fn serve(
                         Err(e) if sent.error.as_deref() == Some(e.as_str()) => Vec::new(),
                         Err(e) => {
                             let text = format!(
-                                "{{\"topic\":\"{name}\",\"status\":400,\"data\":{}}}",
-                                failure(&e)
+                                "{{\"topic\":\"{name}\",\"status\":{},\"data\":{}}}",
+                                crate::storage::status(&e),
+                                json::stringify(&crate::storage::failure(&e))
                             );
                             // Rows sent again in full once the table is back.
                             *sent = Sent {

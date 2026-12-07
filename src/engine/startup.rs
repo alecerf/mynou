@@ -265,6 +265,60 @@ impl Engine {
         self.torrents_protected && self.client_wanted() && self.downloads.get().is_none()
     }
 
+    /// Where the native client is: `open`; `off` when it does not open;
+    /// `validating` while startup validation runs; `waiting_for_vpn`;
+    /// `opening`, which a folder that does not answer can hold; `starting`
+    /// between those; or `failed`. With the reason it waits or failed.
+    pub(crate) fn client_phase(&self) -> (&'static str, Option<String>) {
+        let phase = |state: &'static str, reason: &str| (state, Some(reason.to_owned()));
+        if self.downloads.get().is_some() {
+            return ("open", None);
+        }
+        if !self.client_wanted() {
+            return ("off", None);
+        }
+        if self.client_opening.load(Ordering::Acquire) != 0 {
+            let reason = match crate::storage::blocked().first() {
+                Some(blocked) => format!("opening its folders: {}", blocked.hint()),
+                None => "opening its folders and state".to_owned(),
+            };
+            return ("opening", Some(reason));
+        }
+        let failed = lock(&self.client_error).map(|error| error.clone());
+        if let Ok(Some(error)) = failed {
+            return ("failed", Some(error));
+        }
+        if self.starting.load(Ordering::Acquire) {
+            return match self.startup_state() {
+                Ok("failed") | Err(_) => phase("failed", "startup validation failed"),
+                Ok(_) => phase("validating", "waiting for startup validation"),
+            };
+        }
+        // Once startup passed, only the VPN holds a client that is wanted.
+        if self.client_waiting() {
+            return phase("waiting_for_vpn", "waiting for the VPN to connect");
+        }
+        ("starting", None)
+    }
+
+    /// What status says of the native client: its phase, why it waits, and
+    /// since when it has been opening.
+    pub(crate) fn client_report(&self) -> Value {
+        let (state, reason) = self.client_phase();
+        let mut value = Value::object();
+        value.insert("state", state);
+        value.insert("reason", reason.map_or(Value::Null, Value::String));
+        let opening = self.client_opening.load(Ordering::Acquire);
+        value.insert(
+            "opening_since",
+            match opening {
+                0 => Value::Null,
+                at => Value::Number(at as f64),
+            },
+        );
+        value
+    }
+
     /// Waits for the VPN to connect, then opens the transfers that wait for
     /// it. The VPN's sources and TMDB need the connection too.
     pub(crate) fn start_protected_transfers(&self) {
@@ -320,7 +374,20 @@ impl Engine {
     }
 
     /// Opens the native client: a seed-only one while downloads are off.
+    /// Status tells while it opens, which a folder that does not answer can
+    /// make last, and why it failed.
     fn open_client(&self) -> Result<()> {
+        self.client_opening
+            .store(crate::store::now().max(1), Ordering::Release);
+        let opened = self.open_native_client();
+        self.client_opening.store(0, Ordering::Release);
+        if let Ok(mut error) = lock(&self.client_error) {
+            *error = opened.as_ref().err().cloned();
+        }
+        opened
+    }
+
+    fn open_native_client(&self) -> Result<()> {
         let admission_store = Arc::clone(&self.store);
         let mut downloads = self.config.downloads.clone();
         // A forwarded port is listened on before any announce names it.

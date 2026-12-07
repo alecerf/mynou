@@ -579,26 +579,21 @@ impl Stored {
 }
 
 impl Client {
-    /// Every transfer as a row of the transfer table, in catalog order.
-    pub(crate) fn rows(&self) -> Result<Table> {
-        let mut cache = self
-            .rows
-            .lock()
-            .map_err(|_| "Transfer table lock is poisoned")?;
+    /// Every transfer as a row of the transfer table, in catalog order. It
+    /// gives up at `deadline` behind a lock another call holds, as one that
+    /// waits on a disk that does not answer.
+    pub(crate) fn rows(&self, deadline: Instant) -> Result<Table> {
+        use crate::storage::lock_until;
+        let mut cache = lock_until(&self.rows, deadline, "Transfer table lock is poisoned")?;
         let cache = &mut *cache;
         let now = Instant::now();
         let mut fresh = Vec::new();
         let mut raws = Vec::new();
         let truncated;
         {
-            let jobs = self
-                .jobs
-                .lock()
-                .map_err(|_| "BitTorrent state lock is poisoned")?;
-            let mut index = self
-                .index
-                .lock()
-                .map_err(|_| "Native transfer index lock is poisoned")?;
+            let jobs = lock_until(&self.jobs, deadline, "BitTorrent state lock is poisoned")?;
+            let poisoned = "Native transfer index lock is poisoned";
+            let mut index = lock_until(&self.index, deadline, poisoned)?;
             let revision = index.revision()?;
             let changed = cache.revision != Some(revision);
             if changed {

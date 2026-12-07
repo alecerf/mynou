@@ -10,13 +10,15 @@ mod startup_tests;
 mod stats;
 #[cfg(test)]
 mod status_tests;
+#[cfg(test)]
+mod storage_tests;
 
 use crate::{
     Result,
     config::Config,
     integrations::{self, SweepCursor},
     json::Value,
-    media, organizer,
+    media, organizer, storage,
     store::{self, Job, RecordedRelease, Request, Store},
     torrent::{Client, FilePriority, SelectionUpdate, TransferPolicy},
 };
@@ -99,6 +101,11 @@ pub struct Engine {
     startup_runner: Mutex<()>,
     /// Startup validation has not completed: mutations stay refused.
     pub(crate) starting: AtomicBool,
+    /// When the native client started opening, in seconds since the epoch;
+    /// zero while it is not opening.
+    client_opening: AtomicU64,
+    /// Leaf lock: why the native client last failed to open, until it opens.
+    client_error: Mutex<Option<String>>,
     transfer_sweep: Mutex<Option<String>>,
     pub(crate) manual_sweep: Mutex<crate::manual::ManualSweep>,
     pub(crate) sync_lock: Mutex<()>,
@@ -159,10 +166,11 @@ pub struct Engine {
     pub(crate) supervised: AtomicBool,
 }
 
+/// The error of a poisoned engine lock.
+const POISONED: &str = "Internal lock poisoned";
+
 pub fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
-    mutex
-        .lock()
-        .map_err(|_| "Internal lock poisoned".to_owned())
+    mutex.lock().map_err(|_| POISONED.to_owned())
 }
 
 /// `None` while another thread holds the lock, for reports that must not wait.
@@ -170,7 +178,7 @@ pub(crate) fn try_lock<T>(mutex: &Mutex<T>) -> Result<Option<MutexGuard<'_, T>>>
     match mutex.try_lock() {
         Ok(guard) => Ok(Some(guard)),
         Err(std::sync::TryLockError::WouldBlock) => Ok(None),
-        Err(std::sync::TryLockError::Poisoned(_)) => Err("Internal lock poisoned".to_owned()),
+        Err(std::sync::TryLockError::Poisoned(_)) => Err(POISONED.to_owned()),
     }
 }
 
@@ -440,6 +448,8 @@ impl Engine {
             startup: Mutex::new(startup::Startup::default()),
             startup_runner: Mutex::new(()),
             starting: AtomicBool::new(true),
+            client_opening: AtomicU64::new(0),
+            client_error: Mutex::new(None),
             transfer_sweep: Mutex::new(None),
             manual_sweep: Mutex::new(crate::manual::ManualSweep::default()),
             sync_lock: Mutex::new(()),
@@ -745,31 +755,53 @@ impl Engine {
         Ok(job)
     }
 
+    /// The native client, or why there is none: downloads are off, it is
+    /// still starting and why, or it could not open. Only `off` is an error
+    /// of the caller; the others answer 503.
     pub(crate) fn native_client(&self) -> Result<&Client> {
-        self.downloads
-            .get()
-            .ok_or_else(|| "Native downloads are disabled".to_owned())
+        use storage::{NOT_STARTED, STARTING};
+        if let Some(client) = self.downloads.get() {
+            return Ok(client);
+        }
+        Err(match self.client_phase() {
+            ("off", _) => "Native downloads are disabled".into(),
+            ("failed", reason) => format!("{NOT_STARTED}{}", reason.unwrap_or_default()),
+            (_, Some(reason)) => format!("{STARTING}: {reason}"),
+            (_, None) => STARTING.into(),
+        })
     }
 
     /// Native transfer controls affect every request sharing that torrent identity.
     pub fn transfer(&self, id: &str) -> Result<Value> {
-        self.transfer_page(id, None, 200)
-    }
-
-    pub fn transfer_page(&self, id: &str, after: Option<&str>, limit: usize) -> Result<Value> {
         let value = self.native_client()?.transfer(id)?;
-        self.with_requests(value, id, after, limit)
+        self.with_requests(value, id, None, 200, None)
     }
 
-    /// A transfer's status with a page of the requests it serves.
+    /// A transfer with a page of the requests it serves, as `GET
+    /// /api/transfers/ID` answers it: it gives up after `storage::API_WAIT`
+    /// behind a lock another call holds.
+    pub fn transfer_page(&self, id: &str, after: Option<&str>, limit: usize) -> Result<Value> {
+        let deadline = storage::deadline();
+        let value = self.native_client()?.transfer_until(id, deadline)?;
+        self.with_requests(value, id, after, limit, Some(deadline))
+    }
+
+    /// A transfer's status with a page of the requests it serves; the store
+    /// is waited for until `deadline` when one is given.
     fn with_requests(
         &self,
         mut value: Value,
         id: &str,
         after: Option<&str>,
         limit: usize,
+        deadline: Option<Instant>,
     ) -> Result<Value> {
-        let (jobs, next) = lock(&self.store)?.transfer_jobs_page(id, after, limit)?;
+        let mut store = match deadline {
+            Some(deadline) => storage::lock_until(&self.store, deadline, POISONED)?,
+            None => lock(&self.store)?,
+        };
+        let (jobs, next) = store.transfer_jobs_page(id, after, limit)?;
+        drop(store);
         let requests = jobs
             .into_iter()
             .filter(|job| job.download_id.as_deref() == Some(id))
@@ -790,8 +822,12 @@ impl Engine {
     }
 
     /// One priority/FIFO-ordered page, with point-indexed request references.
+    /// It gives up after `storage::API_WAIT` behind a lock another call
+    /// holds, as one that waits on a disk that does not answer.
     pub fn transfers_page(&self, after: Option<&str>, limit: usize) -> Result<Value> {
-        let mut page = self.native_client()?.transfers_page(limit, after)?;
+        let deadline = storage::deadline();
+        let client = self.native_client()?;
+        let mut page = client.transfers_page_until(limit, after, deadline)?;
         let Value::Array(snapshots) = page
             .get_mut("transfers")
             .ok_or("Invalid native transfer page")?
@@ -803,7 +839,9 @@ impl Engine {
                 .get("id")
                 .and_then(Value::as_str)
                 .ok_or("Missing native transfer identity")?;
-            let (jobs, next) = lock(&self.store)?.transfer_jobs_page(id, None, 200)?;
+            let mut store = storage::lock_until(&self.store, deadline, POISONED)?;
+            let (jobs, next) = store.transfer_jobs_page(id, None, 200)?;
+            drop(store);
             let references = jobs
                 .into_iter()
                 .filter(|job| job.download_id.as_deref() == Some(id))
@@ -868,7 +906,7 @@ impl Engine {
         // The status comes from the removal itself: once idle, the transfer
         // is forgotten, so reading it afterwards could find it gone.
         let removing = client.remove(id, delete_files)?;
-        let mut value = self.with_requests(removing, id, None, 200)?;
+        let mut value = self.with_requests(removing, id, None, 200, None)?;
         value.insert("cancelled_requests", cancelled);
         Ok(value)
     }
@@ -1049,6 +1087,9 @@ impl Engine {
         );
         v.insert("stopped", self.stopped.load(Ordering::Acquire));
         v.insert("startup", self.startup_status()?);
+        v.insert("native_client", self.client_report());
+        // A folder whose file system calls have not returned for a while.
+        v.insert("storage_blocked", storage::report(at));
         v.insert(
             "maintenance_error",
             maintenance.flatten().map_or(Value::Null, Value::String),
@@ -1187,6 +1228,7 @@ impl Engine {
     /// starts the workers there. A startup failure keeps every worker,
     /// mutation and native transfer stopped and is reported by status.
     pub fn start(self: &Arc<Self>) -> Workers {
+        storage::watch();
         let engine = self.clone();
         let launcher = thread::spawn(move || {
             match engine.finish_startup() {
@@ -1880,7 +1922,8 @@ impl Engine {
         // The copy must leave the free space the setting keeps on the disk.
         let size = std::fs::metadata(source).map_or(0, |file| file.len());
         let minimum = config.downloads.min_free_bytes;
-        if let Some(reason) = crate::disk::short(root, size, minimum, "in the library") {
+        let library = crate::storage::Root::Library;
+        if let Some(reason) = crate::disk::short(root, library, size, minimum, "in the library") {
             return Err(reason);
         }
         self.import_version(&config, source, root, job, &available, active)?;

@@ -562,9 +562,14 @@ fn connection(
     {
         return respond_art(stream, engine, tail);
     }
+    // An answer that could not be served for now, as one that gave up
+    // waiting behind a disk that does not answer, is 503 with a code.
     match route(engine, &method, &path, &body) {
         Ok((status, value)) => respond(stream, status, value),
-        Err(e) => respond(stream, crate::exclusions::status(&e), error(&e)),
+        Err(e) => {
+            let status = crate::storage::status(&e);
+            respond(stream, status, crate::storage::failure(&e))
+        }
     }
 }
 const FOREIGN: &str = "Mynou answers only its own host names and pages; add this name to the allowed host names in Settings, Network";
