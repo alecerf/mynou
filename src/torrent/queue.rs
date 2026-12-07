@@ -1,7 +1,7 @@
 //! Independent seed admission over the existing priority/FIFO catalog. No
 //! payload or persistent format changes. Scan at most one listing page per
 //! scheduling turn; publish a complete replacement set atomically.
-use super::{AdmissionGate, BTreeSet, Job, Mutex, Result, index};
+use super::{AdmissionGate, BTreeSet, Job, Mutex, Result, index, may_owe_swarm};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 pub(super) struct SeedQueue {
@@ -72,7 +72,11 @@ impl SeedQueue {
                 && !record.control.seed_limited
                 // Retain prior admission through transient journal contention;
                 // persistent pause/failure and upload proof checks still fence it.
-                && (self.allowed(&id) || admission.is_none_or(|gate| gate(&id).unwrap_or(false)))
+                // A transfer that may owe its swarm seeds whatever its requests
+                // say: it competes for a slot like any other seed.
+                && (self.allowed(&id)
+                    || may_owe_swarm(&record)
+                    || admission.is_none_or(|gate| gate(&id).unwrap_or(false)))
             {
                 scan.selected.insert(id);
                 if scan.selected.len() == self.limit {

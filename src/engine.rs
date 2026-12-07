@@ -2,6 +2,8 @@
 mod activity;
 #[cfg(test)]
 mod import_tests;
+#[cfg(test)]
+mod kept_seeding_tests;
 mod readings;
 mod rows;
 mod startup;
@@ -706,11 +708,13 @@ impl Engine {
                 .as_ref()
                 .map(|file| file.torrent_id.as_str())
         });
+        // The last owner gone, the transfer pauses, unless it owes its
+        // private swarm: it then finishes and seeds, and imports nothing.
         if !shared
             && let (Some(client), Some(id)) = (self.downloads.get(), transfer_id)
             && client.contains(id)?
         {
-            client.cancel(id)?;
+            client.release(id)?;
         }
         Ok(job)
     }
@@ -802,6 +806,7 @@ impl Engine {
             None => lock(&self.store)?,
         };
         let (jobs, next) = store.transfer_jobs_page(id, after, limit)?;
+        mark_kept(&mut store, id, &mut value)?;
         drop(store);
         let requests = jobs
             .into_iter()
@@ -839,13 +844,15 @@ impl Engine {
             let id = value
                 .get("id")
                 .and_then(Value::as_str)
-                .ok_or("Missing native transfer identity")?;
+                .ok_or("Missing native transfer identity")?
+                .to_owned();
             let mut store = storage::lock_until(&self.store, deadline, POISONED)?;
-            let (jobs, next) = store.transfer_jobs_page(id, None, 200)?;
+            let (jobs, next) = store.transfer_jobs_page(&id, None, 200)?;
+            mark_kept(&mut store, &id, value)?;
             drop(store);
             let references = jobs
                 .into_iter()
-                .filter(|job| job.download_id.as_deref() == Some(id))
+                .filter(|job| job.download_id.as_deref() == Some(id.as_str()))
                 .map(|job| Value::String(job.id))
                 .collect();
             value.insert("request_ids_next", next.map_or(Value::Null, Value::String));
@@ -1924,7 +1931,7 @@ impl Engine {
                         if !shared {
                             // Only local writes: no network requests while
                             // this decision is protected by the lock.
-                            client.cancel(&status.id)?;
+                            client.release(&status.id)?;
                         }
                         return Err("Processing lease expired".into());
                     }
@@ -2238,10 +2245,12 @@ impl Drop for Heartbeat {
     }
 }
 
-/// Settles one bounded batch of recorded retirements: pause an unowned transfer, then clear the
-/// record. Without a native client the records stay for a later run. User pause
-/// state is never touched, and no payload or metadata is removed. Each round
-/// reads a bounded batch, so memory does not grow with the backlog.
+/// Settles one bounded batch of recorded retirements: release an unowned
+/// transfer, then clear the record. Released, it pauses, unless it owes its
+/// private swarm: it then finishes and seeds (`Client::release`). Without a
+/// native client the records stay for a later run. User pause state is never
+/// touched, and no payload or metadata is removed. Each round reads a bounded
+/// batch, so memory does not grow with the backlog.
 fn retire_transfers(client: Option<&Client>, store: &mut Store) -> Result<()> {
     let Some(client) = client else {
         return Ok(());
@@ -2255,7 +2264,7 @@ fn retire_transfers(client: Option<&Client>, store: &mut Store) -> Result<()> {
         // again, keeps the transfer. Cancelled requests do not; finished
         // ones retain it.
         if client.contains(&id)? && !store.transfer_has_owner(&id)? {
-            client.cancel(&id)?;
+            client.release(&id)?;
         }
         store.complete_retirement(&job_id, &id)?;
     }
@@ -2265,9 +2274,12 @@ fn retire_transfers(client: Option<&Client>, store: &mut Store) -> Result<()> {
 /// Requests examined per retirement round.
 const RETIREMENT_BATCH: usize = 64;
 
-/// Cancels a native transfer that only cancelled requests still name. The
-/// native client reads one identity page; successive reconciliation rounds
-/// continue the sweep. Each identity uses the request store's transfer index.
+/// Releases a native transfer that only cancelled requests still name: it
+/// pauses, unless it owes its private swarm, when it finishes and seeds and a
+/// pause an earlier version left on it is lifted (`Client::release`). A pause
+/// by hand always stays. The native client reads one identity page;
+/// successive reconciliation rounds continue the sweep. Each identity uses the
+/// request store's transfer index.
 fn cancel_orphaned_transfers(
     client: &Client,
     store: &mut Store,
@@ -2276,10 +2288,32 @@ fn cancel_orphaned_transfers(
     let (statuses, next) = client.statuses_page(after.as_deref(), RETIREMENT_BATCH)?;
     for status in statuses {
         if !store.transfer_has_owner(&status.id)? && store.transfer_cancelled(&status.id)? {
-            client.cancel(&status.id)?;
+            client.release(&status.id)?;
         }
     }
     *after = next;
+    Ok(())
+}
+
+/// Why a transfer whose requests were all cancelled still runs.
+pub(crate) const KEPT_SEEDING: &str = "Kept seeding: its requests were cancelled";
+
+/// Whether a transfer is cancelled and unowned: requests named it, all of
+/// them were cancelled, and no live one depends on it.
+pub(crate) fn orphaned(store: &mut Store, transfer: &str) -> Result<bool> {
+    Ok(store.transfer_cancelled(transfer)? && !store.transfer_has_owner(transfer)?)
+}
+
+/// Marks a transfer's status with `kept_seeding`: its requests were all
+/// cancelled, yet it runs because it owes its private swarm. Its message
+/// then says so, unless it already met its seeding policy.
+fn mark_kept(store: &mut Store, id: &str, value: &mut Value) -> Result<()> {
+    let flag = |name: &str| value.get(name).and_then(Value::as_bool) == Some(true);
+    let kept = flag("owes_seeding") && !flag("paused") && !flag("failed") && orphaned(store, id)?;
+    value.insert("kept_seeding", kept);
+    if kept && value.get("status").and_then(Value::as_str) != Some("seed_limited") {
+        value.insert("message", KEPT_SEEDING);
+    }
     Ok(())
 }
 

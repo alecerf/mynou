@@ -166,6 +166,9 @@ pub(crate) struct Row {
     pub shared_group: Option<String>,
     /// How many other transfers seed the same data.
     pub shared_count: usize,
+    /// A loaded transfer that finishes and seeds even once no request owns
+    /// it; the requests say whether none does.
+    pub owes_seeding: bool,
 }
 
 /// Every row, and what all of them move together.
@@ -499,6 +502,7 @@ struct Live {
     message: String,
     priority: i32,
     selection: FileSelection,
+    owes_seeding: bool,
 }
 
 /// A transfer's row before its summary and speeds are known.
@@ -554,6 +558,7 @@ impl Raw {
             ),
             priority: job.control.priority,
             selection: job.control.file_selection.clone(),
+            owes_seeding: owes_swarm(job),
         }))
     }
 }
@@ -802,6 +807,7 @@ impl Client {
                         message,
                         priority,
                         selection,
+                        owes_seeding,
                     } = *live;
                     let summary = cache.summaries.get(&id).cloned().unwrap_or_default();
                     let size = selected(&summary, &selection);
@@ -845,6 +851,7 @@ impl Client {
                         folder: summary.folder,
                         message,
                         priority,
+                        owes_seeding,
                         id,
                         ..Row::default()
                     }
