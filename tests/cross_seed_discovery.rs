@@ -342,7 +342,6 @@ fn completed(
 ) -> (Scratch, config::Config, String) {
     let mut scratch = Scratch::new();
     scratch.0 = scratch.0.canonicalize().unwrap();
-    let source = Torrent::multiple(&scratch.0, name, files);
     let mut settings = configuration();
     let Value::Object(downloads) = settings.get_mut("downloads").unwrap() else {
         panic!("downloads must be an object");
@@ -363,6 +362,19 @@ fn completed(
     );
     let cfg = config::from_json(&settings, &scratch.0).unwrap();
     fs::create_dir_all(&cfg.downloads.state_dir).unwrap();
+    let id = add_completed(&scratch, &cfg, name, files);
+    (scratch, cfg, id)
+}
+
+/// A completed transfer of these files, on disk where the engine finds it
+/// when it opens.
+fn add_completed(
+    scratch: &Scratch,
+    cfg: &config::Config,
+    name: &str,
+    files: Vec<(PathBuf, Vec<u8>)>,
+) -> String {
+    let source = Torrent::multiple(&scratch.0, name, files);
     for (path, bytes) in &source.files {
         let destination = cfg.downloads.data_dir.join(&source.id).join(path);
         fs::create_dir_all(destination.parent().unwrap()).unwrap();
@@ -376,7 +388,7 @@ fn completed(
     )
     .unwrap();
     mynou::torrent::index_handmade_transfer(&cfg.downloads, &source.id).unwrap();
-    (scratch, cfg, source.id)
+    source.id
 }
 
 fn open(f: &Fixture) -> Arc<Engine> {
@@ -731,6 +743,64 @@ fn a_name_is_searched_by_its_words_without_search_syntax() {
     let lines = indexer.lines.lock().unwrap().clone();
     let sent = "GRP%20Show%20S01E01%201080p%20WEB-DL";
     assert_eq!(indexer.searched(sent), 1, "{lines:?}");
+}
+
+#[test]
+fn a_query_refused_for_one_transfer_is_not_sent_for_another_of_the_same_name() {
+    let indexer = Indexer::open();
+    let files = |variant| vec![(PathBuf::from("ep.mkv"), content(BLOCK + 7, variant))];
+    let (scratch, cfg, first) = completed(&indexer, false, NAME, files(1));
+    // Another transfer of the same name, as a cross-seeded copy has.
+    let second = add_completed(&scratch, &cfg, NAME, files(5));
+    let (name, title) = ("Show%20S01E01%201080p%20WEB-GRP", "Show%20S01E01");
+    indexer.rejected.lock().unwrap().insert(name.into());
+    let engine = Engine::open(cfg).unwrap();
+    for id in [&first, &second] {
+        wait(|| transfer(&engine, id).is_some_and(|t| flag(&t, "ready")));
+    }
+    let only = |id: &str| Run {
+        force: true,
+        transfer: Some(id.to_owned()),
+        ..Run::default()
+    };
+    let refused = engine.cross_seed_discover(&only(&first)).unwrap();
+    assert_eq!(status(&refused, "search"), "response_rejected");
+    assert_eq!(indexer.searched(name), 1);
+    // The other transfer would send the same text: it goes on to its title.
+    let other = engine.cross_seed_discover(&only(&second)).unwrap();
+    let text = json::stringify(&other);
+    assert_eq!(status(&other, "search"), "ok", "{text}");
+    assert_eq!((indexer.searched(name), indexer.searched(title)), (1, 1));
+}
+
+#[test]
+fn a_long_name_is_searched_by_its_leading_words_within_the_source_bound() {
+    let indexer = Indexer::open();
+    let name = "Show.S01E01.A.Synthetic.Episode.Title.Of.Several.Words.1080p.WEB-DL.H.264-GRP";
+    let video = content(2 * BLOCK + 31, 6);
+    let files = vec![(PathBuf::from("ep.mkv"), video.clone())];
+    let (_scratch, mut cfg, id) = completed(&indexer, false, name, files);
+    cfg.sources[0].options.cross_seed.max_query_chars = Some(40);
+    // The source refuses the whole name; its first 40 characters find the
+    // same release under its full name.
+    let cut = "Show%20S01E01%20A%20Synthetic%20Episode%20Title%20Of";
+    let whole = format!("{cut}%20Several%20Words%201080p%20WEB-DL%20H%20264-GRP");
+    indexer.rejected.lock().unwrap().insert(whole.clone());
+    let (found, found_id) = metainfo(name, &[("ep.mkv", &video)], "B");
+    indexer.publish("found", &found);
+    let answer = rss(&[("l1", name, "found", None, None)]);
+    indexer.queries.lock().unwrap().insert(cut.into(), answer);
+    let engine = Engine::open(cfg).unwrap();
+    wait(|| transfer(&engine, &id).is_some_and(|t| flag(&t, "ready")));
+    let report = engine.cross_seed_discover(&Run::default()).unwrap();
+    let text = json::stringify(&report);
+    assert_eq!(number(&report, "added"), 1, "{text}");
+    assert_eq!((indexer.searched(cut), indexer.searched(&whole)), (1, 0));
+    wait(|| transfer(&engine, &found_id).is_some_and(|t| flag(&t, "ready")));
+    let status = engine.cross_seed_status().unwrap();
+    let indexers = status.get("indexers").and_then(Value::as_array).unwrap();
+    let bound = indexers[0].get("max_query_chars").and_then(Value::as_u64);
+    assert_eq!(bound, Some(40));
 }
 
 #[test]

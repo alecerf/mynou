@@ -285,6 +285,74 @@ fn a_name_is_searched_by_its_words_without_search_syntax() {
 }
 
 #[test]
+fn a_long_query_keeps_its_leading_words_within_the_bound() {
+    let cut = |query: &str, max| super::shortened(query.into(), max);
+    // Without a bound, or within it, a query is sent whole.
+    let query = "Show Name S01E02";
+    assert_eq!(cut(query, None).as_deref(), Some(query));
+    assert_eq!(cut(query, Some(16)).as_deref(), Some(query));
+    // Past it, the query ends with the last whole word that fits.
+    for max in [9, 10, 15] {
+        assert_eq!(cut(query, Some(max)).as_deref(), Some("Show Name"));
+    }
+    assert_eq!(cut(query, Some(8)).as_deref(), Some("Show"));
+    // Characters count, not bytes.
+    let accented = "Café Crème S01";
+    assert_eq!(cut(accented, Some(10)).as_deref(), Some("Café Crème"));
+    assert_eq!(cut(accented, Some(9)).as_deref(), Some("Café"));
+    // A first word longer than the bound leaves nothing to send.
+    assert_eq!(cut("Showname S01", Some(7)), None);
+    assert_eq!(cut("Show", Some(0)), None);
+    // A long release name keeps its title, numbering and first tags.
+    let name = "Show.Name.S01E02.Some.Long.Synthetic.Episode.Title.With.Many.Words.\
+                MULTi.1080p.WEB-DL.DDP5.1.Atmos.H.264-GROUP.mkv";
+    let whole = super::name_query(name).unwrap();
+    assert_eq!(whole.chars().count(), 110);
+    let sent = super::shortened(whole.clone(), Some(100)).unwrap();
+    assert_eq!(
+        sent,
+        "Show Name S01E02 Some Long Synthetic Episode Title With Many Words \
+         MULTi 1080p WEB-DL DDP5 1 Atmos H"
+    );
+    assert!(whole.starts_with(&format!("{sent} ")));
+    let sent = super::shortened(whole, Some(99)).unwrap();
+    assert!(sent.ends_with(" Atmos"), "{sent}");
+    // Its title search is short already.
+    let title = super::title_query(name).and_then(|q| super::shortened(q, Some(100)));
+    assert_eq!(title.as_deref(), Some("Show Name S01E02"));
+}
+
+#[test]
+fn a_refused_query_is_held_back_for_every_key_that_would_send_it() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let mut runtime = super::Runtime::default();
+    let text = "Show Name S01E02 1080p";
+    runtime.refuse("tracker-a", text, now);
+    // Another transfer of the same name sends the same text.
+    assert!(runtime.refuses("tracker-a", text, now));
+    // Another text, or another source, is asked.
+    assert!(!runtime.refuses("tracker-a", "Show Name S01E02", now));
+    assert!(!runtime.refuses("tracker-b", text, now));
+    // Until the window ends.
+    let later = now + super::REFUSED_RETRY;
+    assert!(!runtime.refuses("tracker-a", text, later));
+    // Past the bound, the refusal that ends first is forgotten.
+    let mut runtime = super::Runtime::default();
+    for n in 0..=super::MAX_REFUSALS {
+        let at = now + Duration::from_secs(n as u64);
+        runtime.refuse("tracker-a", &format!("Show {n}"), at);
+    }
+    assert_eq!(runtime.refusals.len(), super::MAX_REFUSALS);
+    assert!(!runtime.refuses("tracker-a", "Show 0", now));
+    assert!(runtime.refuses("tracker-a", "Show 1", now));
+    // A query refused again takes no other's place.
+    runtime.refuse("tracker-a", "Show 1", now);
+    assert_eq!(runtime.refusals.len(), super::MAX_REFUSALS);
+    assert!(runtime.refuses("tracker-a", "Show 2", now));
+}
+
+#[test]
 fn a_refused_query_is_logged_as_sent_with_its_kind_and_length_only() {
     let id = "a".repeat(40);
     let line = |key: &str, query| super::refusal_line("fixture", "response_rejected", key, query);
@@ -389,6 +457,19 @@ fn configuration_requires_a_feed_or_a_torznab_or_json_search() {
     }
     // Disabled sections are validated but never require a capable source.
     assert!(!parse(r#"{"enabled":false}"#, "rss").unwrap().enabled);
+    // A source may bound its searches' length; none is bounded by default.
+    let bound = |value: &str| {
+        let section = format!(r#"{{"enabled":true,"max_query_chars":{value}}}"#);
+        parse(&section, "torznab").map(|settings| settings.max_query_chars)
+    };
+    assert_eq!(torznab.max_query_chars, None);
+    assert_eq!(bound("null"), Ok(None));
+    for chars in [10, 100, 1_000] {
+        assert_eq!(bound(&chars.to_string()), Ok(Some(chars)));
+    }
+    for bad in ["9", "1001", "-1", "100.5", r#""100""#, "true"] {
+        assert!(bound(bad).is_err(), "{bad}");
+    }
 }
 
 struct Dir(PathBuf);

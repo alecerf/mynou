@@ -61,6 +61,9 @@ const FAILURE_RETRY: Duration = Duration::from_secs(300);
 /// How long a query a source refused is not sent to it again: the same
 /// request would be refused the same way.
 const REFUSED_RETRY: Duration = Duration::from_secs(86_400);
+/// Refused queries remembered at most, all sources together. Each one cost a
+/// request, so only an unusual run of forced passes comes near it.
+const MAX_REFUSALS: usize = 4_096;
 /// Search failures that refuse one query while the source still answers.
 const REFUSED_SEARCHES: &[&str] = &["response_rejected", "parse_rejected"];
 const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "avi", "m4v", "ts", "m2ts", "wmv", "mov"];
@@ -71,7 +74,9 @@ pub(crate) struct Runtime {
     next_feed: BTreeMap<String, Instant>,
     /// When a source whose last search failed may search again.
     next_search: BTreeMap<String, Instant>,
-    /// Until when each source's refused queries, by key, are not sent again.
+    /// Until when each source's refused queries are not sent again, by
+    /// their text: the same request is refused the same way, whichever
+    /// transfer or search asks for it.
     refusals: BTreeMap<(String, String), Instant>,
     next_scan: Option<Instant>,
     /// The scanned folders' entries that no transfer held when listed.
@@ -80,17 +85,27 @@ pub(crate) struct Runtime {
     last_report: Option<Value>,
 }
 impl Runtime {
-    /// Whether `indexer` refused the query of `key` too recently to be asked
-    /// again.
-    fn refuses(&self, indexer: &str, key: &str, now: Instant) -> bool {
-        let key = (indexer.to_owned(), key.to_owned());
+    /// Whether `indexer` refused `query` too recently to be asked again.
+    fn refuses(&self, indexer: &str, query: &str, now: Instant) -> bool {
+        let key = (indexer.to_owned(), query.to_owned());
         self.refusals.get(&key).is_some_and(|until| *until > now)
     }
 
-    /// Keeps the query of `key`, which `indexer` refused, from it for a while.
-    fn refuse(&mut self, indexer: &str, key: &str, now: Instant) {
+    /// Keeps `query`, which `indexer` refused, from it for a while. Past
+    /// [`MAX_REFUSALS`], the refusal that ends first is forgotten.
+    fn refuse(&mut self, indexer: &str, query: &str, now: Instant) {
         self.refusals.retain(|_, until| *until > now);
-        let key = (indexer.to_owned(), key.to_owned());
+        let key = (indexer.to_owned(), query.to_owned());
+        if !self.refusals.contains_key(&key) && self.refusals.len() >= MAX_REFUSALS {
+            let first = self
+                .refusals
+                .iter()
+                .min_by_key(|(_, until)| **until)
+                .map(|(key, _)| key.clone());
+            if let Some(first) = first {
+                self.refusals.remove(&first);
+            }
+        }
         self.refusals.insert(key, now + REFUSED_RETRY);
     }
 }
@@ -386,6 +401,25 @@ pub(crate) fn name_query(name: &str) -> Option<String> {
         .filter(|word| !word.is_empty())
         .collect();
     (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// `query` cut to at most `max` characters between two words, keeping its
+/// leading words: the title, then the year or numbering, and so on. A search
+/// for fewer words only finds more releases, which matching still sorts by
+/// title, numbering, size and layout. `None` when even the first word is
+/// longer; without a bound, the query as it is.
+pub(crate) fn shortened(mut query: String, max: Option<usize>) -> Option<String> {
+    let Some((cut, _)) = max.and_then(|max| query.char_indices().nth(max)) else {
+        return Some(query);
+    };
+    let end = if query[cut..].starts_with(char::is_whitespace) {
+        cut
+    } else {
+        query[..cut].rfind(char::is_whitespace)?
+    };
+    let end = query[..end].trim_end().len();
+    query.truncate(end);
+    (!query.is_empty()).then_some(query)
 }
 
 /// What a search key's query is made of, as the log names it.
@@ -966,7 +1000,8 @@ impl Engine {
 
     /// Searches for every complete transfer of the seeding set this source has
     /// not searched: by its name, a movie or episode by its title, and a
-    /// season pack by its season for its single episodes. Offers that match a
+    /// season pack by its season for its single episodes, each query cut to
+    /// the source's `max_query_chars`. Offers that match a
     /// transfer not verified yet, and feed entries kept for it, wait for its
     /// verification without holding back the other transfers' searches. The
     /// scanned entries are searched by name after the transfers.
@@ -978,6 +1013,7 @@ impl Engine {
         tally: &mut Tally,
     ) -> &'static str {
         let now = crate::store::now();
+        let max = cx.source.options.cross_seed.max_query_chars;
         for (transfer, name) in &catalog.order {
             let Some(target) = catalog.get(name, transfer) else {
                 continue;
@@ -992,16 +1028,17 @@ impl Engine {
                 Ok(_) => {}
                 Err(_) => return "storage_failed",
             }
-            // A query of `None` only compares the feed entries kept for it.
+            // Each search within the source's length; a query of `None` only
+            // compares the feed entries kept for it.
             let mut queries = Vec::new();
-            if let Some(query) = name_query(&target.name) {
-                queries.push((transfer.clone(), Some(query)));
-            }
-            if let Some(query) = season_query(&target.name) {
-                queries.push((format!("{transfer}#season"), Some(query)));
-            }
-            if let Some(query) = title_query(&target.name) {
-                queries.push((format!("{transfer}#title"), Some(query)));
+            for (key, query) in [
+                (transfer.clone(), name_query(&target.name)),
+                (format!("{transfer}#season"), season_query(&target.name)),
+                (format!("{transfer}#title"), title_query(&target.name)),
+            ] {
+                if let Some(query) = query.and_then(|query| shortened(query, max)) {
+                    queries.push((key, Some(query)));
+                }
             }
             queries.push((format!("{transfer}#feed"), None));
             for (key, query) in queries {
@@ -1063,7 +1100,8 @@ impl Engine {
             let offers = match pending {
                 Some(offers) => offers,
                 None => {
-                    let Some(query) = name_query(&entry.name) else {
+                    let query = name_query(&entry.name).and_then(|q| shortened(q, max));
+                    let Some(query) = query else {
                         continue;
                     };
                     match self.cross_seed_search(cx, &key, &query, tally) {
@@ -1104,7 +1142,7 @@ impl Engine {
         query: &str,
         tally: &mut Tally,
     ) -> std::result::Result<Option<Vec<Offer>>, &'static str> {
-        match self.search_due(cx, key, crate::store::now()) {
+        match self.search_due(cx, key, query, crate::store::now()) {
             Ok(true) => {}
             Ok(false) => return Ok(None),
             Err(_) => return Err("storage_failed"),
@@ -1117,9 +1155,10 @@ impl Engine {
         tally.searches += 1;
         let deadline = Instant::now() + REQUEST_BUDGET;
         let offers = integrations::offers_before(cx.source, Some(query), deadline);
-        // A refused query is set aside: sent again, it would be refused
-        // again, and the queries after it would never be sent. The log says
-        // which query it was, which the request's own failure cannot.
+        // A refused query is set aside, for every key that would send it:
+        // sent again, it would be refused again, and the queries after it
+        // would never be sent. The log says which query it was, which the
+        // request's own failure cannot.
         if let Err(code) = &offers
             && REFUSED_SEARCHES.contains(code)
         {
@@ -1127,7 +1166,7 @@ impl Engine {
             if !cx.run.dry_run
                 && let Ok(mut runtime) = lock(&self.cross_seed_runtime)
             {
-                runtime.refuse(&cx.indexer, key, Instant::now());
+                runtime.refuse(&cx.indexer, query, Instant::now());
             }
         }
         offers.map(Some)
@@ -1135,9 +1174,9 @@ impl Engine {
 
     /// Whether this source searches the key now: never searched, last
     /// searched longer ago than its search interval, or a forced pass; but
-    /// not a query the source refused lately.
-    fn search_due(&self, cx: &Context, key: &str, now: u64) -> Result<bool> {
-        if lock(&self.cross_seed_runtime)?.refuses(&cx.indexer, key, Instant::now()) {
+    /// not with a query the source refused lately, for this key or another.
+    fn search_due(&self, cx: &Context, key: &str, query: &str, now: u64) -> Result<bool> {
+        if lock(&self.cross_seed_runtime)?.refuses(&cx.indexer, query, Instant::now()) {
             return Ok(false);
         }
         if cx.run.force {
@@ -1528,6 +1567,12 @@ impl Engine {
                 settings
                     .search_interval_secs
                     .map_or(Value::Null, |secs| Value::String(secs.to_string())),
+            );
+            v.insert(
+                "max_query_chars",
+                settings
+                    .max_query_chars
+                    .map_or(Value::Null, |chars| Value::from(chars as u32)),
             );
             v.insert("remembered_entries", store.seen(&id)?.len() as u32);
             v.insert(
