@@ -38,6 +38,7 @@ pub mod server;
 pub mod service;
 pub mod settings;
 pub mod source_network;
+pub mod stopping;
 pub mod storage;
 pub mod store;
 pub mod tls;

@@ -5,6 +5,7 @@ use mynou::{
     engine::Engine,
     json::{self, Value},
     net::HttpClient,
+    stopping::Then,
     store::Store,
 };
 use std::{
@@ -343,27 +344,45 @@ fn execute(args: Args) -> Result<()> {
     let api = startup.serve(engine)?;
     let result = api.run_supervised();
     let _ = fs::remove_file(endpoint_file(&path));
+    // Parts that did not stop by the deadline may still use the state: an
+    // update is neither backed up nor installed then.
+    let unfinished = mynou::stopping::unfinished();
     if result.is_ok()
         && mynou::update::restart_requested()
         && let Some(staged) = mynou::update::staged()
     {
-        match mynou::update::apply(&path, &staged) {
-            Ok(()) => {
-                if supervised {
-                    mynou::service::log(&path, "updating")?;
+        if unfinished.is_empty() {
+            mynou::stopping::guard(mynou::stopping::INSTALL_WITHIN, Then::Restart);
+            match mynou::update::apply(&path, &staged) {
+                Ok(()) => {
+                    if supervised {
+                        mynou::service::log(&path, "updating")?;
+                    }
+                    mynou::info!("Installing {}", mynou::update::display(staged.version));
                 }
-                mynou::info!("Installing {}", mynou::update::display(staged.version));
+                // Restart unchanged rather than stay stopped.
+                Err(error) => mynou::error!("{error}"),
             }
-            // Restart unchanged rather than stay stopped.
-            Err(error) => mynou::error!("{error}"),
+        } else {
+            mynou::warn!(
+                "Not installing {}, since part of Mynou did not stop; restarting unchanged",
+                mynou::update::display(staged.version)
+            );
         }
         return Err(mynou::update::restart());
     }
     if result.is_ok() {
-        if supervised {
-            mynou::service::log(&path, "stopped_cleanly")?;
+        if !unfinished.is_empty() {
+            if supervised {
+                mynou::service::log(&path, "stop_timed_out")?;
+            }
+            mynou::warn!("Stopped without waiting for {}", unfinished.join(", "));
+        } else {
+            if supervised {
+                mynou::service::log(&path, "stopped_cleanly")?;
+            }
+            mynou::info!("Stopped");
         }
-        mynou::info!("Stopped");
     }
     result
 }
