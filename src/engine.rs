@@ -1460,7 +1460,11 @@ impl Engine {
         // A retired VPN generation suspends acquisition, not the request's
         // retry budget. Its durable intent gates restart until protected again.
         // Transfers that wait for the VPN to connect suspend it the same way.
-        if self.network_waiting() || self.transfers_waiting() {
+        // Once Mynou is stopping, no step starts.
+        if self.stopped.load(Ordering::Acquire)
+            || self.network_waiting()
+            || self.transfers_waiting()
+        {
             return Ok(false);
         }
         let Some(mut job) = self.claim_requester_job()? else {
@@ -1470,6 +1474,8 @@ impl Engine {
         let previous = job.state.clone();
         let heartbeat = Heartbeat::start(self.clone(), job.id.clone(), lease.clone());
         let result = self.advance(&mut job, &heartbeat.active);
+        // Read as the step ends: a step that failed before the stop counts.
+        let interrupted = result.is_err() && self.stopped.load(Ordering::Acquire);
         heartbeat.finish();
         // Cancellation or a new lease owner makes this result stale.
         let mut store = lock(&self.store)?;
@@ -1478,6 +1484,22 @@ impl Engine {
         };
         if current.lease_id.as_deref() != Some(&lease) || current.lease_until <= store::now() {
             return Ok(true);
+        }
+        if interrupted {
+            // Once Mynou is stopping, the native client refuses work, imports
+            // are cancelled and networks may go away: the error may be the
+            // stop's. The job keeps what the step saved as it went, such as
+            // the release or the transfer, and spends no attempt. Nothing of
+            // the stop is recorded: it runs again at the next start, where a
+            // real failure counts.
+            store.release_lease(&job.id, &lease)?;
+            drop(store);
+            crate::info!(
+                "{}: interrupted, Mynou is stopping; runs again at the next start [job {}]",
+                job.request.title,
+                job.id
+            );
+            return Ok(false);
         }
         let result = result.and_then(|()| {
             if job.state == "ready" {
