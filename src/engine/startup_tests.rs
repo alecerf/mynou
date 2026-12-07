@@ -149,3 +149,25 @@ fn all_inventory_backlogs_answer_while_each_scheduler_store_is_held() {
     assert_eq!(state("source_policies"), Value::from("busy"));
     drop(guard);
 }
+
+#[test]
+fn a_stop_while_transfers_open_records_no_startup_error() {
+    use crate::json::Value;
+    use std::sync::atomic::Ordering;
+    let directory = Directory::new();
+    let engine = Engine::open_serving(config(&directory)).unwrap();
+    let stage = || engine.startup_status().unwrap().get("stage").cloned();
+    while stage() != Some(Value::from("transfers")) {
+        assert!(!engine.startup_step().unwrap());
+    }
+    // The stop arrives while the native client opens, and is seen before the
+    // client is published: the opening is cancelled, not failed.
+    engine.stopped.store(true, Ordering::Release);
+    assert!(!engine.startup_step().unwrap());
+    let status = engine.startup_status().unwrap();
+    assert_eq!(status.get("error"), Some(&Value::Null));
+    assert_eq!(engine.startup_state().unwrap(), "validating");
+    assert!(engine.downloads.get().is_none());
+    assert!(lock(&engine.client_error).unwrap().is_none());
+    assert_eq!(engine.client_phase().0, "validating");
+}
