@@ -297,9 +297,7 @@ fn cross_seed(v: &Value) -> Result<CrossSeedDiscovery> {
         return Err("Indexer: cross_seed interval_secs must be 60 to 86400 and search_interval_secs null or 3600 to 31536000".into());
     }
     if discovery.max_query_chars.is_some_and(|chars| chars < 10) {
-        return Err(
-            "Indexer: cross_seed max_query_chars must be null or 10 to 1000".into(),
-        );
+        return Err("Indexer: cross_seed max_query_chars must be null or 10 to 1000".into());
     }
     if discovery.enabled
         && (!matches!(kind, "rss" | "torznab" | "json")
