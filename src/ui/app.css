@@ -80,6 +80,14 @@
     --pill: 999px;
     --sidebar-width: 13.5rem;
     --gutter: clamp(1.75rem, 3.2vw, 3.4rem);
+    /* How wide a page grows: lists and forms stop at a reading width, grids
+       and consoles (the library, a search, the logs) use a large screen.
+       Widths answer three steps: a phone below 40rem, a tablet with the
+       icon rail below 56rem, a laptop below 75rem. A part whose room depends
+       on the rail asks its own width (a container query), and a touch
+       screen gets larger targets whatever its width (pointer: coarse). */
+    --page-max: 92rem;
+    --page-wide: 160rem;
     /* Motion: an expo ease for what fades, real springs for what moves.
        The springs are sampled from a damped spring (4.6% and 12.6% overshoot). */
     --ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -213,11 +221,16 @@
 
   .workspace { margin-inline-start: var(--sidebar-width); overflow-x: clip; }
   /* Only a phone has a top bar: on a wider screen the sidebar holds it all. */
-  .topbar { display: none; align-items: center; justify-content: space-between; gap: 1.5rem; max-width: 92rem; margin: auto; padding-inline: var(--gutter); }
+  .topbar { display: none; align-items: center; justify-content: space-between; gap: 1.5rem; max-width: var(--page-wide); margin: auto; padding-inline: var(--gutter); }
   .mobile-brand { display: none; font-size: 1.5rem; }
   .mobile-brand .logo { width: 24px; height: 24px; }
   .tools { display: flex; align-items: center; gap: 0.75rem; }
-  main { max-width: 92rem; margin: auto; padding: 1.25rem var(--gutter) 3rem; min-height: 100dvh; outline: none; }
+  /* Every page starts at the same left edge; a list or a form ends at a
+     reading width, a grid or a console takes what the window gives. */
+  main { max-width: var(--page-wide); margin: auto; padding: 1.25rem var(--gutter) 3rem; min-height: 100dvh; outline: none; }
+  .view { max-width: var(--page-max); }
+  :is(#view-library, #view-requests, #view-logs, #view-transfers) { max-width: none; }
+  .title-page { max-width: var(--page-max); }
   .mobile-nav { display: none; }
 }
 
@@ -661,17 +674,19 @@
   .unit { position: absolute; inset-block: 0; right: 0.75rem; display: grid; place-items: center; font: 0.6875rem var(--mono); color: var(--subtle); pointer-events: none; }
   .secret { display: flex; gap: 0.4rem; }
   .secret input { flex: 1; }
+  /* Its size is two values, so a touch screen can make it larger. */
   .switch {
-    appearance: none; position: relative; flex: none; width: 2.25rem; height: 1.3rem; min-height: 0; padding: 0;
+    --switch-w: 2.25rem; --switch-h: 1.3rem;
+    appearance: none; position: relative; flex: none; width: var(--switch-w); height: var(--switch-h); min-height: 0; padding: 0;
     border: 0; border-radius: 999px; background: var(--line-strong); cursor: pointer;
     transition: background 0.18s;
   }
   .switch::after {
-    content: ""; position: absolute; top: 2px; left: 2px; width: calc(1.3rem - 4px); height: calc(1.3rem - 4px);
+    content: ""; position: absolute; top: 2px; left: 2px; width: calc(var(--switch-h) - 4px); height: calc(var(--switch-h) - 4px);
     border-radius: 50%; background: #fff; box-shadow: 0 1px 2px #0003; transition: transform 0.18s var(--ease);
   }
   .switch:checked { background: var(--accent-fill); }
-  .switch:checked::after { transform: translateX(0.95rem); }
+  .switch:checked::after { transform: translateX(calc(var(--switch-w) - var(--switch-h))); }
   .indexer-rules summary { cursor: pointer; font-size: 0.8125rem; color: var(--muted); }
   .indexer-rules[open] summary { margin-bottom: 0.6rem; }
   .indexer-rules-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: 0.6rem; align-items: end; }
@@ -1196,10 +1211,12 @@
     font-family: var(--display); font-optical-sizing: auto;
   }
   h1 { font-weight: 700; letter-spacing: -0.045em; line-height: 1.02; font-size: clamp(2.4rem, 4.2vw, 3.6rem); }
-  /* Every page but the welcome has an app header: its name, then one line. */
-  .page-heading:not(.welcome) { align-items: center; padding: 1.25rem 0 1.75rem; }
-  .page-heading:not(.welcome) h1 { margin: 0 0 0.35rem; font-size: clamp(1.75rem, 2.3vw, 2.25rem); font-weight: 650; letter-spacing: -0.035em; line-height: 1.1; }
-  .page-heading:not(.welcome) .intro { font-size: 0.9375rem; }
+  /* Every page but the welcome has an app header: its name and its actions,
+     as tall on every page whether it has actions or not. */
+  .page-heading:not(.welcome) { align-items: center; min-height: 5.75rem; padding: 1.25rem 0 1.75rem; }
+  .page-heading:not(.welcome) h1 { margin: 0; font-size: clamp(1.75rem, 2.3vw, 2.25rem); font-weight: 650; letter-spacing: -0.035em; line-height: 1.1; }
+  /* A state the page reports under its name, such as settings being applied. */
+  .page-status { margin-top: 0.5rem; max-width: 40rem; font-size: 0.9375rem; }
   h1, h2, h3, .feature-caption strong { text-wrap: balance; }
   p, .hint { text-wrap: pretty; }
   h2 { font-weight: 650; letter-spacing: -0.03em; }
@@ -1262,7 +1279,6 @@
 
   /* --------------------------------------------------------- logs -- */
   .segmented small[data-tone="bad"] { color: var(--bad); }
-  .page-heading .intro + .intro { margin-top: 0.5rem; }
   /* The tint of each level: the dot of its filter, its bars, its rows. */
   #view-logs [data-level] { --level: light-dark(#b5a6a8, #7c6d6f); }
   #view-logs [data-level="error"] { --level: var(--bad); }
@@ -1270,7 +1286,7 @@
   #view-logs [data-level="debug"] { --level: light-dark(#e2d8d5, #3d3335); }
 
   /* The report: one button, and what the file holds under it. */
-  .log-heading { align-items: end; }
+  .page-heading.log-heading { align-items: start; }
   .log-report { flex: none; display: grid; justify-items: end; gap: 0.55rem; max-width: 18.5rem; margin-bottom: 0.2rem; }
   .log-report p { font-size: 0.75rem; line-height: 1.55; color: var(--subtle); text-align: end; text-wrap: pretty; }
 
@@ -1471,7 +1487,7 @@
   }
   @media (max-width: 40rem) {
     #view-logs { --log-x: 0.95rem; }
-    .log-heading { flex-direction: column; align-items: stretch; }
+    .page-heading.log-heading { flex-direction: column; align-items: stretch; }
     .log-report { justify-items: start; max-width: none; }
     .log-report p { text-align: start; }
     /* Four levels with their counts side by side, the count under the name. */
@@ -2068,7 +2084,9 @@
   }
   @media (hover: none) { .save-bar .primary kbd { display: none; } .save-bar .primary { padding-inline: 1.15rem; } }
 
-  @media (max-width: 40rem) {
+  /* Beside the icon rail and on a phone, the pages become a row of pills
+     above the form, which keeps the whole width. */
+  @media (max-width: 56rem) {
     .settings-layout { grid-template-columns: minmax(0, 1fr); gap: 0.85rem; }
     .settings-side { position: static; gap: 0.75rem; }
     .settings-nav { display: flex; gap: 0.25rem; margin-inline: calc(-1 * var(--gutter)); padding-inline: var(--gutter); overflow-x: auto; scrollbar-width: none; }
@@ -2081,6 +2099,8 @@
     }
     .settings-nav a[data-changed] .settings-nav-label::after { scale: 1; }
     .settings-nav a:not([data-changed]) .settings-nav-label::after { width: 0; margin: 0; }
+  }
+  @media (max-width: 40rem) {
     .setting-row:not(.toggle) { grid-template-columns: minmax(0, 1fr); }
     .setting-row:not(.wide, .toggle) > .field-problem { grid-column: 1 / -1; }
     .save-bar { width: 100%; bottom: 6.25rem; padding-inline-start: 0.9rem; gap: 0.4rem; }
@@ -2092,8 +2112,8 @@
     /* A switch springs over; held down, its knob stretches toward where it goes. */
     .switch { transition: background-color 0.25s var(--ease), box-shadow 0.25s; }
     .switch::after { transition: transform 0.5s var(--spring), width 0.25s var(--ease); }
-    .switch:active:not(:disabled)::after { width: calc(1.3rem - 4px + 0.3rem); }
-    .switch:checked:active:not(:disabled)::after { transform: translateX(calc(0.95rem - 0.3rem)); }
+    .switch:active:not(:disabled)::after { width: calc(var(--switch-h) - 4px + 0.3rem); }
+    .switch:checked:active:not(:disabled)::after { transform: translateX(calc(var(--switch-w) - var(--switch-h) - 0.3rem)); }
     /* A setting found from the search, or a field to fix, lights up. */
     .settings :is(.setting-row, .indexer, .quality-profile).lit { animation: lit-line 2s var(--ease); }
     .settings-nav-icon .icon { transition: scale 0.45s var(--bouncy); }
@@ -2398,8 +2418,7 @@
     .episode-line > .quality { display: none; }
   }
   @media (max-width: 56rem) {
-    .title-hero { grid-template-columns: 9rem minmax(0, 1fr); gap: 1.5rem; padding: 1.5rem; }
-    .library-table :is(.profile, .added) { display: none; }
+    .title-hero { grid-template-columns: 9rem minmax(0, 1fr); align-items: start; gap: 1.5rem; padding: 1.5rem; }
   }
   @media (max-width: 40rem) {
     .library-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -2412,10 +2431,6 @@
     .library-filters select { flex: none; max-width: 11rem; }
     .library-filters .collection-meta { display: none; }
     .sort-control { margin-inline-start: 0; }
-    .title-card .pick { opacity: 1; }
-    .library-table :is(.year, .quality-cell, .episodes, .size) { display: none; }
-    .library-table .title-open { min-width: 0; }
-    .library-table .state { white-space: normal; }
     .bulk-bar { bottom: 5.75rem; margin-inline: 0; width: auto; }
     .bulk-bar > .secondary span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
     .title-hero { grid-template-columns: 6.5rem minmax(0, 1fr); align-items: start; gap: 1.1rem; padding: 1.1rem; }
@@ -2526,5 +2541,83 @@
     .indexer-title { white-space: normal; overflow-wrap: anywhere; }
     .indexer-edit { padding-inline: 0.55rem; }
     .indexer-edit-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  }
+}
+
+/* Every screen, from a phone to a large monitor. The widths are the three
+   steps of the tokens; a part that sits beside the rail asks its own width,
+   and a touch screen gets targets a finger finds, whatever its width. */
+@layer modern {
+  /* A row of choices stays one row: on a narrow screen it scrolls sideways. */
+  @media (max-width: 56rem) {
+    .tabs { flex-wrap: nowrap; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+    .tabs > button { flex: none; white-space: nowrap; }
+  }
+  @media (max-width: 40rem) {
+    .collection-tools > .tabs { display: flex; width: 100%; }
+    .collection-tools > .tabs > button { flex: 1 0 auto; padding-inline: 0.75rem; }
+  }
+
+  /* A section's actions go under its words when both do not fit, and its
+     words keep a length that reads. */
+  .section-heading { flex-wrap: wrap; }
+  .section-heading > div:first-child { flex: 1 1 24rem; min-width: 0; }
+  .section-heading p:not(.eyebrow) { max-width: 75ch; }
+
+  /* Activity: when the list is narrow, a row's actions go under its words
+     instead of squeezing the title. */
+  .activity-sections { container: activity / inline-size; }
+  @container activity (max-width: 52rem) {
+    .activity-row { grid-template-columns: auto minmax(0, 1fr) auto; }
+    .activity-actions { grid-column: 2 / -1; justify-content: flex-start; flex-wrap: wrap; }
+  }
+
+  /* The library table drops its least needed columns as it narrows, so it
+     fits beside the rail as on a phone; a quality stays on one line. */
+  .library-table-wrap { container: library-table / inline-size; }
+  .library-table .quality { flex-wrap: nowrap; }
+  @container library-table (max-width: 72rem) { .library-table .added { display: none; } }
+  @container library-table (max-width: 62rem) { .library-table .profile { display: none; } }
+  @container library-table (max-width: 48rem) {
+    .library-table :is(.year, .episodes, .size) { display: none; }
+    .library-table .title-open { min-width: 10rem; }
+  }
+  @container library-table (max-width: 36rem) {
+    .library-table .quality-cell { display: none; }
+    .library-table .title-open { min-width: 0; }
+    .library-table .state { white-space: normal; }
+  }
+
+  /* Settings: a row's field goes under its name when the form is narrow,
+     as beside a full sidebar on a small laptop. */
+  .settings { container: settings / inline-size; }
+  @container settings (max-width: 40rem) {
+    .setting-row:not(.toggle) { grid-template-columns: minmax(0, 1fr); }
+    .setting-row:not(.wide, .toggle) > .field-problem { grid-column: 1 / -1; }
+  }
+
+  /* Transfers: the search narrows before the toolbar breaks onto a second line. */
+  @media (width > 56rem) { .tx-search { flex: 1 1 12rem; max-width: 20rem; } }
+
+  /* A screen without a pointer to hover shows what hovering reveals. */
+  @media (hover: none) { .title-card .pick { opacity: 1; } }
+
+  /* The levels of the log on a phone: the name, then its dot and count. */
+  @media (max-width: 40rem) {
+    .log-levels > button > span::before { display: none; }
+    .log-levels small:not(:empty)::before {
+      content: ""; display: inline-block; width: 6px; height: 6px; margin-inline-end: 0.3rem; vertical-align: 0.08em;
+      border-radius: 50%; background: var(--level);
+    }
+  }
+
+  /* Touch: every control at least as large as a fingertip. */
+  @media (pointer: coarse) {
+    .icon-button:not(.log-copy) { min-width: 2.75rem; min-height: 2.75rem; }
+    :is(.primary, .secondary).small, .text-link.back, .settings-nav a { min-height: 2.75rem; }
+    .tabs > button, .chips > button, .segmented > button { min-height: 2.5rem; }
+    select { min-height: 2.75rem; }
+    input[type="checkbox"]:not(.switch) { width: 1.25rem; height: 1.25rem; }
+    .switch { --switch-w: 2.75rem; --switch-h: 1.6rem; }
   }
 }
