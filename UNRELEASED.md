@@ -13,3 +13,11 @@ A click on a row of **Transfers** now opens the transfer's details, as Enter doe
 ## Fixed: A cancelled private torrent that already downloaded data finishes and seeds
 
 Cancelling every request of a torrent paused it for good, and the sweep of cancelled requests paused it again after a resume by hand. A private torrent that had already downloaded data then never announced or seeded again, which private trackers count against the account. Such a torrent now finishes its selected files and seeds under the seeding policy and limits, without adding anything to the library; a torrent paused that way by an earlier version resumes on its own. A torrent that downloaded nothing yet, a public torrent and a cross-seed still pause, and a torrent paused by hand stays paused. `GET /api/transfers` and `GET /api/transfers/{id}` give `owes_seeding`, whether a torrent keeps going once no request owns it, and `kept_seeding`, true while it does so after its requests were cancelled; its message and the transfer list then say "Kept seeding: its requests were cancelled".
+
+## Changed: Indexers at a glance in Settings
+
+**Settings → Indexers** lists each indexer on one line: a state dot (working, degraded, failing or off), its kind and attached IRC announces, the last error in plain words, its last success, failures in a row, a cooldown and its requests since start, and what it is used for: search or seed only, its feed and next read, cross-seed with its query limit and recent additions, and the VPN. Failing and degraded indexers come first, under a count of each state. **Edit** opens its fields under the line, with its cross-seed activity: modes, last pass and recent refusals. Saving works as before.
+
+## Added: Indexer health in the API
+
+`GET /api/indexers` gives each source `last_success_at` (Unix seconds, or `null` before its first success), `consecutive_failures` and `cooldown_secs` (what remains of a cooldown the indexer asked for, or `null`).
