@@ -167,10 +167,22 @@ struct Runtime {
     requests: u64,
     successes: u64,
     failures: u64,
+    /// When a request last succeeded, in Unix seconds; 0 before the first.
+    last_success_at: u64,
+    /// Requests failed since the last success.
+    consecutive_failures: u32,
     last_status: Option<u16>,
     last_error: Option<&'static str>,
     last_parse: Option<bool>,
     last_failure: Option<Failure>,
+}
+impl Runtime {
+    /// What remains of a 429 cooldown, if any.
+    fn cooldown(&self) -> Option<Duration> {
+        self.blocked_until
+            .and_then(|at| at.checked_duration_since(Instant::now()))
+            .filter(|remaining| !remaining.is_zero())
+    }
 }
 /// The last network failure of a source, in fixed codes and numbers only:
 /// the phase that failed, why, when, and how long after the request began
@@ -609,10 +621,13 @@ fn fetch_scoped(
     match &result {
         Ok(_) => {
             state.successes = state.successes.saturating_add(1);
+            state.last_success_at = crate::store::now();
+            state.consecutive_failures = 0;
             state.last_error = None;
         }
         Err(error) => {
             state.failures = state.failures.saturating_add(1);
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
             if state.last_error.is_none() {
                 state.last_error = Some("request_failed");
             }
@@ -851,11 +866,7 @@ pub(crate) fn downloads_from(sources: &[Source], id: &str) -> bool {
 }
 /// Remaining 429 cooldown of a source, if any. A busy source reports none.
 pub(crate) fn cooldown(source: &Source) -> Option<Duration> {
-    let state = source.options.runtime.try_lock().ok()?;
-    state
-        .blocked_until
-        .and_then(|at| at.checked_duration_since(Instant::now()))
-        .filter(|remaining| !remaining.is_zero())
+    source.options.runtime.try_lock().ok()?.cooldown()
 }
 pub(crate) fn parsed(source: &Source, ok: bool) {
     if let Ok(mut s) = source.options.runtime.try_lock() {
@@ -895,6 +906,21 @@ pub fn report(sources: &[Source]) -> Value {
                         v.insert("requests", s.requests.to_string());
                         v.insert("successes", s.successes.to_string());
                         v.insert("failures", s.failures.to_string());
+                        v.insert(
+                            "last_success_at",
+                            match s.last_success_at {
+                                0 => Value::Null,
+                                at => at.to_string().into(),
+                            },
+                        );
+                        v.insert("consecutive_failures", s.consecutive_failures);
+                        v.insert(
+                            "cooldown_secs",
+                            s.cooldown().map_or(Value::Null, |wait| {
+                                let secs = wait.as_millis().div_ceil(1000);
+                                u32::try_from(secs).unwrap_or(u32::MAX).into()
+                            }),
+                        );
                         v.insert(
                             "last_status",
                             s.last_status.map_or(Value::Null, |n| u32::from(n).into()),
