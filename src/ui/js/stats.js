@@ -1,7 +1,7 @@
 import { formatBytes, relativeTime, mediaLabel, episodeCode, sentence } from './format.js';
 import { $, h, reconcile } from './dom.js';
 import { data, itemsOf, rateOf } from './store.js';
-import { plexError, indexerReports, INDEXER_ERRORS } from './sources.js';
+import { plexError, indexerStates } from './sources.js';
 
 // The overview's statistics. The service computes them in the background, once
 // a minute (Plex every ten), and pushes them as the `stats` topic; downloads and
@@ -133,15 +133,16 @@ function paintHealth(stats, status) {
   // With several profiles, the one in use.
   const vpnText = itemsOf(vpn.profiles).length > 1 && vpn.active_profile ? `${vpnState} · ${vpn.active_profile}` : vpnState;
   const plexOn = Boolean(stats?.plex);
-  const reports = indexerReports();
-  const broken = reports.filter((r) => r.last_error && r.last_error !== 'disabled');
-  const enabled = reports.filter((r) => r.enabled !== false);
+  const enabled = indexerStates().filter(({ health }) => health.state !== 'off');
+  const inState = (state) => enabled.filter(({ health }) => health.state === state);
+  const [broken, slowed] = [inState('failing'), inState('degraded')];
   const syncedAt = Number(status.last_sync_at) || null;
   const sync = status.last_sync_error ? [plexError(status.last_sync_error), 'bad']
     : syncedAt ? [relativeTime(syncedAt), 'ok']
     : plexOn ? ['Not read yet', 'warn'] : ['Plex not connected', 'warn'];
   const indexers = !enabled.length ? ['None set up', 'warn']
-    : broken.length ? [`${broken.length} of ${enabled.length} failing: ${INDEXER_ERRORS[broken[0].last_error] ?? sentence(broken[0].last_error)}`, 'bad']
+    : broken.length ? [`${broken.length} of ${enabled.length} failing: ${broken[0].health.text}`, 'bad']
+    : slowed.length ? [`${slowed.length} of ${enabled.length} degraded: ${slowed[0].health.text}`, 'warn']
     : [`${enabled.length} working`, 'ok'];
   // Friends followed on Plex, once there are any: the first failing one says why.
   const followed = itemsOf(data.get('requesters')?.data?.plex?.friends).filter((f) => f.enabled);
