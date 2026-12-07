@@ -54,8 +54,7 @@ const SLOTS: usize = 64;
 /// The bits of a slot that hold when its call started.
 const MILLIS: u64 = (1 << 56) - 1;
 /// What a blocked root may be waiting for, as the owner reads it.
-const CAUSE: &str =
-    "the volume may be unresponsive or the OS may be waiting for a privacy permission for this program";
+const CAUSE: &str = "the volume may be unresponsive or the OS may be waiting for a privacy permission for this program";
 
 /// What a failed API answer starts with when it gave up waiting for a lock.
 const BUSY: &str = "Busy: ";
@@ -321,9 +320,9 @@ pub(crate) fn lock_until<'a, T>(
 pub(crate) fn gave_up() -> String {
     match blocked().first() {
         Some(blocked) => format!("{BLOCKED}{}", blocked.hint()),
-        None => format!(
-            "{BUSY}another operation holds what this answer reads; try again in a moment"
-        ),
+        None => {
+            format!("{BUSY}another operation holds what this answer reads; try again in a moment")
+        }
     }
 }
 

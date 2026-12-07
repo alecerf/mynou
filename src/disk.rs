@@ -252,7 +252,10 @@ mod tests {
         let started = Instant::now();
         assert_eq!(free_bytes_within(&fifo, Root::State, FREE_FRESH), None);
         let waited = started.elapsed();
-        assert!(waited >= PROBE_WAIT && waited < PROBE_WAIT * 3, "{waited:?}");
+        assert!(
+            waited >= PROBE_WAIT && waited < PROBE_WAIT * 3,
+            "{waited:?}"
+        );
         // The reading is noted as a call on its root while it waits.
         assert!(reading(&fifo));
         let blocked = storage::blocked_after(PROBE_WAIT / 2);

@@ -147,7 +147,10 @@ fn a_library_disk_that_does_not_answer_holds_no_answer() {
     // The reading that does not return is noted on the library.
     assert!(crate::disk::reading(&movies));
     let blocked = storage::blocked_after(Duration::from_millis(100));
-    assert!(blocked.iter().any(|b| b.root == Root::Library), "{blocked:?}");
+    assert!(
+        blocked.iter().any(|b| b.root == Root::Library),
+        "{blocked:?}"
+    );
     // Asked again, the page answers at once, with no new reading waited for.
     let started = Instant::now();
     assert_eq!(get(&engine, "/api/library/titles").0, 200);
