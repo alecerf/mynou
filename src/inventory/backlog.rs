@@ -22,7 +22,7 @@ fn member(id: &Key) -> Key {
     key[1..33].copy_from_slice(&crate::crypto::sha256(id));
     key
 }
-fn due(member: &Key, at: u64) -> Key {
+fn due_key(member: &Key, at: u64) -> Key {
     let mut key = key(DUE);
     key[1..9].copy_from_slice(&at.to_be_bytes());
     key[9..41].copy_from_slice(&member[1..33]);
@@ -56,11 +56,11 @@ pub(crate) fn maintain(
     match (previous, pending) {
         (None, true) => {
             changes.push(Change::PutInline(member, at.to_be_bytes().to_vec()));
-            changes.push(Change::PutInline(due(&member, at), Vec::new()));
+            changes.push(Change::PutInline(due_key(&member, at), Vec::new()));
         }
         (Some(at), false) => {
             changes.push(Change::Delete(member));
-            changes.push(Change::Delete(due(&member, at)));
+            changes.push(Change::Delete(due_key(&member, at)));
         }
         _ => {}
     }
@@ -118,23 +118,78 @@ pub(crate) fn finish(index: &mut Index, at: u64) -> Result<()> {
 pub(crate) fn last(index: &mut Index) -> Result<Option<u64>> {
     index.get(&LAST)?.map(number).transpose()
 }
-pub(crate) fn report(
-    unit: &str,
-    at: u64,
-    count: u64,
-    oldest: Option<u64>,
-    last: Option<u64>,
-) -> Value {
+
+/// The work a unit has due: how much, how much of it has no due time, and
+/// the oldest due time known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Due {
+    pub(crate) count: u64,
+    /// Work due at once, whose due time is zero: since when it waits is not
+    /// recorded, so it has no age.
+    pub(crate) unknown: u64,
+    pub(crate) oldest: Option<u64>,
+}
+
+impl Due {
+    /// Adds `due`, `unknown_due_times`, `oldest_due_at` and
+    /// `oldest_due_age_secs`. While some work has no due time, the oldest is
+    /// not known: both are null, never an age counted from the epoch.
+    pub(crate) fn insert(&self, value: &mut Value, at: u64) {
+        let number = |v: Option<u64>| v.map_or(Value::Null, |v| v.to_string().into());
+        let oldest = self.oldest.filter(|_| self.unknown == 0);
+        value.insert("due", self.count.to_string());
+        value.insert("unknown_due_times", self.unknown.to_string());
+        value.insert("oldest_due_at", number(oldest));
+        value.insert(
+            "oldest_due_age_secs",
+            number(oldest.map(|time| at.saturating_sub(time))),
+        );
+    }
+}
+
+fn time_key(table: u8, time: u64) -> Key {
+    let mut key = key(table);
+    key[1..9].copy_from_slice(&time.to_be_bytes());
+    key
+}
+fn time(key: &Key) -> u64 {
+    let mut bytes = [0; 8];
+    bytes.copy_from_slice(&key[1..9]);
+    u64::from_be_bytes(bytes)
+}
+
+/// The work of `table` due by `until`, or all of it, where each key holds its
+/// due time big-endian after the table byte. A due time of zero means "at
+/// once", with no time recorded. One range summary, and a second one only
+/// when such work is due, to find the oldest time that is known.
+pub(crate) fn due(index: &mut Index, table: u8, until: Option<u64>) -> Result<Due> {
+    let end = match until.and_then(|until| until.checked_add(1)) {
+        Some(after) => Some(time_key(table, after)),
+        None => table.checked_add(1).map(key),
+    };
+    let all = index.range_summary(key(table), end)?;
+    let first = all.first.as_ref().map(time);
+    if first != Some(0) {
+        return Ok(Due {
+            count: all.count,
+            unknown: 0,
+            oldest: first,
+        });
+    }
+    let known = index.range_summary(time_key(table, 1), end)?;
+    Ok(Due {
+        count: all.count,
+        unknown: all.count.saturating_sub(known.count),
+        oldest: known.first.as_ref().map(time),
+    })
+}
+
+pub(crate) fn report(unit: &str, at: u64, due: Due, last: Option<u64>) -> Value {
     let number = |v: Option<u64>| v.map_or(Value::Null, |v| v.to_string().into());
     let mut value = Value::object();
     value.insert("state", "ready");
     value.insert("unit", unit);
-    value.insert("due", count.to_string());
-    value.insert("oldest_due_at", number(oldest));
-    value.insert(
-        "oldest_due_age_secs",
-        number(oldest.map(|time| at.saturating_sub(time))),
-    );
+    due.insert(&mut value, at);
     value.insert("last_completed_pass_at", number(last));
     value.insert("freshness_checkpoint_secs", CHECKPOINT_SECS.to_string());
     value
@@ -145,11 +200,9 @@ pub(crate) fn read(index: &mut Index, unit: &str, at: u64) -> Result<Value> {
     }
     // These queues have no retry timer: every member is scheduled now,
     // including observations made before a wall-clock rollback.
-    let summary = index.range_summary(key(DUE), Some(key(DUE + 1)))?;
-    let oldest = summary
-        .first
-        .map(|key| u64::from_be_bytes(key[1..9].try_into().unwrap()).min(at));
-    Ok(report(unit, at, summary.count, oldest, last(index)?))
+    let mut due = due(index, DUE, None)?;
+    due.oldest = due.oldest.map(|oldest| oldest.min(at));
+    Ok(report(unit, at, due, last(index)?))
 }
 
 /// Adds to each unit how long ago its last pass completed. That says whether
@@ -174,6 +227,85 @@ pub(crate) fn pass_ages(inventory: &mut Value, at: u64) {
     }
 }
 
+/// How many checkpoints a unit's last completed pass may fall behind, while
+/// work is due, before the unit is stalled. A unit that keeps up records a
+/// pass at most once a checkpoint, so its last pass is up to a checkpoint old,
+/// plus the wait between two passes and one slow pass. Ten leave room for
+/// that, and still tell a unit that stopped within minutes.
+const STALLED_CHECKPOINTS: u64 = 10;
+/// The least time that counts as stalled, so that with a short checkpoint
+/// one slow pass, or a store that a long operation holds, is no stall.
+const STALLED_FLOOR_SECS: u64 = 300;
+
+/// How long a unit with work due may go without completing a pass before it
+/// is stalled, for passes recorded every `checkpoint` seconds at most.
+pub(crate) fn stalled_after(checkpoint: u64) -> u64 {
+    checkpoint
+        .saturating_mul(STALLED_CHECKPOINTS)
+        .max(STALLED_FLOOR_SECS)
+}
+
+/// A whole number of a unit, which status gives as text.
+fn whole(unit: &Value, field: &str) -> Option<u64> {
+    unit.get(field)?.as_str()?.parse().ok()
+}
+
+/// For a unit whose passes can be `every` seconds apart when nothing can be
+/// served, longer than its checkpoint: it is stalled only after ten of them.
+pub(crate) fn passes_every(unit: &mut Value, every: u64) {
+    if let Some(checkpoint) = whole(unit, "freshness_checkpoint_secs") {
+        let after = stalled_after(checkpoint.max(every));
+        unit.insert("stalled_after_secs", after.to_string());
+    }
+}
+
+/// Gives each ready unit with a freshness checkpoint `stalled_after_secs`,
+/// and makes it `stalled`, with a `reason`, when work is due and no pass has
+/// completed for longer: since its last completed pass or, when none ever
+/// completed, since its oldest due time. `cause` gives, by unit name, what
+/// holds it when that is known at no cost. A unit with nothing due, without
+/// a checkpoint, or that is off, busy or unavailable keeps its state.
+pub(crate) fn stalls(inventory: &mut Value, at: u64, cause: impl Fn(&str) -> Option<String>) {
+    let Value::Object(units) = inventory else {
+        return;
+    };
+    for (name, unit) in units.iter_mut() {
+        if unit.get("state").and_then(Value::as_str) != Some("ready") {
+            continue;
+        }
+        let Some(checkpoint) = whole(unit, "freshness_checkpoint_secs") else {
+            continue;
+        };
+        let after = whole(unit, "stalled_after_secs").unwrap_or_else(|| stalled_after(checkpoint));
+        unit.insert("stalled_after_secs", after.to_string());
+        let due = whole(unit, "due").unwrap_or(0);
+        let last = whole(unit, "last_completed_pass_at");
+        // Without any pass, work that has waited longer is late too. Work
+        // due at once has no age, so it tells nothing here.
+        let waited = match last {
+            Some(last) => Some(at.saturating_sub(last)),
+            None => whole(unit, "oldest_due_age_secs"),
+        };
+        let Some(waited) = waited.filter(|&waited| due > 0 && waited > after) else {
+            continue;
+        };
+        let are = if due == 1 { "is" } else { "are" };
+        let late = if last.is_some() {
+            format!("No pass completed in {waited} s while {due} {are} due")
+        } else {
+            format!("No pass ever completed while {due} {are} due, for {waited} s")
+        };
+        unit.insert("state", "stalled");
+        unit.insert(
+            "reason",
+            match cause(name.as_str()) {
+                Some(cause) => format!("{late}: {cause}"),
+                None => late,
+            },
+        );
+    }
+}
+
 pub(crate) fn unavailable() -> Value {
     let mut value = super::report("unavailable", None);
     value.insert(
@@ -183,7 +315,7 @@ pub(crate) fn unavailable() -> Value {
     value
 }
 pub(crate) fn inactive(state: &str, unit: &str, last: Option<u64>) -> Value {
-    let mut value = report(unit, 0, 0, None, last);
+    let mut value = report(unit, 0, Due::default(), last);
     value.insert("state", state);
     value
 }
@@ -232,7 +364,12 @@ mod tests {
     #[test]
     fn pass_ages_follow_the_last_completed_pass() {
         let mut inventory = Value::object();
-        let transfers = report("transfer_queue_scan", 2_200, 4, Some(100), Some(2_150));
+        let due = Due {
+            count: 4,
+            unknown: 0,
+            oldest: Some(100),
+        };
+        let transfers = report("transfer_queue_scan", 2_200, due, Some(2_150));
         inventory.insert("transfers", transfers);
         inventory.insert("irc", inactive("disabled", "irc_routing_scan", None));
         inventory.insert("jobs", crate::inventory::report("busy", None));
@@ -249,6 +386,195 @@ mod tests {
         // A pass never completed has no age; a busy unit has no pass to age.
         assert_eq!(age("irc"), Some(Value::Null));
         assert_eq!(age("jobs"), None);
+    }
+
+    #[test]
+    fn a_due_time_of_zero_has_no_epoch_age() {
+        let directory = Directory::new();
+        let mut index = Index::create(&directory.0).unwrap();
+        prepare(&mut index, key(1), key(2)).unwrap();
+        let mut changes = Vec::new();
+        for (n, at) in [(1, 0), (2, 0), (3, 50), (4, 200)] {
+            changes.push(Change::PutInline(id(n), vec![1]));
+            maintain(&mut index, &mut changes, &id(n), true, at).unwrap();
+        }
+        index.commit(changes).unwrap();
+        let at = 1_796_622_515;
+        let due = super::due(&mut index, DUE, Some(100)).unwrap();
+        let expected = Due {
+            count: 3,
+            unknown: 2,
+            oldest: Some(50),
+        };
+        assert_eq!(due, expected);
+        let value = report("fixture", at, due, None);
+        assert_eq!(value.get("due"), Some(&Value::from("3")));
+        assert_eq!(value.get("unknown_due_times"), Some(&Value::from("2")));
+        assert_eq!(value.get("oldest_due_at"), Some(&Value::Null));
+        assert_eq!(value.get("oldest_due_age_secs"), Some(&Value::Null));
+        // Only work due at once: nothing known, nothing aged.
+        let due = super::due(&mut index, DUE, Some(0)).unwrap();
+        let expected = Due {
+            count: 2,
+            unknown: 2,
+            oldest: None,
+        };
+        assert_eq!(due, expected);
+        // Once it is served, the oldest known time has its age again.
+        let mut changes = Vec::new();
+        for n in [1, 2] {
+            maintain(&mut index, &mut changes, &id(n), false, 300).unwrap();
+        }
+        index.commit(changes).unwrap();
+        let due = super::due(&mut index, DUE, Some(100)).unwrap();
+        let value = report("fixture", 100, due, None);
+        assert_eq!(value.get("unknown_due_times"), Some(&Value::from("0")));
+        assert_eq!(value.get("oldest_due_at"), Some(&Value::from("50")));
+        assert_eq!(value.get("oldest_due_age_secs"), Some(&Value::from("50")));
+        let due = super::due(&mut index, DUE, None).unwrap();
+        assert_eq!(due.count, 2);
+    }
+
+    /// The jobs unit as status saw it: twenty jobs due at once, and no claim
+    /// pass completed for six hours.
+    fn stalled_jobs(at: u64, count: u64) -> Value {
+        let due = Due {
+            count,
+            unknown: count,
+            oldest: None,
+        };
+        report("job_claim_scan", at, due, Some(at - 21_351))
+    }
+
+    fn state(inventory: &Value, unit: &str) -> Option<String> {
+        let unit = inventory.get(unit)?;
+        Some(unit.get("state")?.as_str()?.to_owned())
+    }
+
+    #[test]
+    fn a_pass_that_stopped_with_work_due_is_stalled() {
+        let at = 1_796_622_515;
+        let mut inventory = Value::object();
+        inventory.insert("jobs", stalled_jobs(at, 20));
+        let late = report("feed_source_pass", at, Due::default(), Some(at - 900));
+        inventory.insert("feeds", late);
+        stalls(&mut inventory, at, |unit| {
+            (unit == "jobs").then(|| "the native client is opening".to_owned())
+        });
+        let jobs = inventory.get("jobs").unwrap();
+        assert_eq!(state(&inventory, "jobs").as_deref(), Some("stalled"));
+        assert_eq!(jobs.get("stalled_after_secs"), Some(&Value::from("600")));
+        let reason = jobs.get("reason").and_then(Value::as_str).unwrap();
+        assert_eq!(
+            reason,
+            "No pass completed in 21351 s while 20 are due: the native client is opening"
+        );
+        // The same lateness with nothing due is no stall.
+        assert_eq!(state(&inventory, "feeds").as_deref(), Some("ready"));
+        let feeds = inventory.get("feeds").unwrap();
+        assert_eq!(feeds.get("reason"), None);
+        // Without a known cause, the reason says what is late.
+        let mut inventory = Value::object();
+        inventory.insert("jobs", stalled_jobs(at, 1));
+        stalls(&mut inventory, at, |_| None);
+        let jobs = inventory.get("jobs").unwrap();
+        let reason = jobs.get("reason").and_then(Value::as_str);
+        let expected = "No pass completed in 21351 s while 1 is due";
+        assert_eq!(reason, Some(expected));
+    }
+
+    #[test]
+    fn nothing_due_stays_ready() {
+        let at = 1_796_622_515;
+        let mut inventory = Value::object();
+        inventory.insert("jobs", stalled_jobs(at, 0));
+        stalls(&mut inventory, at, |_| Some("unused".to_owned()));
+        assert_eq!(state(&inventory, "jobs").as_deref(), Some("ready"));
+        let jobs = inventory.get("jobs").unwrap();
+        assert_eq!(jobs.get("reason"), None);
+        assert_eq!(jobs.get("stalled_after_secs"), Some(&Value::from("600")));
+    }
+
+    #[test]
+    fn units_that_are_off_busy_or_keeping_up_are_never_stalled() {
+        let at = 1_796_622_515;
+        let mut inventory = Value::object();
+        let mut disabled = stalled_jobs(at, 20);
+        disabled.insert("state", "disabled");
+        disabled.insert("reason", "Downloads are off");
+        inventory.insert("disabled", disabled);
+        let mut control = inactive("not_applicable", "source_policy_control", Some(1));
+        control.insert("due", Value::Null);
+        inventory.insert("not_applicable", control);
+        let mut off = inactive("disabled", "irc_routing_scan", Some(1));
+        off.insert("due", "5");
+        inventory.insert("off", off);
+        inventory.insert("busy", crate::inventory::report("busy", None));
+        inventory.insert("unavailable", unavailable());
+        // A pass recorded within the stalled time keeps up.
+        let due = Due {
+            count: 20,
+            unknown: 0,
+            oldest: Some(1),
+        };
+        let recent = report("transfer_queue_scan", at, due, Some(at - 600));
+        inventory.insert("recent", recent);
+        // Passes an hour apart: stalled only after ten of them.
+        let mut slow = stalled_jobs(at, 20);
+        passes_every(&mut slow, 3_600);
+        inventory.insert("slow", slow);
+        let before = inventory.clone();
+        stalls(&mut inventory, at, |_| Some("unused".to_owned()));
+        for unit in ["disabled", "not_applicable", "off", "busy", "unavailable"] {
+            assert_eq!(inventory.get(unit), before.get(unit), "{unit}");
+        }
+        assert_eq!(state(&inventory, "recent").as_deref(), Some("ready"));
+        assert_eq!(state(&inventory, "slow").as_deref(), Some("ready"));
+        let slow = inventory.get("slow").unwrap();
+        assert_eq!(slow.get("stalled_after_secs"), Some(&Value::from("36000")));
+    }
+
+    #[test]
+    fn a_unit_that_never_completed_a_pass_is_stalled_by_its_oldest_work() {
+        let at = 10_000;
+        let mut inventory = Value::object();
+        let waited = Due {
+            count: 3,
+            unknown: 0,
+            oldest: Some(at - 900),
+        };
+        inventory.insert("waited", report("irc_routing_scan", at, waited, None));
+        let fresh = Due {
+            count: 3,
+            unknown: 0,
+            oldest: Some(at - 30),
+        };
+        inventory.insert("fresh", report("irc_routing_scan", at, fresh, None));
+        // Work due at once has no age: it cannot tell how late the pass is.
+        let unknown = Due {
+            count: 3,
+            unknown: 3,
+            oldest: None,
+        };
+        inventory.insert("unknown", report("irc_routing_scan", at, unknown, None));
+        stalls(&mut inventory, at, |_| None);
+        assert_eq!(state(&inventory, "waited").as_deref(), Some("stalled"));
+        let waited = inventory.get("waited").unwrap();
+        let reason = waited.get("reason").and_then(Value::as_str);
+        assert_eq!(
+            reason,
+            Some("No pass ever completed while 3 are due, for 900 s")
+        );
+        assert_eq!(state(&inventory, "fresh").as_deref(), Some("ready"));
+        assert_eq!(state(&inventory, "unknown").as_deref(), Some("ready"));
+    }
+
+    #[test]
+    fn the_stalled_time_is_ten_checkpoints_and_at_least_five_minutes() {
+        assert_eq!(stalled_after(60), 600);
+        assert_eq!(stalled_after(10), 300);
+        assert_eq!(stalled_after(0), 300);
+        assert_eq!(stalled_after(u64::MAX), u64::MAX);
     }
 
     #[test]
@@ -274,13 +600,16 @@ mod tests {
         let value = read(&mut index, "fixture", 500).unwrap();
         assert_eq!(
             index.requests() - before,
-            3,
-            "format, one range summary, last-pass metadata only"
+            4,
+            "format, two range summaries, last-pass metadata only"
         );
         assert_eq!(index.sequence().unwrap(), sequence);
         assert_eq!(value.get("due"), Some(&Value::from("421")));
-        assert_eq!(value.get("oldest_due_at"), Some(&Value::from("0")));
-        assert_eq!(value.get("oldest_due_age_secs"), Some(&Value::from("500")));
+        // The record pending since zero has no due time: the oldest is not
+        // known, and no age is counted from the epoch.
+        assert_eq!(value.get("unknown_due_times"), Some(&Value::from("1")));
+        assert_eq!(value.get("oldest_due_at"), Some(&Value::Null));
+        assert_eq!(value.get("oldest_due_age_secs"), Some(&Value::Null));
         let mut changes = Vec::new();
         for n in 0..420 {
             maintain(&mut index, &mut changes, &id(n), false, 600).unwrap();
@@ -304,6 +633,7 @@ mod tests {
         let mut index = Index::open(&directory.0, true).unwrap();
         let value = read(&mut index, "fixture", 800).unwrap();
         assert_eq!(value.get("due"), Some(&Value::from("2")));
+        assert_eq!(value.get("unknown_due_times"), Some(&Value::from("0")));
         assert_eq!(value.get("oldest_due_at"), Some(&Value::from("420")));
         assert_eq!(
             value.get("last_completed_pass_at"),

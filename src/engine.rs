@@ -1107,6 +1107,11 @@ impl Engine {
         let mut inventory = Value::object();
         inventory.insert("series", series_backlog);
         inventory.insert("library", library_upgrades(library_backlog, upgrades_off));
+        // Idle workers look for a job once a poll interval, which may be
+        // longer than the checkpoint of their pass.
+        let mut job_backlog = job_backlog;
+        let poll = self.config.poll_interval_ms.div_ceil(1000);
+        crate::inventory::backlog::passes_every(&mut job_backlog, poll);
         inventory.insert("jobs", job_backlog);
         let requesters = match try_lock(&self.requester_store)? {
             Some(ledger) => ledger
@@ -1123,9 +1128,7 @@ impl Engine {
                     && value.get("state").and_then(Value::as_str) == Some("ready")
                 {
                     value.insert("state", "disabled");
-                    value.insert("due", "0");
-                    value.insert("oldest_due_at", Value::Null);
-                    value.insert("oldest_due_age_secs", Value::Null);
+                    crate::inventory::backlog::Due::default().insert(&mut value, at);
                 }
                 value
             }
@@ -1151,6 +1154,20 @@ impl Engine {
             ),
         );
         crate::inventory::backlog::pass_ages(&mut inventory, at);
+        // What holds a unit that stopped completing passes, when status
+        // knows it already: storage that does not answer may hold any of
+        // them, and the request workers say why they look for no job.
+        crate::inventory::backlog::stalls(&mut inventory, at, |name| {
+            let blocked = || {
+                let roots = storage::blocked();
+                let hint = roots.first()?.hint();
+                Some(format!("storage may hold it: {hint}"))
+            };
+            match name {
+                "jobs" => self.claims_held().or_else(blocked),
+                _ => blocked(),
+            }
+        });
         v.insert("inventory", inventory);
         v.insert(
             "series_unreadable",
@@ -1420,6 +1437,22 @@ impl Engine {
     pub(crate) fn network_waiting(&self) -> bool {
         self.torrent_network.generation().is_err()
             || (self.sources_protected && !matches!(self.source_network.generation(), Ok(Some(_))))
+    }
+
+    /// Why `tick` looks for no job, as status tells it: the network or the
+    /// native client it waits for, with the phase and reason of the client.
+    fn claims_held(&self) -> Option<String> {
+        if self.network_waiting() {
+            return Some("the request workers wait for the VPN to connect".into());
+        }
+        if !self.transfers_waiting() {
+            return None;
+        }
+        let (phase, reason) = self.client_phase();
+        let reason = reason.map_or_else(String::new, |reason| format!(": {reason}"));
+        Some(format!(
+            "the request workers wait for the native client ({phase}){reason}"
+        ))
     }
 
     /// Run one step and release the lease before waiting for the next poll.

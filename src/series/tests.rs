@@ -898,7 +898,15 @@ fn series_due_pass_bounds_corrupt_prefix_and_resumes_after_restart() {
     );
 }
 
-fn assert_backlog(store: &mut SeriesStore, now: u64, count: u64, oldest: Option<u64>) {
+/// `unknown` series are due at once, with no due time: then the oldest is
+/// not known, and `oldest` must be `None`.
+fn assert_backlog(
+    store: &mut SeriesStore,
+    now: u64,
+    count: u64,
+    unknown: u64,
+    oldest: Option<u64>,
+) {
     let sequence = store.sequence().unwrap();
     let before = match &store.backend {
         Backend::Ready(index) => index.requests(),
@@ -908,13 +916,21 @@ fn assert_backlog(store: &mut SeriesStore, now: u64, count: u64, oldest: Option<
     assert_eq!(backlog.get("state").and_then(Value::as_str), Some("ready"));
     assert_eq!(backlog.get("due"), Some(&Value::from(count.to_string())));
     let value = |n: Option<u64>| n.map_or(Value::Null, |n| Value::from(n.to_string()));
+    let unknown_times = value(Some(unknown));
+    assert_eq!(backlog.get("unknown_due_times"), Some(&unknown_times));
     assert_eq!(backlog.get("oldest_due_at"), Some(&value(oldest)));
     assert_eq!(
         backlog.get("oldest_due_age_secs"),
         Some(&value(oldest.map(|at| now - at)))
     );
     if let Backend::Ready(index) = &store.backend {
-        assert_eq!(index.requests() - before, 2, "status enumerated records");
+        // A second range summary looks past series due at once.
+        let requests = index.requests() - before;
+        assert_eq!(
+            requests,
+            2 + u64::from(unknown > 0),
+            "status enumerated records"
+        );
         assert!(
             index.last_page_reads() <= 18,
             "status read {} pages",
@@ -928,7 +944,7 @@ fn assert_backlog(store: &mut SeriesStore, now: u64, count: u64, oldest: Option<
 fn series_backlog_is_bounded_after_growth_removal_restart_and_clock_boundaries() {
     let directory = Directory::new();
     let mut store = SeriesStore::open(&directory.0, false).unwrap();
-    assert_backlog(&mut store, 0, 0, None);
+    assert_backlog(&mut store, 0, 0, 0, None);
     let mut records: Vec<_> = (0..5000).map(|n| record(n, 1, 1, 4)).collect();
     // Multiple identities at exactly the same due time, including zero/MAX.
     for (n, row) in records.iter_mut().enumerate() {
@@ -942,22 +958,23 @@ fn series_backlog_is_bounded_after_growth_removal_restart_and_clock_boundaries()
     for chunk in records[1..].chunks(250) {
         insert_many(ready(&mut store), chunk).unwrap();
     }
-    assert_backlog(&mut store, 0, 1, Some(0));
-    assert_backlog(&mut store, 999, 1, Some(0));
-    assert_backlog(&mut store, 1001, 4, Some(0));
-    assert_backlog(&mut store, u64::MAX, 5000, Some(0));
+    // A series to check at once has no due time: no age from the epoch.
+    assert_backlog(&mut store, 0, 1, 1, None);
+    assert_backlog(&mut store, 999, 1, 1, None);
+    assert_backlog(&mut store, 1001, 4, 1, None);
+    assert_backlog(&mut store, u64::MAX, 5000, 1, None);
     records[0].monitored = false;
     store.save(records[0].clone()).unwrap();
-    assert_backlog(&mut store, 1001, 3, Some(1000));
+    assert_backlog(&mut store, 1001, 3, 0, Some(1000));
     records[1].next_check_at = 5000;
     store.save(records[1].clone()).unwrap();
-    assert_backlog(&mut store, 1001, 2, Some(1001));
+    assert_backlog(&mut store, 1001, 2, 0, Some(1001));
     store.finish_due_pass(None, Some(1234)).unwrap();
     drop(store);
     let before = contents(&directory.0);
     let mut store = SeriesStore::open(&directory.0, true).unwrap();
-    assert_backlog(&mut store, 1001, 2, Some(1001));
-    assert_backlog(&mut store, 999, 0, None); // wall clock rollback
+    assert_backlog(&mut store, 1001, 2, 0, Some(1001));
+    assert_backlog(&mut store, 999, 0, 0, None); // wall clock rollback
     assert_eq!(
         store.backlog(1001).unwrap().get("last_completed_pass_at"),
         Some(&Value::from("1234"))

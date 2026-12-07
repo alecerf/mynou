@@ -1,23 +1,19 @@
 //! Exact scheduled job backlog, independent of bounded wait-list promotion.
 use super::{Result, Store, layout::*, ops};
-use crate::{inventory::Change, json::Value};
+use crate::{
+    inventory::{
+        Change,
+        backlog::{self, Due},
+    },
+    json::Value,
+};
 
 pub(super) fn completed(at: u64) -> Change {
     Change::PutInline(JOB_LAST_PASS_KEY, at.to_be_bytes().to_vec())
 }
 
-fn report(at: u64, due: u64, oldest: Option<u64>, last: Option<u64>) -> Value {
-    let mut value = Value::object();
-    let number = |n: Option<u64>| n.map_or(Value::Null, |n| n.to_string().into());
-    value.insert("state", "ready");
-    value.insert("due", due.to_string());
-    value.insert("oldest_due_at", number(oldest));
-    value.insert(
-        "oldest_due_age_secs",
-        number(oldest.map(|time| at.saturating_sub(time))),
-    );
-    value.insert("last_completed_pass_at", number(last));
-    value.insert("unit", "job_claim_scan");
+fn report(at: u64, due: Due, last: Option<u64>) -> Value {
+    let mut value = backlog::report("job_claim_scan", at, due, last);
     value.insert(
         "freshness_checkpoint_secs",
         super::CLAIM_CHECKPOINT_SECS.to_string(),
@@ -26,27 +22,22 @@ fn report(at: u64, due: u64, oldest: Option<u64>, last: Option<u64>) -> Value {
 }
 
 impl Store {
-    /// One exact time range and two metadata lookups. No job/history payloads,
-    /// queue promotion or writes are permitted on this status path.
+    /// One time range, a second only while jobs due at once are due, and two
+    /// metadata lookups. No job/history payloads, queue promotion or writes
+    /// are permitted on this status path.
     pub(crate) fn job_backlog(&mut self, at: u64) -> Result<Value> {
-        self.read(report(at, 0, None, None), |db| {
+        self.read(report(at, Due::default(), None), |db| {
             if db.0.get(&FORMAT_KEY)?.as_deref() != Some(FORMAT) {
                 return Err("Job backlog index requires writable preparation".into());
             }
-            let end = at.checked_add(1).map_or_else(
-                || prefix_range(&[T_JOB_DUE]).1,
-                |next| Some(key(&[&[T_JOB_DUE], &next.to_be_bytes()])),
-            );
-            let summary = db.0.range_summary(key(&[&[T_JOB_DUE]]), end)?;
-            let oldest = summary
-                .first
-                .map(|first| ops::key_part(&first, 1).map(u64::from_be_bytes))
-                .transpose()?;
+            // A job that may run at once wakes at zero: it is due, but since
+            // when is not recorded, so it is counted apart and has no age.
+            let due = backlog::due(db.0, T_JOB_DUE, Some(at))?;
             let last =
                 db.0.get(&JOB_LAST_PASS_KEY)?
                     .map(|bytes| ops::array(&bytes).map(u64::from_be_bytes))
                     .transpose()?;
-            Ok(report(at, summary.count, oldest, last))
+            Ok(report(at, due, last))
         })
     }
 }
