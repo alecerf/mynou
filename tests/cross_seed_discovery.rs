@@ -715,6 +715,25 @@ fn a_refused_search_rests_the_indexer_and_is_not_sent_again() {
 }
 
 #[test]
+fn a_name_is_searched_by_its_words_without_search_syntax() {
+    let indexer = Indexer::open();
+    // Brackets, a lone hyphen and braces are query syntax to some sites.
+    let (_scratch, cfg, id) = completed(
+        &indexer,
+        false,
+        "[GRP] Show - S01E01 (1080p) {WEB-DL}",
+        vec![(PathBuf::from("ep.mkv"), content(BLOCK + 7, 1))],
+    );
+    let engine = Engine::open(cfg).unwrap();
+    wait(|| transfer(&engine, &id).is_some_and(|t| flag(&t, "ready")));
+    let report = engine.cross_seed_discover(&Run::default()).unwrap();
+    assert_eq!(number(&report, "searches"), 1);
+    let lines = indexer.lines.lock().unwrap().clone();
+    let sent = "GRP%20Show%20S01E01%201080p%20WEB-DL";
+    assert_eq!(indexer.searched(sent), 1, "{lines:?}");
+}
+
+#[test]
 fn an_episode_is_reused_from_the_local_season_pack_its_season_search_finds() {
     let indexer = Indexer::open();
     let first = content(3 * BLOCK + 50, 3);
