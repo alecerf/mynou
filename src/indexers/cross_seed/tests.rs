@@ -252,6 +252,73 @@ fn a_movie_or_episode_is_also_searched_by_its_title() {
 }
 
 #[test]
+fn a_name_is_searched_by_its_words_without_search_syntax() {
+    let query = super::name_query;
+    // Dots and underscores separate words; a hyphen inside a word stays.
+    assert_eq!(
+        query("Show.Name.S01E02.1080p.WEB-DL.H.264-GRP.mkv").as_deref(),
+        Some("Show Name S01E02 1080p WEB-DL H 264-GRP")
+    );
+    // Brackets, quotes and the other ASCII punctuation only separate words.
+    assert_eq!(
+        query("[GRP] Show Name - 01 (1080p) [ABCD1234].mkv").as_deref(),
+        Some("GRP Show Name 01 1080p ABCD1234")
+    );
+    assert_eq!(
+        query("Some \"Movie\" & Co + 100% #1 (2020) {x}").as_deref(),
+        Some("Some Movie Co 100 1 2020 x")
+    );
+    // No word starts or ends with a hyphen, and no word is empty.
+    assert_eq!(
+        query("_Some..Movie_._2020.-GRP-").as_deref(),
+        Some("Some Movie 2020 GRP")
+    );
+    // Other letters stay as they are, decomposed accents too.
+    assert_eq!(query("Café.Movie.2020").as_deref(), Some("Café Movie 2020"));
+    assert_eq!(
+        query("Cafe\u{301}.Movie.2020").as_deref(),
+        Some("Cafe\u{301} Movie 2020")
+    );
+    for none in ["", "...", "[ - ]", ".mkv"] {
+        assert_eq!(query(none), None, "{none}");
+    }
+}
+
+#[test]
+fn a_refused_query_is_logged_as_sent_with_its_kind_and_length_only() {
+    let id = "a".repeat(40);
+    let line = |key: &str, query| super::refusal_line("fixture", "response_rejected", key, query);
+    assert_eq!(
+        line(&id, "Show Name S01E02 1080p WEB-GRP"),
+        "Cross-seed search refused (fixture, response_rejected): \
+         name query \"Show Name S01E02 1080p WEB-GRP\", 30 characters"
+    );
+    assert_eq!(
+        line(&format!("{id}#season"), "Show Name S01"),
+        "Cross-seed search refused (fixture, response_rejected): \
+         season query \"Show Name S01\", 13 characters"
+    );
+    assert_eq!(
+        line(&format!("{id}#title"), "Café S01E02"),
+        "Cross-seed search refused (fixture, response_rejected): \
+         title query \"Café S01E02\", 11 characters"
+    );
+    // Quotes and decomposed accents are shown as they were sent.
+    let scanned = line("scan/kept/Some.Movie.2020", "Some \"Movie\" Cafe\u{301}");
+    assert_eq!(
+        scanned,
+        "Cross-seed search refused (fixture, response_rejected): \
+         scanned entry query \"Some \\\"Movie\\\" Cafe\\u{301}\", 18 characters"
+    );
+    // The query only: never the request, its URL or its API key.
+    for text in [line(&id, "Show"), scanned] {
+        for leak in ["apikey", "t=search", "q=", "http", "/api"] {
+            assert!(!text.contains(leak), "{text}");
+        }
+    }
+}
+
+#[test]
 fn a_renamed_release_must_be_within_five_percent_of_the_size() {
     assert!(super::near(1_000, 1_000));
     assert!(super::near(1_050, 1_000) && super::near(950, 1_000));

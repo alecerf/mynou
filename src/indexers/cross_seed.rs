@@ -372,6 +372,46 @@ pub(crate) fn title_query(name: &str) -> Option<String> {
     (normalize(&query) != normalize(name)).then_some(query)
 }
 
+/// A text search for a name as it is: its words, in their order and case.
+/// Dots, underscores, brackets, quotes and the other ASCII punctuation only
+/// separate words, since a search engine may read them as its own syntax and
+/// refuse the query. A hyphen stays inside a word, as in `WEB-DL`, but never
+/// starts or ends one: in front, it would exclude the word. `None` when no
+/// word is left.
+pub(crate) fn name_query(name: &str) -> Option<String> {
+    let separates = |c: char| c.is_whitespace() || (c.is_ascii_punctuation() && c != '-');
+    let words: Vec<&str> = strip_video_extension(name.trim())
+        .split(separates)
+        .map(|word| word.trim_matches('-'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// What a search key's query is made of, as the log names it.
+fn query_kind(key: &str) -> &'static str {
+    if key.starts_with("scan/") {
+        "scanned entry"
+    } else if key.ends_with("#season") {
+        "season"
+    } else if key.ends_with("#title") {
+        "title"
+    } else {
+        "name"
+    }
+}
+
+/// The log line of a search the source refused: the query as sent, how long
+/// it is and what it was made from; never the request's URL, which holds the
+/// source's API key.
+fn refusal_line(indexer: &str, code: &str, key: &str, query: &str) -> String {
+    let (kind, length) = (query_kind(key), query.chars().count());
+    format!(
+        "Cross-seed search refused ({indexer}, {code}): \
+         {kind} query {query:?}, {length} characters"
+    )
+}
+
 /// Whether two names may be one release: the same title and numbering, and
 /// the same year when both state one.
 pub(crate) fn resembles(a: &Titled, b: &Titled) -> bool {
@@ -953,8 +993,10 @@ impl Engine {
                 Err(_) => return "storage_failed",
             }
             // A query of `None` only compares the feed entries kept for it.
-            let stem = strip_video_extension(&target.name);
-            let mut queries = vec![(transfer.clone(), Some(stem.replace(['.', '_'], " ")))];
+            let mut queries = Vec::new();
+            if let Some(query) = name_query(&target.name) {
+                queries.push((transfer.clone(), Some(query)));
+            }
             if let Some(query) = season_query(&target.name) {
                 queries.push((format!("{transfer}#season"), Some(query)));
             }
@@ -1021,7 +1063,9 @@ impl Engine {
             let offers = match pending {
                 Some(offers) => offers,
                 None => {
-                    let query = strip_video_extension(&entry.name).replace(['.', '_'], " ");
+                    let Some(query) = name_query(&entry.name) else {
+                        continue;
+                    };
                     match self.cross_seed_search(cx, &key, &query, tally) {
                         Ok(Some(offers)) => offers,
                         Ok(None) => continue,
@@ -1074,13 +1118,17 @@ impl Engine {
         let deadline = Instant::now() + REQUEST_BUDGET;
         let offers = integrations::offers_before(cx.source, Some(query), deadline);
         // A refused query is set aside: sent again, it would be refused
-        // again, and the queries after it would never be sent.
+        // again, and the queries after it would never be sent. The log says
+        // which query it was, which the request's own failure cannot.
         if let Err(code) = &offers
             && REFUSED_SEARCHES.contains(code)
-            && !cx.run.dry_run
-            && let Ok(mut runtime) = lock(&self.cross_seed_runtime)
         {
-            runtime.refuse(&cx.indexer, key, Instant::now());
+            crate::info!("{}", refusal_line(&cx.indexer, code, key, query));
+            if !cx.run.dry_run
+                && let Ok(mut runtime) = lock(&self.cross_seed_runtime)
+            {
+                runtime.refuse(&cx.indexer, key, Instant::now());
+            }
         }
         offers.map(Some)
     }
