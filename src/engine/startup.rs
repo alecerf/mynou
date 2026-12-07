@@ -31,6 +31,8 @@ pub(crate) const STAGES: [&str; 13] = [
     "requester-cancellation",
     "transfers",
 ];
+/// The last stage, which opens the native transfers.
+const TRANSFERS: usize = STAGES.len() - 1;
 
 #[derive(Clone, Default)]
 pub(crate) struct Startup {
@@ -105,6 +107,10 @@ impl Engine {
                     }
                 }
                 Err(error) => {
+                    // A stop is no failure: the next start validates again.
+                    if current.stage == TRANSFERS && self.cancelled_by_stop() {
+                        return Ok(false);
+                    }
                     startup.error = Some(error.clone());
                     return Err(error);
                 }
@@ -326,6 +332,7 @@ impl Engine {
             if self.vpn_ready() {
                 if self.client_waiting()
                     && let Err(error) = self.start_transfers()
+                    && !self.cancelled_by_stop()
                 {
                     crate::error!("Transfers did not start: {error}");
                     if let Ok(mut startup) = lock(&self.startup) {
@@ -336,6 +343,17 @@ impl Engine {
             }
             self.wait(250);
         }
+    }
+
+    /// Whether transfers that did not open were cancelled by a stop, and if
+    /// so says it. That is no failure to log as an error or to keep: the
+    /// next start opens them again.
+    fn cancelled_by_stop(&self) -> bool {
+        let stopping = self.stopped.load(Ordering::Acquire);
+        if stopping {
+            crate::info!("Transfers were not opened: Mynou is stopping");
+        }
+        stopping
     }
 
     /// Opens the native client once requester cancellation settled, then
@@ -382,7 +400,9 @@ impl Engine {
         let opened = self.open_native_client();
         self.client_opening.store(0, Ordering::Release);
         if let Ok(mut error) = lock(&self.client_error) {
-            *error = opened.as_ref().err().cloned();
+            // An opening a stop cancelled did not fail.
+            let stopping = self.stopped.load(Ordering::Acquire);
+            *error = opened.as_ref().err().filter(|_| !stopping).cloned();
         }
         opened
     }
