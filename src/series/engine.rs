@@ -526,6 +526,14 @@ impl Engine {
                     integrations::report_text(&record.plan.request.title, 4096),
                 );
                 value.insert(
+                    "tmdb_id",
+                    record
+                        .plan
+                        .request
+                        .tmdb_id
+                        .map_or(Value::Null, integrations::report_integer),
+                );
+                value.insert(
                     "episode_title",
                     integrations::report_text(&episode.title, 2048),
                 );

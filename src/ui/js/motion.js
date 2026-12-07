@@ -73,25 +73,6 @@ export const Motion = (() => {
     indicator.style.transform = `translate(${selected.offsetLeft}px, ${selected.offsetTop}px)`;
     if (!indicator.dataset.placed) requestAnimationFrame(() => { indicator.dataset.placed = 'true'; });
   }
-  const counts = new WeakMap();
-  /** A figure shown for the first time counts up to its value, then reads `text`. */
-  function count(el, to, text) {
-    cancelAnimationFrame(counts.get(el));
-    if (reduce.matches || !Number.isFinite(to) || to <= 0) { el.textContent = text; return; }
-    const start = performance.now(), duration = 750;
-    const step = (now) => {
-      const t = Math.min(1, (now - start) / duration);
-      el.textContent = t < 1 ? Math.round(to * (1 - (1 - t) ** 4)).toLocaleString() : text;
-      if (t < 1) counts.set(el, requestAnimationFrame(step));
-    };
-    el.textContent = '0';
-    counts.set(el, requestAnimationFrame(step));
-  }
-  /** Stops a count under way and shows `text` at once. */
-  function settle(el, text) {
-    cancelAnimationFrame(counts.get(el));
-    el.textContent = text;
-  }
   /** New content in place of old, as in a sheet that changes page. */
   function swap(el) {
     animate(el, [{ opacity: 0.4, transform: 'translateX(14px)' }, { opacity: 1, transform: 'none' }], { duration: 420, easing: spring() }, 'swap');
@@ -113,25 +94,8 @@ export const Motion = (() => {
   function nudge(el) {
     animate(el, [{ transform: 'none' }, { transform: 'translateX(-4px)', offset: 0.25 }, { transform: 'translateX(3px)', offset: 0.55 }, { transform: 'translateX(-1px)', offset: 0.8 }, { transform: 'none' }], { duration: 320 }, 'nudge');
   }
-  /** `el` drifts up and out of focus over the first `rems` of scrolling. Set
-      from here rather than by a scroll timeline: Safari now and then left the
-      blur on once the page was back at the top. */
-  function fadeOnScroll(el, rems) {
-    let queued = false;
-    const apply = () => {
-      queued = false;
-      const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
-      const t = reduce.matches || !el.offsetParent ? 0 : Math.min(1, Math.max(0, scrollY / (rems * rem)));
-      if (t === 0) { el.style.removeProperty('opacity'); el.style.removeProperty('translate'); el.style.removeProperty('filter'); return; }
-      el.style.opacity = String(1 - t);
-      el.style.translate = `0 ${(-2.5 * t).toFixed(3)}rem`;
-      el.style.filter = `blur(${(10 * t).toFixed(2)}px)`;
-    };
-    addEventListener('scroll', () => { if (!queued) { queued = true; requestAnimationFrame(apply); } }, { passive: true });
-    apply();
-  }
   reduce.addEventListener('change', () => { if (reduce.matches) for (const a of document.getAnimations()) a.cancel(); });
-  return { animate, enter, spring, bouncy, beforeLayout, afterLayout, progress, nav, count, settle, swap, pop, tick, arrive, nudge, fadeOnScroll };
+  return { animate, enter, spring, bouncy, beforeLayout, afterLayout, progress, nav, swap, pop, tick, arrive, nudge };
 })();
 
 /** A progress bar element; `Motion.progress` sets its value. */

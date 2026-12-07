@@ -2,7 +2,7 @@ import { formatBytes, mediaLabel } from './format.js';
 import { $, h, icon, reconcile } from './dom.js';
 import { act, openDetail, toast } from './components.js';
 import { link } from './link.js';
-import { data, views, itemsOf, currentView, currentParam } from './store.js';
+import { data, views, itemsOf, currentView, currentParam, setCurrentView } from './store.js';
 import { replaceAddress } from './router.js';
 import { setupPane, showInPane, hidePane, paneId, shortDuration } from './pane.js';
 
@@ -900,7 +900,24 @@ views.transfers = {
       fit();
       requestAnimationFrame(fit);
     }
-    const param = currentParam();
+    let param = currentParam();
+    // An address such as #transfers/tracker=!error, from the overview, shows
+    // what that one filter keeps; the address then names the page alone.
+    const filter = /^(state|category|tracker)=(.{0,255})$/.exec(param);
+    if (filter) {
+      const [, key, value] = filter;
+      const known = { state: STATES.map(([id]) => id), category: CATEGORIES.map(([id]) => id) }[key];
+      if (!known || known.includes(value)) {
+        Object.assign(prefs, { state: 'all', category: '', tracker: '' }, { [key]: value });
+        save();
+        state.query = '';
+        $('#tx-search').value = '';
+        afterFilter();
+      }
+      param = '';
+      setCurrentView('transfers', param);
+      replaceAddress('#transfers');
+    }
     if (param !== state.param) {
       state.param = param;
       if (param) openDetails(param, true);
