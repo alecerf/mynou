@@ -2,7 +2,7 @@ import { sentence } from './format.js';
 import { data, itemsOf } from './store.js';
 import { link } from './link.js';
 
-// Indexer, IRC and Plex problems, shared by the overview and the settings.
+// Indexer and Plex problems, shared by the overview and the settings.
 
 // Codes of an indexer's last error, and of a feed's last poll.
 export const INDEXER_ERRORS = {
@@ -75,15 +75,6 @@ export function indexerStates() {
     const feed = feeds.get(report.id) ?? null;
     return { report, feed, health: indexerHealth(report, feed) };
   });
-}
-
-/** Indexer and IRC problems, for the overview. */
-export function sourceProblems() {
-  const indexers = indexerStates().filter(({ health }) => health.state === 'failing' || health.state === 'degraded')
-    .map(({ report, health }) => `Indexer ${report.name ?? report.id}: ${health.text}`);
-  const irc = ircReports().filter((r) => r.health?.reason ?? r.health?.last_error)
-    .map((r) => `IRC ${r.id}: ${r.health.reason ?? sentence(r.health.last_error)}`);
-  return [...indexers, ...irc];
 }
 
 // Cross-seed discovery is not pushed: its report is read on demand, at most

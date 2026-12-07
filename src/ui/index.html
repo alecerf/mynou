@@ -22,7 +22,6 @@
   <link rel="modulepreload" href="/js/link.js">
   <link rel="modulepreload" href="/js/store.js">
   <link rel="modulepreload" href="/js/sources.js">
-  <link rel="modulepreload" href="/js/stats.js">
   <link rel="modulepreload" href="/js/router.js">
   <link rel="modulepreload" href="/js/session.js">
   <link rel="modulepreload" href="/js/dashboard.js">
@@ -107,46 +106,32 @@
     </header>
 
     <main id="main" tabindex="-1">
-      <section id="view-dashboard" class="view" aria-labelledby="t-dashboard" hidden>
-        <header class="page-heading welcome">
-          <div>
-            <p class="eyebrow">Your cinema space</p>
-            <h1 id="t-dashboard">Your cinema, simply<span class="brand-dot">.</span></h1>
-            <p class="intro">To discover, to follow, to find again.</p>
-          </div>
+      <section id="view-dashboard" class="view overview" aria-labelledby="t-dashboard" hidden>
+        <header class="page-heading">
+          <h1 id="t-dashboard">Overview</h1>
         </header>
-        <div id="alerts" class="alerts"></div>
-        <div class="feature-layout">
-          <div id="feature" class="feature-slot"></div>
-          <aside class="now" aria-labelledby="t-now">
-            <header>
-              <p class="eyebrow">Mynou takes care of the rest</p>
-              <h2 id="t-now">Behind the scenes</h2>
-              <span id="now-count" class="live-count"></span>
-            </header>
-            <div id="in-motion" class="in-motion"></div>
-          </aside>
-        </div>
-        <dl id="stats" class="summary-strip"></dl>
-        <div id="overview-tabs" class="segmented overview-tabs" role="group" aria-label="Overview content">
-          <button type="button" data-panel="collection" aria-pressed="true">Your cinema</button>
-          <button type="button" data-panel="stats" aria-pressed="false">Tracking &amp; statistics</button>
-        </div>
-        <div id="overview-collection" class="overview-panel">
-          <div class="section-heading"><div><h2 id="t-fresh">Latest additions</h2><p>The newest titles in your collection.</p></div></div>
-          <div id="fresh" class="picks"></div>
-        </div>
-        <div id="overview-stats" class="overview-panel" hidden>
-          <div class="stat-panels">
-            <section class="panel" aria-labelledby="t-requests"><p class="eyebrow">Requests</p><h2 id="t-requests">Every title, one journey.</h2><div id="panel-requests"></div></section>
-            <section class="panel" aria-labelledby="t-watchlist"><p class="eyebrow">Plex watchlist</p><h2 id="t-watchlist">What you want next.</h2><div id="panel-watchlist"></div></section>
-            <section class="panel" aria-labelledby="t-downloads"><p class="eyebrow">Transfers &amp; sharing</p><h2 id="t-downloads">Both ways.</h2><div id="panel-downloads"></div></section>
-            <section class="panel" aria-labelledby="t-health"><p class="eyebrow">Services</p><h2 id="t-health">An eye behind the scenes.</h2><div id="panel-health"></div></section>
-          </div>
-          <div class="section-heading"><div><h2 id="t-series-stats">The stories go on.</h2><p>Aired episodes, what you have and what airs next.</p></div></div>
-          <div id="series-stats" class="series-stats" aria-labelledby="t-series-stats"></div>
-          <div class="section-heading"><div><p class="eyebrow">The story of your collection</p><h2 id="t-history">Fetched by Mynou</h2><p>Films and episodes Mynou fetched over the last twelve weeks. Titles already in Plex are not counted.</p></div><span class="period">12 weeks</span></div>
-          <figure id="history" class="history-chart" aria-labelledby="t-history"></figure>
+        <div class="ov-grid">
+          <section class="ov-card ov-services" aria-labelledby="t-ov-services">
+            <header class="ov-head"><h2 id="t-ov-services">Services</h2><a class="ov-more" href="#settings">Settings<svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></a></header>
+            <ul id="ov-services" class="ov-list"></ul>
+          </section>
+          <section class="ov-card ov-transfers" aria-labelledby="t-ov-transfers">
+            <header class="ov-head"><h2 id="t-ov-transfers">Transfers</h2><a class="ov-more" href="#transfers">Transfers<svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></a></header>
+            <div id="ov-transfers" class="ov-transfer-body"></div>
+          </section>
+          <section class="ov-card ov-attention" aria-labelledby="t-ov-attention">
+            <header class="ov-head"><h2 id="t-ov-attention">Attention</h2><a class="ov-more" href="#jobs">Activity<svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></a></header>
+            <ul id="ov-attention" class="ov-list"></ul>
+          </section>
+          <section class="ov-card ov-upcoming" aria-labelledby="t-ov-upcoming">
+            <header class="ov-head"><h2 id="t-ov-upcoming">Upcoming</h2><span class="ov-meta">Next 14 days</span></header>
+            <ol id="ov-upcoming" class="ov-days"></ol>
+          </section>
+          <section class="ov-card ov-recent" aria-labelledby="t-ov-recent">
+            <header class="ov-head"><h2 id="t-ov-recent">Recent activity</h2><a class="ov-more" href="#jobs/arrived">Arrived<svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></a></header>
+            <ol id="ov-recent" class="ov-feed"></ol>
+            <a id="ov-fetched" class="ov-fetched" href="#library" hidden></a>
+          </section>
         </div>
       </section>
 

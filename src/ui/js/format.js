@@ -1,8 +1,6 @@
 // Words and numbers as a person reads them: labels, sizes, dates, media names.
 
 export const TERMINAL_STATES = new Set(['ready', 'failed', 'cancelled']);
-// States in which a worker is busy with the job right now.
-export const WORKING = new Set(['processing', 'importing']);
 
 // One label table: internal values never reach the page as they are.
 const LABELS = {

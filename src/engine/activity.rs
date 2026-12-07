@@ -4,8 +4,9 @@
 use super::{Engine, lock};
 use crate::{
     Result,
-    activity::{self, Digest, Names, Query, Row, Subject, Told},
+    activity::{self, Digest, Names, Query, Row, Subject, Told, Upcoming},
     json::Value,
+    series::CalendarQuery,
     store::{Job, RecordedRelease},
 };
 use std::{
@@ -25,6 +26,10 @@ const MAX_PAGES: usize = 1_000;
 const MEDIA_JOBS: usize = 64;
 /// Episodes a series timeline tells, the latest first.
 const SERIES_JOBS: usize = 60;
+/// Releases `GET /api/upcoming` lists at most, and calendar pages of 200
+/// episodes it reads at most to find them.
+const UPCOMING_ITEMS: usize = 200;
+const UPCOMING_PAGES: usize = 5;
 
 #[derive(Default)]
 pub(crate) struct Cache {
@@ -41,6 +46,72 @@ impl Engine {
         let names = self.activity_names()?;
         let cache = self.activity_rows()?;
         Ok(activity::respond(&cache.digest, query, &names))
+    }
+
+    /// `GET /api/upcoming`: the wanted films that come out and the followed
+    /// episodes that air within a window of days, by day. Episodes come from
+    /// the series calendar index, films from the lists' digest, so a read
+    /// costs a few index pages.
+    pub fn upcoming(&self, window: &Upcoming) -> Result<Value> {
+        let mut items: Vec<(String, Value)> = Vec::new();
+        let mut truncated = false;
+        let mut calendar = CalendarQuery::new(Some(&window.from), Some(&window.to))?;
+        calendar.limit = 200;
+        for page in 0.. {
+            if page == UPCOMING_PAGES {
+                truncated = true;
+                break;
+            }
+            let read = self.episode_calendar(&calendar)?;
+            for episode in read
+                .get("episodes")
+                .and_then(Value::as_array)
+                .unwrap_or_default()
+            {
+                let Some(date) = episode.get("air_date").and_then(Value::as_str) else {
+                    continue;
+                };
+                if episode.get("monitored").and_then(Value::as_bool) != Some(true) {
+                    continue;
+                }
+                let mut value = episode.clone();
+                value.insert("kind", "episode");
+                value.insert("date", date);
+                items.push((date.to_owned(), value));
+            }
+            match read.get("next").and_then(Value::as_str) {
+                Some(next) => calendar.after = Some(next.to_owned()),
+                None => break,
+            }
+        }
+        let (films, later) = activity::upcoming_films(&self.activity_rows()?.digest.rows, window)?;
+        items.extend(films);
+        // Films first on their day, then episodes by series and number.
+        let key = |value: &Value| {
+            let text = |name| value.get(name).and_then(Value::as_str).unwrap_or_default();
+            let number = |name| value.get(name).and_then(Value::as_u64).unwrap_or_default();
+            (
+                text("kind") != "movie",
+                text("title").to_lowercase(),
+                number("season"),
+                number("episode"),
+            )
+        };
+        items.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| key(x).cmp(&key(y))));
+        if items.len() > UPCOMING_ITEMS {
+            items.truncate(UPCOMING_ITEMS);
+            truncated = true;
+        }
+        let mut value = Value::object();
+        value.insert("from", window.from.clone());
+        value.insert("to", window.to.clone());
+        value.insert(
+            "items",
+            Value::Array(items.into_iter().map(|(_, item)| item).collect()),
+        );
+        value.insert("truncated", truncated);
+        value.insert("films_later", crate::integrations::report_integer(later));
+        Ok(value)
     }
 
     /// `GET /api/activity/timeline`: the story of each version of a film or

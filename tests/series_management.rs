@@ -168,4 +168,34 @@ fn series_and_calendar_pages_follow_cursors_and_reject_inconsistent_queries() {
         .status,
         400
     );
+
+    // What comes out, day by day, lists only the episodes Mynou waits for:
+    // the series follows those from today on, not the leap-day ones.
+    let route = "/api/upcoming?from=2024-02-29&days=1";
+    let upcoming = parse(&api(&server, "GET", route, None, true));
+    assert_eq!(
+        upcoming.get("to").and_then(Value::as_str),
+        Some("2024-02-29")
+    );
+    assert!(
+        upcoming
+            .get("items")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    for route in [
+        "/api/upcoming?days=0",
+        "/api/upcoming?days=63",
+        "/api/upcoming?from=2024-02-30",
+        "/api/upcoming?days=1&days=2",
+        "/api/upcoming?unknown=1",
+    ] {
+        assert_eq!(
+            api(&server, "GET", route, None, true).status,
+            400,
+            "{route}"
+        );
+    }
 }

@@ -73,7 +73,7 @@ function originSentence(origin = {}, requester) {
 
 // ------------------------------------------------------------- groups --
 // Each group of the lists: its title, its tone and what happens next.
-const GROUPS = {
+export const GROUPS = {
   import_failed: ['Import failed', 'bad', 'Downloaded, but it could not be added to your library. Retry the import, or choose another release.'],
   download_failed: ['Download failed', 'bad', 'The transfer stopped before the end. Search again, or choose another release.'],
   grab_failed: ['Refused by the indexer', 'bad', 'The indexer or tracker would not hand the release over. Search again for another one, or choose one by hand.'],
@@ -581,7 +581,7 @@ views.jobs = {
 
 // -------------------------------------------------------------- sheet --
 /** What a library entry is now: [text, tone]; no text when all is well. */
-export function libraryState(item) {
+function libraryState(item) {
   if (item.imports_present === false) return ['File missing', 'bad'];
   if (item.pending_upgrade_id) return ['Upgrade on its way', 'accent'];
   if (item.baseline_required || item.group_baseline_required) return ['Release not recorded', 'warn'];

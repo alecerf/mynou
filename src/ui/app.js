@@ -93,7 +93,6 @@ function setup() {
     requestAnimationFrame(() => { queued = false; views[currentView()]?.render?.(); });
   });
   setupCats();
-  Motion.fadeOnScroll($('.welcome'), 22);
   setupSession();
   followAddress();
   // The first page builds itself once (see the motion layer); later ones
