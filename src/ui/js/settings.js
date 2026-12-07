@@ -4,7 +4,7 @@ import { toast, act, skeleton } from './components.js';
 import { Motion } from './motion.js';
 import { link } from './link.js';
 import { data, views, itemsOf, currentParam, currentView } from './store.js';
-import { INDEXER_ERRORS, plexError, indexerReports } from './sources.js';
+import { plexError, indexerReports, feedReports, ircReports, indexerHealth, lastSuccess, crossSeedReport, refreshCrossSeed, crossSeedOf, crossSeedWords } from './sources.js';
 import { signOut } from './session.js';
 import { qualityGroups, readQuality, forgetProfiles, qualityEdits } from './quality.js';
 import { follow } from './router.js';
@@ -318,7 +318,7 @@ function indexerRules(indexer) {
       // On by default: saved only when turned off.
       h('label', { class: 'field toggle-field' },
         h('input', { type: 'checkbox', class: 'switch', checked: indexer.downloads !== false, dataset: { rule: 'downloads', default: 'on' } }),
-        'Download from this indexer', h('span', { class: 'hint' }, 'Off, it only seeds and cross-seeds files already here: nothing is downloaded from it, as when your ratio there runs low.'))));
+        'Download from this indexer', h('span', { class: 'hint' }, 'Off: it only seeds and cross-seeds what is already here.'))));
 }
 
 const ruleValue = (input) => Math.round(Number(input.value.trim().replace(',', '.')) * Number(input.dataset.scale));
@@ -357,16 +357,33 @@ function webAddress(text) {
   }
 }
 
+// ------------------------------------------------------------------ indexers --
+// One line per indexer: its state, name and kind, its health and what it is
+// used for, with its switch. Its fields open under it on demand. Problems come
+// first; the saved document keeps its own order.
+
+let editorIds = 0;
+let addedRows = 0;
+/** A row's place in the document: saved rows in their order, then those added since. */
+const rowOrder = (row) => row._saved ?? 1e6 + (row._added ?? 0);
+// Which rows come first: problems, then the rest, then rows not saved yet.
+const HEALTH_RANK = { failing: 0, degraded: 1, ok: 2, idle: 3, off: 4, new: 5 };
+
 function indexerRow(indexer) {
   const keyName = indexer.api_key_env ?? 'MYNOU_INDEXER_API_KEY';
-  // The indexer's own website, opened from here in a new tab.
+  const keySource = secretSource(keyName);
+  const editorId = `indexer-editor-${++editorIds}`;
+  // The indexer's own website, opened from its field in a new tab.
   const visit = h('a', { class: 'icon-button', target: '_blank', rel: 'noopener noreferrer', title: 'Open the website' }, icon('arrow'));
-  const site = h('input', { type: 'url', class: 'indexer-site', value: indexer.site_url ?? '', maxLength: 2048, placeholder: 'Website, to open it from here (optional)',
-    'aria-label': 'Indexer website', spellcheck: false, dataset: { field: 'site_url' } });
+  const site = h('input', { type: 'url', value: indexer.site_url ?? '', maxLength: 2048, placeholder: 'Optional', spellcheck: false, dataset: { field: 'site_url' } });
   site._check = () => (site.value.trim() && !webAddress(site.value.trim()) ? 'A full address, as in the address bar of a browser' : null);
-  const address = h('input', { type: 'url', value: indexer.url ?? '', required: true, placeholder: 'Indexer address', 'aria-label': 'Indexer URL', spellcheck: false, dataset: { field: 'url' } });
+  const address = h('input', { type: 'url', value: indexer.url ?? '', required: true, placeholder: 'The full address of its API', spellcheck: false, dataset: { field: 'url' } });
   address._check = () => (!address.value.trim() ? 'Type the indexer address' : address.validity.typeMismatch ? 'A full web address, starting with https' : null);
-  const name = h('input', { value: indexer.name ?? '', maxLength: 200, placeholder: 'Name', 'aria-label': 'Indexer name', dataset: { field: 'name' }, spellcheck: false });
+  const name = h('input', { value: indexer.name ?? '', maxLength: 200, placeholder: 'Name', dataset: { field: 'name' }, spellcheck: false });
+  const kind = h('select', { dataset: { field: 'kind' } },
+    INDEXER_KINDS.map((option) => h('option', { value: option, selected: (indexer.kind ?? 'json') === option }, option)));
+  const enabled = h('input', { type: 'checkbox', class: 'switch', checked: indexer.enabled !== false, dataset: { field: 'enabled' } });
+  const field = (label, control, wide = false) => h('label', { class: `field${wide ? ' wide' : ''}` }, label, control);
   const showVisit = () => {
     const href = webAddress(site.value.trim());
     visit.hidden = !href;
@@ -376,23 +393,228 @@ function indexerRow(indexer) {
   site.addEventListener('input', showVisit);
   name.addEventListener('input', showVisit);
   showVisit();
-  const row = h('li', { class: 'indexer' },
-    h('div', { class: 'indexer-head' },
-      name,
-      h('select', { 'aria-label': 'Kind', dataset: { field: 'kind' } },
-        INDEXER_KINDS.map((kind) => h('option', { value: kind, selected: (indexer.kind ?? 'json') === kind }, kind))),
-      h('input', { type: 'checkbox', class: 'switch', checked: indexer.enabled !== false, 'aria-label': 'Enabled', title: 'Enabled', dataset: { field: 'enabled' } }),
-      visit,
-      h('button', { type: 'button', class: 'icon-button danger', 'aria-label': 'Remove this indexer', dataset: { act: 'remove' } }, icon('close'))),
-    h('div', { class: 'indexer-body' },
-      address,
-      // Indexers often share one key, so it is replaced here but never removed.
-      secretInput(keyName, 'API key', `API key · ${SOURCE_LABELS[secretSource(keyName)].toLowerCase()}`, false),
-      site),
-    indexerRules(indexer),
-    h('p', { class: 'indexer-state', hidden: true, dataset: { live: 'indexer' } }));
+  const row = h('li', { class: 'indexer', dataset: { health: 'idle' } },
+    h('div', { class: 'indexer-line' },
+      h('span', { class: 'indexer-dot', 'aria-hidden': 'true' }),
+      h('div', { class: 'indexer-name' }, h('strong', { class: 'indexer-title' }), h('span', { class: 'indexer-kind' })),
+      h('div', { class: 'indexer-health' }, h('span', { class: 'indexer-status' }), h('span', { class: 'indexer-facts' })),
+      h('ul', { class: 'indexer-roles', 'aria-label': 'Used for' }),
+      h('div', { class: 'indexer-actions' }, enabled,
+        h('button', { type: 'button', class: 'ghost indexer-edit', 'aria-expanded': 'false', 'aria-controls': editorId, dataset: { act: 'edit' } },
+          h('span', { class: 'indexer-edit-text' }, 'Edit'), icon('chevron')))),
+    h('div', { class: 'indexer-editor', id: editorId, hidden: true },
+      h('dl', { class: 'indexer-activity', hidden: true }),
+      h('div', { class: 'indexer-fields' },
+        field('Name', name),
+        field('Kind', kind),
+        field('Address', address, true),
+        // Indexers often share one key, so it is replaced here but never removed.
+        field(h('span', {}, 'API key', h('span', { class: 'badge', dataset: { tone: SOURCE_TONES[keySource] } }, SOURCE_LABELS[keySource])),
+          secretInput(keyName, 'API key', undefined, false)),
+        field('Website', h('span', { class: 'indexer-site' }, site, visit))),
+      indexerRules(indexer),
+      h('div', { class: 'indexer-editor-foot' },
+        h('button', { type: 'button', class: 'ghost danger', dataset: { act: 'remove' } }, icon('trash'), 'Remove'),
+        h('button', { type: 'button', class: 'ghost', dataset: { act: 'edit' } }, 'Close'))));
   row._indexer = indexer;
   return row;
+}
+
+/** Opens or closes the fields of an indexer. */
+function openEditor(row, open, focus = false) {
+  const editor = $('.indexer-editor', row);
+  if (!editor || editor.hidden === !open) return;
+  editor.hidden = !open;
+  setFlag(row, 'data-open', open);
+  $('.indexer-edit', row).setAttribute('aria-expanded', String(open));
+  if (open) Motion.animate(editor, [{ opacity: 0, transform: 'translateY(-6px)' }, { opacity: 1, transform: 'none' }], { duration: 260 });
+  if (focus) $('[data-field="name"]', row)?.focus();
+}
+
+/** The live report of a row: by the indexer's ID, or by position for one without. */
+function reportOf(row, indexer, reports, ids) {
+  if (row._saved === undefined) return null;
+  if (indexer.id) return reports.find((report) => report.id === indexer.id) ?? null;
+  const report = reports[row._saved];
+  return report && !ids.has(report.id) ? report : null;
+}
+
+/** The IRC announce sources attached to an indexer, and how they are. */
+function ircOf(sources, ids) {
+  const attached = sources.filter((source) => source.indexer && ids.includes(source.indexer));
+  if (!attached.length) return null;
+  const on = attached.filter((source) => source.enabled !== false);
+  const broken = on.find((source) => source.health?.reason ?? source.health?.last_error);
+  if (broken) return ['bad', `IRC announces: ${broken.health.reason ?? sentence(broken.health.last_error)}`];
+  if (!on.length) return ['', 'IRC announces: off'];
+  return on.every((source) => source.health?.phase === 'connected') ? ['ok', 'IRC announces: connected'] : ['warn', 'IRC announces: connecting'];
+}
+
+/** A wait in a few characters: "45 s", "7 min", "3 h". */
+function shortWait(secs) {
+  const s = Math.max(0, Math.round(Number(secs) || 0));
+  return s < 60 ? `${s} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.round(s / 3600)} h`;
+}
+
+/** What an indexer is used for, from its settings, as [text, tone, explanation];
+    cross-seed adds what it brought lately and a failed search or feed read. */
+function indexerRoles(indexer, report, feed, crossSeed) {
+  const roles = [];
+  const downloads = indexer.downloads !== false;
+  roles.push(downloads ? ['Search', '', 'Searched for films and episodes']
+    : ['Seed only', '', 'Nothing is downloaded from it: it seeds and cross-seeds what is already here']);
+  if (indexer.watch?.enabled && downloads) {
+    const every = `Feed read every ${shortWait(indexer.watch.interval_secs ?? 900)}`;
+    const next = feed?.next_poll_in_secs;
+    roles.push(feed && feed.active === false ? ['Feed · paused', '', `${every}; not read now`]
+      : next !== null && next !== undefined ? [`Feed · in ${shortWait(next)}`, '', `${every}; next read in ${shortWait(next)}`]
+      : ['Feed', '', every]);
+  }
+  const cross = indexer.cross_seed;
+  const activity = cross?.enabled ? crossSeed : null;
+  if (cross?.enabled) {
+    // As the service reads it: searches are on by default where the kind can search.
+    const searches = cross.search ?? ['torznab', 'json'].includes(indexer.kind ?? 'json');
+    const how = [cross.feed !== false && 'its feed', searches && 'searches'].filter(Boolean).join(' and ');
+    const chars = Number(cross.max_query_chars) || 0;
+    const about = [`Cross-seeds from ${how || 'its feed'}`, chars && `searches cut to ${chars} characters`,
+      activity && !activity.running && 'paused while downloads or seeding are off',
+      activity?.added && `${activity.added} of the last ${activity.addedWindow} cross-seeds came from it`,
+      ...(activity?.failed ?? []).map(([what, code]) => `last ${what}: ${crossSeedWords(code)}`)];
+    roles.push([['Cross-seed', chars && `${chars} chars`, activity?.added && `${activity.added} added`].filter(Boolean).join(' · '),
+      activity?.failed.length ? 'warn' : '', about.filter(Boolean).join('; ')]);
+  }
+  if (indexer.protection === 'protected') {
+    roles.push(report?.protection_ready === false ? ['VPN', 'warn', 'Goes through the VPN, which is not connected'] : ['VPN', '', 'Goes through the VPN']);
+  }
+  return roles;
+}
+
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+/** What cross-seed discovery did with an indexer, as label and text pairs. */
+function crossSeedFacts(indexer, cross, read) {
+  if (!indexer.cross_seed?.enabled) return [];
+  const mode = cross?.mode ?? indexer.cross_seed;
+  const searches = mode.search ?? ['torznab', 'json'].includes(indexer.kind ?? 'json');
+  const every = Number(mode.interval_secs) || 3600;
+  const chars = Number(mode.max_query_chars) || 0;
+  const facts = [['Cross-seed', [mode.feed !== false && `feed every ${shortWait(every)}`, searches && 'searches after each download',
+    chars && `cut to ${chars} characters`, cross && !cross.running && 'paused: downloads or seeding are off'].filter(Boolean).join(' · ') || 'on']];
+  if (!cross) return read ? facts : [...facts, ['Activity', 'Reading…']];
+  const pass = cross.pass;
+  if (pass) {
+    facts.push(['Last pass', [plural(Number(pass.searches) || 0, 'search', 'searches'), plural(Number(pass.offers) || 0, 'offer'),
+      `${Number(pass.added) || 0} added`, `${Number(pass.rejected) || 0} refused`, `${Number(pass.deferred) || 0} waiting`,
+      ...cross.failed.map(([what, code]) => `${what}: ${crossSeedWords(code)}`)].join(' · ')]);
+  }
+  if (cross.addedWindow) {
+    facts.push(['Added', cross.added ? `${cross.added} of the last ${cross.addedWindow} cross-seeds, the last ${relativeTime(cross.lastAdded)}`
+      : `none of the last ${cross.addedWindow} cross-seeds`]);
+  }
+  const refused = Object.entries(cross.refused).sort((a, b) => b[1] - a[1]);
+  if (refused.length) {
+    facts.push(['Refused', `${refused.map(([why, n]) => `${n} ${crossSeedWords(why)}`).join(', ')}, of its last ${plural(cross.checked, 'check')}`]);
+  }
+  return facts;
+}
+
+/** Since-start figures and recent events of an indexer, in a few words. */
+function healthFacts(health, report, feed) {
+  if (!report || health.state === 'off') return '';
+  const facts = [];
+  if (health.cooldown) facts.push(`retry in ${shortWait(health.cooldown)}`);
+  if (health.streak >= 2) facts.push(`${health.streak} failures in a row`);
+  const at = lastSuccess(report, feed);
+  const requests = Number(report.requests) || 0;
+  const failures = Number(report.failures) || 0;
+  if (at) facts.push(`last success ${relativeTime(at)}`);
+  if (!requests) return facts.join(' · ');
+  if (!at && failures >= requests) facts.push(`none of ${requests} requests succeeded`);
+  else facts.push(failures ? `${failures} of ${requests} requests failed` : `${requests} requests`);
+  return facts.join(' · ');
+}
+
+// Indexers failing and degraded, for the list of pages.
+const indexerCounts = { failing: 0, degraded: 0 };
+/** The lines of the indexers: names and kinds as typed, health and roles from the live reports. */
+function paintIndexers(force = false) {
+  const list = $('#settings-indexers');
+  if (!list || !settings.document) return;
+  const reports = indexerReports();
+  const feeds = new Map(feedReports().map((feed) => [feed.id, feed]));
+  const irc = ircReports();
+  const crossSeeds = crossSeedReport();
+  const ids = new Set(itemsOf(settings.document.indexers).map((indexer) => indexer.id).filter(Boolean));
+  const minute = Math.floor(Date.now() / 60_000);
+  const counts = { failing: 0, degraded: 0, ok: 0, idle: 0, off: 0, new: 0 };
+  for (const row of list.children) {
+    const typed = { ...row._indexer };
+    for (const input of row.querySelectorAll('[data-field="name"], [data-field="kind"], [data-field="enabled"], [data-rule="downloads"]')) {
+      typed[input.dataset.field ?? input.dataset.rule] = input.type === 'checkbox' ? input.checked : input.value.trim();
+    }
+    const report = reportOf(row, typed, reports, ids);
+    const feed = report ? feeds.get(report.id) ?? null : null;
+    const health = row._saved === undefined ? { state: 'new', tone: '', text: 'Not saved yet' } : indexerHealth(report, feed);
+    const invalid = Boolean(row.querySelector('.indexer-editor [aria-invalid="true"]'));
+    const status = invalid ? ['A field needs a fix', 'bad'] : [health.text, health.tone];
+    const title = typed.name || 'New indexer';
+    const attached = ircOf(irc, [typed.id, report?.id].filter(Boolean));
+    const cross = crossSeedOf(crossSeeds, report?.id ?? typed.id);
+    const roles = indexerRoles(typed, report, feed, cross);
+    const facts = healthFacts(health, report, feed);
+    const activity = crossSeedFacts(typed, cross, data.has('cross-seed'));
+    counts[health.state] += 1;
+    row._rank = HEALTH_RANK[health.state];
+    // Written only when something it shows changed: pushes come every second.
+    const key = JSON.stringify([health.state, status, title, typed.kind, attached, roles, facts, activity, minute]);
+    if (row._liveKey === key) continue;
+    row._liveKey = key;
+    setData(row, 'health', health.state);
+    setText($('.indexer-title', row), title);
+    const kind = $('.indexer-kind', row);
+    kind.replaceChildren(typed.kind ?? 'json', attached ? h('span', { class: 'indexer-irc', dataset: { tone: attached[0] }, title: attached[1] }, 'IRC') : '');
+    const state = $('.indexer-status', row);
+    setText(state, status[0]);
+    setData(state, 'tone', status[1]);
+    setText($('.indexer-facts', row), facts);
+    $('.indexer-facts', row).title = facts ? 'Requests since Mynou started' : '';
+    $('.indexer-roles', row).replaceChildren(...roles.map(([text, tone, about]) => h('li', { class: 'badge', dataset: { tone }, title: about }, text)));
+    const details = $('.indexer-activity', row);
+    details.hidden = !activity.length;
+    details.replaceChildren(...activity.map(([term, text]) => h('div', {}, h('dt', {}, term), h('dd', {}, text))));
+    $('[data-field="enabled"]', row).setAttribute('aria-label', `Use ${title}`);
+    $('.indexer-edit', row).setAttribute('aria-label', `Edit ${title}`);
+  }
+  Object.assign(indexerCounts, { failing: counts.failing, degraded: counts.degraded });
+  paintIndexerOverview(counts, crossSeeds);
+  sortIndexers(list, force);
+}
+
+/** Problems first. Rows never move under the pointer, the focus or an open editor. */
+function sortIndexers(list, force) {
+  const rows = [...list.children];
+  const sorted = rows.toSorted((a, b) => a._rank - b._rank || rowOrder(a) - rowOrder(b));
+  if (sorted.every((row, i) => row === rows[i])) return;
+  if (!force && (list.matches(':hover, :focus-within') || list.querySelector('.indexer[data-open]'))) return;
+  const before = Motion.beforeLayout(list);
+  list.append(...sorted);
+  Motion.afterLayout(list, before);
+}
+
+/** How many indexers are in each state, above the list. */
+function paintIndexerOverview(counts, crossSeeds) {
+  const overview = $('#indexer-overview');
+  const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
+  const added = crossSeeds?.enabled ? Number(crossSeeds.added_total) || 0 : 0;
+  const key = JSON.stringify([counts, added]);
+  if (!overview || overview._key === key) return;
+  overview._key = key;
+  overview.hidden = !total;
+  const parts = [['failing', 'failing', 'bad'], ['degraded', 'degraded', 'warn'], ['ok', 'working', 'ok'], ['idle', 'not used yet', ''],
+    ['off', 'off', ''], ['new', 'not saved yet', '']].filter(([state]) => counts[state]);
+  overview.replaceChildren(h('strong', {}, `${total} ${total === 1 ? 'indexer' : 'indexers'}`),
+    ...parts.map(([state, words, tone]) => h('span', { class: 'badge', dataset: { tone } }, `${counts[state]} ${words}`)),
+    added ? h('span', { class: 'indexer-overview-note' }, `${added.toLocaleString()} added by cross-seed`) : '');
 }
 
 // Client identities: for the trackers an entry names, the identity Mynou
@@ -481,7 +703,8 @@ function readSettingsForm() {
   readNetwork(document);
   readIdentities(document);
   readQuality(document, $('#settings-form'));
-  document.indexers = [...$('#settings-indexers').children].map((row) => {
+  // Rows are shown problems first; the document keeps its own order.
+  document.indexers = [...$('#settings-indexers').children].sort((a, b) => rowOrder(a) - rowOrder(b)).map((row) => {
     const indexer = { ...row._indexer };
     for (const input of row.querySelectorAll('[data-field]')) {
       check(input);
@@ -662,6 +885,8 @@ function refreshEdits() {
   markRows(pages);
   for (const a of $('#settings-nav').children) setFlag(a, 'data-changed', pages.has(a.dataset.page));
   showProblems();
+  // A closed indexer with a field to fix says so on its line.
+  paintIndexers();
   paintBar(pages, problem);
 }
 
@@ -796,10 +1021,13 @@ async function bringIntoView(target, problem = null) {
     follow();
   }
   for (let details = target.closest('details'); details; details = details.parentElement.closest('details')) details.open = true;
+  const editor = target.closest('.indexer-editor');
+  if (editor) openEditor(editor.closest('.indexer'), true);
   if (problem) { target._touched = true; setProblem(target, problem); }
   await new Promise(requestAnimationFrame);
   const row = target.closest('.indexer, .setting-row, .quality-profile') ?? target;
-  row.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+  // In an open indexer, the field itself comes into view.
+  (editor ? target.closest('.field') ?? target : row).scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
   const control = target.matches('input, select, button, summary') ? target
     : [...row.querySelectorAll('input:not([disabled]), select:not([disabled]), button:not([disabled]), summary')].find((el) => el.getClientRects().length);
   control?.focus({ preventScroll: true });
@@ -826,7 +1054,7 @@ const unitsOf = (group) => [...group.querySelectorAll(UNITS)].filter((unit) => !
 /** What a search reads in a setting: its label and hint, its buttons, an indexer's name and address. */
 function unitText(unit) {
   if (unit.matches('.identity')) return [unit.textContent, ...[...unit.querySelectorAll('input')].map((input) => input.value)].join(' ');
-  if (unit.matches('.indexer')) return [...unit.querySelectorAll('[data-field="name"], [data-field="url"], .indexer-state')].map((el) => el.value ?? el.textContent).join(' ');
+  if (unit.matches('.indexer')) return [...unit.querySelectorAll('[data-field="name"], [data-field="url"], .indexer-line')].map((el) => el.value ?? el.textContent).join(' ');
   if (unit.matches('.quality-profile')) return unit.querySelector('summary').textContent;
   return [...unit.querySelectorAll('.setting-label, button, output')].map((el) => el.textContent).join(' ');
 }
@@ -872,7 +1100,7 @@ function applySearch(query) {
       if (!hit || unit.closest('[hidden]')) continue;
       hits += 1;
       first ??= unit;
-      matchRanges(unit.matches('.quality-profile') ? $('summary', unit) : $('.setting-label', unit), words, ranges);
+      matchRanges(unit.matches('.quality-profile') ? $('summary', unit) : unit.matches('.indexer') ? $('.indexer-name', unit) : $('.setting-label', unit), words, ranges);
     }
     if (hits) matchRanges(heading, words, ranges);
     setShown(group, hits > 0);
@@ -936,9 +1164,10 @@ function paintNavStates() {
     secretSource(String(settingValue('catalog.token_env') ?? '')) === 'missing' && 'The TMDB token is missing'].filter(Boolean);
   navState('services', missing.length ? 'warn' : null, missing.length ? 'Set up' : '', missing.join('; '));
   const count = itemsOf(settings.document.indexers).length;
-  const failing = indexerReports().filter((report) => report?.last_error && report.last_error !== 'disabled').length;
-  navState('indexers', !count ? 'warn' : failing ? 'bad' : '', String(count),
-    !count ? 'No indexer yet' : failing ? `${failing} failing` : `${count} ${count === 1 ? 'indexer' : 'indexers'}`);
+  const { failing, degraded } = indexerCounts;
+  navState('indexers', !count ? 'warn' : failing ? 'bad' : degraded ? 'warn' : '', String(count),
+    !count ? 'No indexer yet' : [failing && `${failing} failing`, degraded && `${degraded} degraded`].filter(Boolean).join(', ')
+      || `${count} ${count === 1 ? 'indexer' : 'indexers'}`);
 }
 
 /** Waits until the service applied a settings change. */
@@ -1351,12 +1580,25 @@ views.settings = {
       const button = event.target.closest('[data-friends-act="check"]');
       if (button) act(button, checkFriends);
     });
+    const indexers = $('#settings-indexers');
+    // The count of indexers in each state heads their list.
+    indexers.before(h('p', { id: 'indexer-overview', class: 'indexer-overview', hidden: true }));
     $('#indexer-add').addEventListener('click', () => {
-      const row = indexerRow({ kind: 'torznab', enabled: true });
-      $('#settings-indexers').append(row);
+      const row = Object.assign(indexerRow({ kind: 'torznab', enabled: true }), { _added: ++addedRows });
+      indexers.append(row);
+      paintIndexers();
+      openEditor(row, true, true);
       Motion.animate(row, [{ opacity: 0, transform: 'translateY(-8px) scale(.98)' }, { opacity: 1, transform: 'none' }], { duration: 420, easing: Motion.spring() });
-      $('input', row).focus();
       queueRefresh();
+    });
+    indexers.addEventListener('click', (event) => {
+      const edit = event.target.closest('[data-act="edit"]');
+      const line = event.target.closest('.indexer-line');
+      // A click on a line opens it, unless it was on one of its controls.
+      if (!edit && (!line || event.target.closest('a, button, input, select, label'))) return;
+      const row = (edit ?? line).closest('.indexer');
+      openEditor(row, $('.indexer-editor', row).hidden);
+      if (edit && !edit.matches('.indexer-edit')) $('.indexer-edit', row).focus();
     });
     $('#identity-add').addEventListener('click', () => {
       const row = identityRow({});
@@ -1420,32 +1662,18 @@ views.settings = {
     $('#settings-vpn-uses').replaceChildren(...VPN_USES.map(settingRow));
     syncDependents();
     showPage(true);
-    this.paintLive();
+    this.paintLive(true);
     startEdits();
     loadPlexSections();
   },
-  /** States that change while the page is open; inputs are never touched. */
-  paintLive() {
+  /** States that change while the page is open; inputs are never touched. `force`
+      puts the indexers in order even under the pointer, once they were rebuilt. */
+  paintLive(force = false) {
     paintVpn();
     paintFriends();
+    paintIndexers(force);
+    if (currentView() === 'settings' && currentPage() === 'indexers') refreshCrossSeed()?.then((changed) => { if (changed) paintIndexers(); });
     paintNavStates();
-    const reports = indexerReports();
-    for (const row of $('#settings-indexers').children) {
-      const state = $('[data-live="indexer"]', row);
-      const report = row._saved === undefined ? null : reports[row._saved];
-      const searches = Number(report?.successes) || 0;
-      let text = '';
-      let tone = 'ok';
-      if (report?.last_error && report.last_error !== 'disabled') [text, tone] = [INDEXER_ERRORS[report.last_error] ?? sentence(report.last_error), 'bad'];
-      else if (report?.enabled === false) [text, tone] = ['Off', 'warn'];
-      else if (searches) text = `Working · ${searches} ${searches === 1 ? 'search' : 'searches'} answered`;
-      else if (report) [text, tone] = ['Not used yet', 'warn'];
-      // Kept for seeding and cross-seeding: it still answers, but gives nothing new.
-      if (report?.downloads === false && report.enabled !== false && tone !== 'bad') text = `${text} · Downloads off`;
-      setShown(state, Boolean(text));
-      setText(state, text);
-      setData(state, 'tone', tone);
-    }
     const status = data.get('status')?.data;
     const hint = $('[data-live="watchlist"]');
     if (!hint || !status) return;
