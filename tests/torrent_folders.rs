@@ -789,14 +789,14 @@ fn transfers_over_the_same_files_or_hard_links_of_them_are_shown_together() {
         BLOCK * 2,
     );
     one.place(&data.join("seeds"));
-    // Two more torrents of one release: the second over hard links of the
-    // first one's files, in another folder.
+    // Two more torrents of one release on one tracker: the second over hard
+    // links of the first one's files, in another folder.
     let linked = [("video.bin", content(BLOCK * 2, 23))];
     let first = Fixture::new("Linked", &linked, Some(&announce("tracker-one.example")));
     let second = Fixture::with_pieces(
         "Linked",
         &linked,
-        Some(&announce("tracker-three.example")),
+        Some(&announce("tracker-one.example")),
         BLOCK * 2,
     );
     first.place(&data.join("first"));
@@ -851,6 +851,36 @@ fn transfers_over_the_same_files_or_hard_links_of_them_are_shown_together() {
     assert_eq!(counts.get("cross_seeded").and_then(Value::as_u64), Some(4));
     let shared = server.get("/api/transfers/rows?state=cross_seeded");
     assert_eq!(shared.get("matched").and_then(Value::as_u64), Some(4));
+    // What each tracker alone holds: the release on both trackers is on
+    // neither alone; the hard-linked one and the lone torrent are.
+    let only = |id: &str| row(&rows, id).get("only_tracker").and_then(Value::as_bool);
+    assert_eq!(only(&one.id), Some(false));
+    assert_eq!(only(&two.id), Some(false));
+    assert_eq!(only(&first.id), Some(true));
+    assert_eq!(only(&second.id), Some(true));
+    assert_eq!(only(&alone.id), Some(true));
+    let trackers = rows.get("trackers").unwrap();
+    let count = |host: &str, key: &str| {
+        trackers
+            .get(host)
+            .and_then(|counted| counted.get(key))
+            .and_then(Value::as_u64)
+    };
+    assert_eq!(count("tracker-one.example", "total"), Some(4));
+    assert_eq!(count("tracker-one.example", "only"), Some(3));
+    assert_eq!(count("tracker-two.example", "total"), Some(1));
+    assert_eq!(count("tracker-two.example", "only"), Some(0));
+    let lost = server.get("/api/transfers/rows?tracker=tracker-one.example&only=1&sort=name");
+    let names: Vec<_> = lost
+        .get("rows")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|row| text(row, "name"))
+        .collect();
+    assert_eq!(names, ["Alone", "Linked", "Linked"]);
+    let lost = server.get("/api/transfers/rows?tracker=tracker-two.example&only=1");
+    assert_eq!(lost.get("matched").and_then(Value::as_u64), Some(0));
 
     let detail = server.get(&format!("/api/transfers/{}", one.id));
     // Nothing tells which of two torrents added over files came first.

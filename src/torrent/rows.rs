@@ -85,6 +85,7 @@ impl Summary {
             && self.files == other.files
             && self.source_id == other.source_id
             && self.own == other.own
+            && self.tracker == other.tracker
     }
 }
 
@@ -166,6 +167,9 @@ pub(crate) struct Row {
     pub shared_group: Option<String>,
     /// How many other transfers seed the same data.
     pub shared_count: usize,
+    /// Its tracker host is the only one its data is on: no transfer that
+    /// seeds the same data is on another tracker host.
+    pub only_tracker: bool,
 }
 
 /// Every row, and what all of them move together.
@@ -248,6 +252,7 @@ impl Row {
         value.insert("priority", Json::Number(f64::from(self.priority)));
         value.insert("shared_group", text(&self.shared_group));
         value.insert("shared_count", Json::Number(self.shared_count as f64));
+        value.insert("only_tracker", self.only_tracker);
         value
     }
 }
@@ -766,6 +771,7 @@ impl Client {
                         own: summary.own,
                         inodes: inodes.map_or(&[][..], |known| known.inodes.as_slice()),
                         added_at: summary.added_at,
+                        tracker: summary.tracker.as_deref(),
                     })
                 })
                 .collect();
@@ -892,10 +898,12 @@ impl Client {
             });
         }
         for row in &mut rows {
-            if let Some(group) = cache.groups.of(&row.id) {
+            let group = cache.groups.of(&row.id);
+            if let Some(group) = group {
                 row.shared_group = Some(group.key.clone());
                 row.shared_count = group.members.len() - 1;
             }
+            row.only_tracker = row.tracker.is_some() && group.is_none_or(|group| group.hosts <= 1);
         }
         Ok(Table { rows, truncated })
     }
@@ -1011,6 +1019,9 @@ pub(crate) struct RowQuery {
     pub state: Option<String>,
     /// A tracker host, matched whole and in any case.
     pub tracker: Option<String>,
+    /// Only the transfers whose tracker host is the only one their data is
+    /// on: with `tracker`, what would be lost if that tracker closed.
+    pub only: bool,
     pub tracker_status: Option<String>,
     /// `movie`, `series` or `other`.
     pub category: Option<String>,
@@ -1052,6 +1063,9 @@ impl RowQuery {
                 "tracker" if !value.is_empty() && value.len() <= 255 => {
                     query.tracker = Some(value.to_ascii_lowercase());
                 }
+                "only" if matches!(value.as_str(), "0" | "1") => {
+                    query.only = value == "1";
+                }
                 "tracker_status" if TRACKER_STATES.contains(&value.as_str()) => {
                     query.tracker_status = Some(value);
                 }
@@ -1079,7 +1093,7 @@ impl RowQuery {
                             .ok_or("Transfer table limit must be 1 to 10000")?,
                     );
                 }
-                "state" | "tracker" | "tracker_status" | "category" | "q" | "order" => {
+                "state" | "tracker" | "only" | "tracker_status" | "category" | "q" | "order" => {
                     return Err(format!("Invalid transfer table {name}"));
                 }
                 _ => return Err("Unknown transfer table query field".into()),
@@ -1102,6 +1116,9 @@ impl RowQuery {
         if let Some(tracker) = &self.tracker
             && row.tracker.as_deref() != Some(tracker.as_str())
         {
+            return false;
+        }
+        if self.only && !row.only_tracker {
             return false;
         }
         if let Some(status) = &self.tracker_status
@@ -1208,9 +1225,16 @@ pub(crate) fn respond(table: Table, query: &RowQuery, free_bytes: Option<u64>) -
     }
     let mut down = 0_u64;
     let mut up = 0_u64;
+    // Each tracker host: its transfers, and those only on it.
+    let mut trackers: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
     for row in &table.rows {
         down = down.saturating_add(row.down_bps);
         up = up.saturating_add(row.up_bps);
+        if let Some(host) = &row.tracker {
+            let (total, only) = trackers.entry(host.as_str()).or_default();
+            *total += 1;
+            *only += u64::from(row.only_tracker);
+        }
         let extra = [
             row.seed_only.then_some("seed_only"),
             (row.shared_count > 0).then_some("cross_seeded"),
@@ -1220,6 +1244,13 @@ pub(crate) fn respond(table: Table, query: &RowQuery, free_bytes: Option<u64>) -
                 *count += 1.0;
             }
         }
+    }
+    let mut hosts = BTreeMap::new();
+    for (host, (total, only)) in trackers {
+        let mut counted = Json::object();
+        counted.insert("total", Json::Number(total as f64));
+        counted.insert("only", Json::Number(only as f64));
+        hosts.insert(host.to_owned(), counted);
     }
     let total = table.rows.len();
     let mut rows: Vec<Row> = table
@@ -1258,6 +1289,7 @@ pub(crate) fn respond(table: Table, query: &RowQuery, free_bytes: Option<u64>) -
     );
     value.insert("truncated", table.truncated);
     value.insert("counts", Json::Object(counts));
+    value.insert("trackers", Json::Object(hosts));
     value.insert("down_bps", Json::Number(down as f64));
     value.insert("up_bps", Json::Number(up as f64));
     value.insert(
@@ -1573,6 +1605,51 @@ mod tests {
     }
 
     #[test]
+    fn each_tracker_counts_the_transfers_whose_data_is_only_on_it() {
+        // Alpha and Charlie are on tracker one only; Bravo's data is also
+        // on another tracker; Delta has none.
+        let table = || {
+            let mut table = table();
+            table.rows[0].only_tracker = true;
+            table.rows[2].only_tracker = true;
+            table
+        };
+        let all = respond(table(), &RowQuery::default(), None);
+        let trackers = all.get("trackers").unwrap();
+        let count = |host: &str, key: &str| {
+            trackers
+                .get(host)
+                .and_then(|counted| counted.get(key))
+                .and_then(Json::as_u64)
+        };
+        assert_eq!(count("tracker-one.example", "total"), Some(2));
+        assert_eq!(count("tracker-one.example", "only"), Some(2));
+        assert_eq!(count("tracker-two.example", "total"), Some(1));
+        assert_eq!(count("tracker-two.example", "only"), Some(0));
+        assert_eq!(trackers.as_object().map(BTreeMap::len), Some(2));
+        let rows = all.get("rows").and_then(Json::as_array).unwrap();
+        assert_eq!(rows[0].get("only_tracker"), Some(&Json::Bool(true)));
+        assert_eq!(rows[1].get("only_tracker"), Some(&Json::Bool(false)));
+        let query = |text: &str| respond(table(), &RowQuery::parse(text).unwrap(), None);
+        let lost = query("tracker=tracker-one.example&only=1&sort=name");
+        assert_eq!(ids(&lost), ["Synthetic Alpha", "Synthetic Charlie"]);
+        assert_eq!(lost.get("matched").and_then(Json::as_u64), Some(2));
+        // The counts stay over every transfer.
+        let kept = lost.get("trackers").unwrap().get("tracker-two.example");
+        assert_eq!(
+            kept.and_then(|counted| counted.get("total"))
+                .and_then(Json::as_u64),
+            Some(1)
+        );
+        assert!(ids(&query("tracker=tracker-two.example&only=1")).is_empty());
+        assert_eq!(
+            ids(&query("only=1&sort=name")),
+            ["Synthetic Alpha", "Synthetic Charlie"]
+        );
+        assert_eq!(ids(&query("only=0")).len(), 4);
+    }
+
+    #[test]
     fn invalid_queries_are_refused() {
         for text in [
             "state=unknown",
@@ -1586,6 +1663,10 @@ mod tests {
             "category=film",
             "tracker_status=broken",
             "tracker=",
+            "only=",
+            "only=2",
+            "only=true",
+            "only=1&only=0",
             "unknown=1",
             "sort=name&sort=size",
             "q",

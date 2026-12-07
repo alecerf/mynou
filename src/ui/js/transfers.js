@@ -96,6 +96,8 @@ const STATES = [
 const CATEGORIES = [['', 'All categories'], ['movie', 'Films'], ['series', 'Series'], ['other', 'Other']];
 const CATEGORY = { movie: 'Film', series: 'Series' };
 const STATE_RANK = ['downloading', 'checking', 'queued', 'seeding', 'paused', 'finished', 'errored'];
+/** The tracker filter of the transfers whose data is on that tracker and no other. */
+const ONLY = '!only:';
 const VPN_STATES = {
   protected: 'Protected', connecting: 'Connecting', reconnecting: 'Reconnecting', disabled: 'Off',
   blocked: 'Blocked', error: 'Error', external: 'Not managed here',
@@ -187,6 +189,7 @@ function keeps(row, query) {
   if (prefs.tracker === '!warning' && row.tracker_status !== 'warning') return false;
   if (prefs.tracker === '!none' && row.tracker) return false;
   if (prefs.tracker && !prefs.tracker.startsWith('!') && row.tracker !== prefs.tracker) return false;
+  if (prefs.tracker.startsWith(ONLY) && (row.tracker !== prefs.tracker.slice(ONLY.length) || !row.only_tracker)) return false;
   if (!query) return true;
   return row.id.startsWith(query) || [row.name, row.title, row.tracker].some((field) => field && field.toLowerCase().includes(query));
 }
@@ -253,7 +256,7 @@ function sharedTip(row) {
 function counts() {
   const states = Object.fromEntries(STATES.map(([key]) => [key, 0]));
   const categories = { '': 0, movie: 0, series: 0, other: 0 };
-  const trackers = new Map();
+  const trackers = new Map();   // host -> [its transfers, those only on it]
   let errors = 0;
   let warnings = 0;
   let none = 0;
@@ -264,19 +267,37 @@ function counts() {
     if (row.shared_count > 0) states.cross_seeded++;
     categories['']++;
     categories[row.category ?? 'other']++;
-    if (row.tracker) trackers.set(row.tracker, (trackers.get(row.tracker) ?? 0) + 1); else none++;
+    if (row.tracker) {
+      const counted = trackers.get(row.tracker) ?? [0, 0];
+      counted[0]++;
+      if (row.only_tracker) counted[1]++;
+      trackers.set(row.tracker, counted);
+    } else none++;
     if (row.tracker_status === 'error') errors++;
     if (row.tracker_status === 'warning') warnings++;
   }
-  const hosts = [...trackers].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+  const hosts = [...trackers].sort((a, b) => b[1][0] - a[1][0] || (a[0] < b[0] ? -1 : 1));
+  // Each host says how many of its transfers no other tracker has; once it
+  // is chosen, an entry below it lists them: what would go if it closed.
+  const only = (host, n) => [`${ONLY}${host}`, 'Only on this tracker', n, '', {
+    sub: true, menu: `${host}, only here (${n.toLocaleString()})`, title: `Transfers whose data is on ${host} and on no other tracker`,
+  }];
   const tracker = [['', 'All trackers', states.all], ['!error', 'Tracker errors', errors, 'bad'], ['!warning', 'Tracker warnings', warnings, 'warn'],
-    ['!none', 'No tracker', none], ...hosts.map(([host, n]) => [host, host, n])];
+    ['!none', 'No tracker', none], ...hosts.flatMap(([host, [n, alone]]) => [
+      [host, host, n, '', {
+        count: `${n.toLocaleString()} · ${alone.toLocaleString()} only`, menu: `${host} (${n.toLocaleString()} · ${alone.toLocaleString()} only here)`,
+        title: `${host}: ${plural(n, 'transfer')}, ${alone.toLocaleString()} on no other tracker`,
+      }],
+      ...(prefs.tracker === host || prefs.tracker === `${ONLY}${host}` ? [only(host, alone)] : []),
+    ])];
   // A chosen tracker that left still shows, so the choice can be undone.
-  if (prefs.tracker && !tracker.some(([key]) => key === prefs.tracker)) tracker.push([prefs.tracker, prefs.tracker.replace(/^!/, ''), 0]);
+  if (prefs.tracker && !tracker.some(([key]) => key === prefs.tracker)) {
+    tracker.push(prefs.tracker.startsWith(ONLY) ? only(prefs.tracker.slice(ONLY.length), 0) : [prefs.tracker, prefs.tracker.replace(/^!/, ''), 0]);
+  }
   return {
     state: STATES.map(([key, text]) => [key, text, states[key] ?? 0, key === 'errored' && states.errored ? 'bad' : '']),
     category: CATEGORIES.map(([key, text]) => [key, text, categories[key]]),
-    tracker: tracker.filter(([key, , n]) => n || !key.startsWith('!') || key === prefs.tracker),
+    tracker: tracker.filter(([key, , n, , more]) => n || more?.sub || !key.startsWith('!') || key === prefs.tracker),
   };
 }
 
@@ -291,19 +312,23 @@ function paintRail() {
   for (const [key, items] of Object.entries(groups)) {
     reconcile($(`[data-filter="${key}"]`, rail), items, ([value]) => value || '*',
       () => h('button', { type: 'button', class: 'tx-filter' }, h('span'), h('small')),
-      (el, [value, text, n, tone]) => {
+      (el, [value, text, n, tone, more]) => {
         el.dataset.value = value;
         el.setAttribute('aria-pressed', String(prefs[key] === value));
         if (tone) el.dataset.tone = tone; else delete el.dataset.tone;
-        if (el.firstChild.textContent !== text) { el.firstChild.textContent = text; el.title = text; }
-        el.lastChild.textContent = n.toLocaleString();
+        el.classList.toggle('tx-sub', Boolean(more?.sub));
+        setText(el.firstChild, text);
+        const title = more?.title ?? text;
+        if (el.title !== title) el.title = title;
+        setText(el.lastChild, more?.count ?? n.toLocaleString());
       });
     // On a phone the same choices are menus.
     const menu = $(`#tx-${key}-menu`);
-    const options = items.map(([value, text, n]) => `${value}\u0000${text} (${n.toLocaleString()})`).join('\u0001');
+    const labels = items.map(([value, text, n, , more]) => [value, more?.menu ?? `${text} (${n.toLocaleString()})`]);
+    const options = labels.map(([value, text]) => `${value}\u0000${text}`).join('\u0001');
     if (menu.dataset.options !== options) {
       menu.dataset.options = options;
-      menu.replaceChildren(...items.map(([value, text, n]) => h('option', { value }, `${text} (${n.toLocaleString()})`)));
+      menu.replaceChildren(...labels.map(([value, text]) => h('option', { value }, text)));
     }
     menu.value = prefs[key];
   }

@@ -1551,6 +1551,8 @@
   .tx-filter[aria-pressed="true"] { background: var(--selected); color: var(--text); font-weight: 550; box-shadow: inset 2px 0 var(--accent); }
   .tx-filter[aria-pressed="true"] small { color: var(--text); }
   .tx-filter[data-tone] small { color: var(--tone); font-weight: 600; }
+  /* Under a chosen tracker: its transfers that no other tracker has. */
+  .tx-filter.tx-sub { min-height: 1.6rem; padding-inline-start: 1.4rem; font-size: 0.75rem; }
 
   /* The table: rows of one height, drawn only where they show. */
   .tx-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
