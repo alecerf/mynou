@@ -780,3 +780,57 @@ fn a_network_failure_reports_its_phase_and_cause_without_text() {
     }
     drop(server.join().unwrap());
 }
+
+#[test]
+fn the_health_of_a_source_tells_its_last_success_failures_in_a_row_and_cooldown() {
+    let dir = Directory::new("health");
+    let f = Fixture::new();
+    let c = configuration("source-04", Family::Torznab, &f.url, &dir);
+    let api = format!("{}/api", f.url);
+    let fetch = || super::fetch(source(&c), &api, "text/plain", deadline());
+    let succeeded = |row: &Value| {
+        row.get("last_success_at")
+            .and_then(Value::as_str)
+            .and_then(|at| at.parse::<u64>().ok())
+    };
+    let streak = |row: &Value| row.get("consecutive_failures").and_then(Value::as_u64);
+
+    // Before any request: no success yet, nothing failed, no cooldown.
+    let row = health(&c);
+    assert_eq!(row.get("last_success_at"), Some(&Value::Null));
+    assert_eq!(streak(&row), Some(0));
+    assert_eq!(row.get("cooldown_secs"), Some(&Value::Null));
+
+    let before = crate::store::now();
+    f.reply(200, "", b"fixture".to_vec());
+    fetch().unwrap();
+    let first = succeeded(&health(&c)).unwrap();
+    assert!(first >= before && first <= crate::store::now());
+
+    // Failures count in a row and leave the last success as it was.
+    f.reply(500, "", Vec::new());
+    f.reply(503, "", Vec::new());
+    assert!(fetch().is_err() && fetch().is_err());
+    let row = health(&c);
+    assert_eq!(streak(&row), Some(2));
+    assert_eq!(succeeded(&row), Some(first));
+    assert_eq!(row.get("cooldown_secs"), Some(&Value::Null));
+
+    // A success ends the streak.
+    f.reply(200, "", b"fixture".to_vec());
+    fetch().unwrap();
+    assert_eq!(streak(&health(&c)), Some(0));
+
+    // A 429 rests the source: its cooldown counts down from Retry-After.
+    f.reply(429, "Retry-After: 120\r\n", Vec::new());
+    assert!(fetch().is_err());
+    let row = health(&c);
+    assert_eq!(streak(&row), Some(1));
+    let cooldown = row.get("cooldown_secs").and_then(Value::as_u64).unwrap();
+    assert!((115..=120).contains(&cooldown), "{cooldown}");
+    assert_eq!(
+        super::cooldown(source(&c)).map(|wait| wait.as_secs() <= 120),
+        Some(true)
+    );
+    no_secrets(&row);
+}
