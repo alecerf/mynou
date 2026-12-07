@@ -15,7 +15,7 @@ use crate::{
     Result,
     crypto::{random_bytes, sha256},
     date,
-    inventory::{Change, Index, Key, MAX_PAGE_ROWS, Page, Query},
+    inventory::{Change, Index, Key, MAX_PAGE_ROWS, Page, Query, backlog},
     json::{self, Value},
     numbering::EpisodeNumber,
     selection::tokens,
@@ -1206,21 +1206,17 @@ impl SeriesStore {
         Ok(())
     }
 
-    /// Exact due keys, at most three tree paths and one metadata lookup.
-    /// Does not load series headers, episodes, or values in the due range.
+    /// Exact due keys: one range summary, a second only while series to
+    /// check at once are due, and one metadata lookup. Does not load series
+    /// headers, episodes, or values in the due range.
     pub(crate) fn backlog(&mut self, now: u64) -> Result<Value> {
         let mut value = Value::object();
-        let (count, oldest, last) = match self.reader()? {
-            None => (0, None, None),
+        let (due, last) = match self.reader()? {
+            None => (backlog::Due::default(), None),
             Some(index) => {
-                let end = now.checked_add(1).map_or_else(
-                    || prefix_range(&[T_DUE]).1,
-                    |next| Some(key(&[&[T_DUE], &next.to_be_bytes()])),
-                );
-                let summary = index.range_summary(key(&[&[T_DUE]]), end)?;
-                let oldest = summary.first.map(|key| {
-                    u64::from_be_bytes(key[1..9].try_into().expect("eight-byte timestamp"))
-                });
+                // A series to check at once is due at zero: since when it
+                // waits is not recorded, so it is counted apart.
+                let due = backlog::due(index, T_DUE, Some(now))?;
                 let last = index
                     .get(&LAST_PASS_KEY)?
                     .map(|bytes| {
@@ -1231,17 +1227,12 @@ impl SeriesStore {
                             .map_err(|_| "Series storage: invalid last pass time".to_owned())
                     })
                     .transpose()?;
-                (summary.count, oldest, last)
+                (due, last)
             }
         };
         let number = |n: Option<u64>| n.map_or(Value::Null, |n| Value::String(n.to_string()));
         value.insert("state", "ready");
-        value.insert("due", count.to_string());
-        value.insert("oldest_due_at", number(oldest));
-        value.insert(
-            "oldest_due_age_secs",
-            number(oldest.map(|at| now.saturating_sub(at))),
-        );
+        due.insert(&mut value, now);
         value.insert("last_completed_pass_at", number(last));
         Ok(value)
     }

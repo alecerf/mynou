@@ -228,13 +228,12 @@ impl Engine {
                 }
             }
         }
-        let mut report =
-            crate::inventory::backlog::report("feed_source_pass", at, count, oldest, last);
-        report.insert("unknown_due_times", unknown.to_string());
-        if unknown > 0 {
-            report.insert("oldest_due_at", Value::Null);
-            report.insert("oldest_due_age_secs", Value::Null);
-        }
+        let due = crate::inventory::backlog::Due {
+            count,
+            unknown,
+            oldest,
+        };
+        let mut report = crate::inventory::backlog::report("feed_source_pass", at, due, last);
         if !enabled {
             report.insert("state", "disabled");
         }

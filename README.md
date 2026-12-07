@@ -843,14 +843,22 @@ readings say `busy`.
 Each unit of `inventory` is a queue that a scan works through. `due` counts
 its waiting work, `oldest_due_age_secs` says how long the oldest has waited,
 and `last_completed_pass_age_secs` how long ago the scan last went through it.
-To tell whether a scan is late, compare that last age with
-`freshness_checkpoint_secs`, the most time between two recorded passes. A
-transfer stays due until it completes, even while it downloads, is checked or
-waits for peers: a transfer whose swarm has no seeder makes the oldest due age
-of `transfers` grow while its scan keeps up. A unit that is off says
-`disabled`, and its `reason` says why. `library` is the search for better
-versions of the films and episodes in the library: it runs only with
-`monitoring.enabled`, `monitoring.search` and downloads on.
+Work due at once, such as a new request, records no due time:
+`unknown_due_times` counts it, and while there is any, the oldest is not known
+and both `oldest_due_at` and `oldest_due_age_secs` are null. To tell whether a
+scan is late, compare that last age with `freshness_checkpoint_secs`, the most
+time between two recorded passes. A unit with such a checkpoint and work due,
+whose scan has completed no pass for `stalled_after_secs`, says `stalled`:
+that is ten checkpoints and at least five minutes, or for `jobs` ten poll
+intervals when `poll_interval_ms` is longer. Its `reason` says for how long
+and, when Mynou knows, what holds it, such as the native client that the
+request workers wait for or a folder that does not answer. A transfer stays due until it completes,
+even while it downloads, is checked or waits for peers: a transfer whose swarm
+has no seeder makes the oldest due age of `transfers` grow while its scan
+keeps up. A unit that is off says `disabled`, and its `reason` says why.
+`library` is the search for better versions of the films and episodes in the
+library: it runs only with `monitoring.enabled`, `monitoring.search` and
+downloads on.
 </details>
 
 <details>

@@ -3006,7 +3006,15 @@ fn library_backlog_status_reports_busy_and_redacted_failure() {
     assert!(status.get("version").is_some());
 }
 
-fn assert_job_backlog(store: &mut Store, at: u64, due: u64, oldest: Option<u64>) -> Value {
+/// `unknown` jobs are due at once, with no due time: then the oldest is not
+/// known, and `oldest` must be `None`.
+fn assert_job_backlog(
+    store: &mut Store,
+    at: u64,
+    due: u64,
+    unknown: u64,
+    oldest: Option<u64>,
+) -> Value {
     let before = match &store.backend {
         Backend::Ready(index) => (index.sequence().unwrap(), index.requests()),
         _ => unreachable!(),
@@ -3015,6 +3023,8 @@ fn assert_job_backlog(store: &mut Store, at: u64, due: u64, oldest: Option<u64>)
     let number = |n: Option<u64>| n.map_or(Value::Null, |n| n.to_string().into());
     assert_eq!(value.get("state"), Some(&Value::from("ready")));
     assert_eq!(value.get("due"), Some(&Value::from(due.to_string())));
+    let unknown = Value::from(unknown.to_string());
+    assert_eq!(value.get("unknown_due_times"), Some(&unknown));
     assert_eq!(value.get("oldest_due_at"), Some(&number(oldest)));
     assert_eq!(
         value.get("oldest_due_age_secs"),
@@ -3022,7 +3032,7 @@ fn assert_job_backlog(store: &mut Store, at: u64, due: u64, oldest: Option<u64>)
     );
     if let Backend::Ready(index) = &store.backend {
         assert_eq!(index.sequence().unwrap(), before.0, "status wrote storage");
-        assert!(index.requests() - before.1 <= 3, "status loaded records");
+        assert!(index.requests() - before.1 <= 4, "status loaded records");
         assert!(index.last_page_reads() <= 24, "status scanned tree pages");
     }
     value
@@ -3032,7 +3042,7 @@ fn assert_job_backlog(store: &mut Store, at: u64, due: u64, oldest: Option<u64>)
 fn job_backlog_counts_unpromoted_growth_leases_retries_and_cancellation() {
     let directory = Directory::new();
     let mut store = Store::open(&directory.0).unwrap();
-    assert_job_backlog(&mut store, 100, 0, None);
+    assert_job_backlog(&mut store, 100, 0, 0, None);
     let mut jobs: Vec<_> = (1..=5_001)
         .map(|n| {
             let mut job = raw_job(n, n);
@@ -3049,40 +3059,41 @@ fn job_backlog_counts_unpromoted_growth_leases_retries_and_cancellation() {
     jobs[5].lease_id = Some("fixture-lease".into());
     jobs[5].lease_until = 150;
     bulk(&mut store, jobs.clone());
-    assert_job_backlog(&mut store, 99, 1, Some(0));
-    assert_job_backlog(&mut store, 100, 4_996, Some(0));
+    // The job due at once has no due time: no age counted from the epoch.
+    assert_job_backlog(&mut store, 99, 1, 1, None);
+    assert_job_backlog(&mut store, 100, 4_996, 1, None);
     // The oldest job leaves the due range when claimed, then returns on expiry.
     let claimed = store
         .claim_filtered(100, 20, |j| Ok(j.id == jobs[0].id))
         .unwrap()
         .unwrap();
-    assert_job_backlog(&mut store, 119, 4_995, Some(100));
-    assert_job_backlog(&mut store, 120, 4_996, Some(100));
+    assert_job_backlog(&mut store, 119, 4_995, 0, Some(100));
+    assert_job_backlog(&mut store, 120, 4_996, 0, Some(100));
     store
         .renew(&claimed.id, claimed.lease_id.as_deref().unwrap(), 119, 100)
         .unwrap();
-    assert_job_backlog(&mut store, 120, 4_995, Some(100));
+    assert_job_backlog(&mut store, 120, 4_995, 0, Some(100));
     store
         .release_lease(&claimed.id, claimed.lease_id.as_deref().unwrap())
         .unwrap();
     store.cancel(&claimed.id).unwrap();
-    assert_job_backlog(&mut store, 120, 4_995, Some(100));
+    assert_job_backlog(&mut store, 120, 4_995, 0, Some(100));
     // Retry rescheduling updates the diagnostic entry in the same transaction.
     let mut retry = store.get(&jobs[6].id).unwrap().unwrap();
     retry.state = "failed".into();
     retry.next_attempt_at = 300;
     store.update(retry.clone()).unwrap();
-    assert_job_backlog(&mut store, 120, 4_994, Some(100));
+    assert_job_backlog(&mut store, 120, 4_994, 0, Some(100));
     retry.next_attempt_at = 0;
     store.update(retry).unwrap();
-    assert_job_backlog(&mut store, u64::MAX, 4_996, Some(100));
+    assert_job_backlog(&mut store, u64::MAX, 4_996, 0, Some(100));
     // Status reads the derived index, even if a primary payload is damaged.
     let record = Store::record_key(&jobs[7].id).unwrap();
     assert!(crate::inventory::damage_record(&directory.0.join("jobs.idx"), &record) > 0);
     drop(store);
     let mut store = Store::open_read_only(&directory.0).unwrap();
     let before = flushes();
-    assert_job_backlog(&mut store, 120, 4_994, Some(100));
+    assert_job_backlog(&mut store, 120, 4_994, 0, Some(100));
     assert_eq!(flushes(), before);
 }
 
@@ -3104,11 +3115,15 @@ fn job_backlog_matches_wake_times_after_promotion_and_clock_rollback() {
     store
         .claim_filtered(u64::MAX - 1, 1, |_| Ok(false))
         .unwrap();
+    // The job due at once keeps the oldest unknown, never aged from zero.
     for (at, count) in [(0, 1), (99, 1), (100, 2), (101, 3), (u64::MAX, 4)] {
-        assert_job_backlog(&mut store, at, count, Some(0));
+        assert_job_backlog(&mut store, at, count, 1, None);
     }
     store.cancel(&format!("{:032x}", 1)).unwrap();
-    assert_job_backlog(&mut store, 99, 0, None);
+    assert_job_backlog(&mut store, 99, 0, 0, None);
+    for (at, count) in [(100, 1), (101, 2), (u64::MAX, 3)] {
+        assert_job_backlog(&mut store, at, count, 0, Some(100));
+    }
 }
 
 #[test]
