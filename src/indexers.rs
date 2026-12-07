@@ -79,6 +79,10 @@ pub struct CrossSeedDiscovery {
     pub search: bool,
     /// Repeat that search after this delay; `None` searches once per transfer.
     pub search_interval_secs: Option<u64>,
+    /// The longest search, in characters, the source accepts: a longer one
+    /// is cut between two words to its leading words. `None` sends every
+    /// search whole.
+    pub max_query_chars: Option<usize>,
 }
 impl Default for CrossSeedDiscovery {
     fn default() -> Self {
@@ -88,6 +92,7 @@ impl Default for CrossSeedDiscovery {
             interval_secs: 3_600,
             search: false,
             search_interval_secs: None,
+            max_query_chars: None,
         }
     }
 }
@@ -261,6 +266,7 @@ fn cross_seed(v: &Value) -> Result<CrossSeedDiscovery> {
             "interval_secs",
             "search",
             "search_interval_secs",
+            "max_query_chars",
         ],
     )?;
     let kind = v.get("kind").and_then(Value::as_str).unwrap_or("json");
@@ -278,6 +284,10 @@ fn cross_seed(v: &Value) -> Result<CrossSeedDiscovery> {
             None | Some(Value::Null) => None,
             Some(_) => Some(integer(section, "search_interval_secs", 0, 31_536_000)?),
         },
+        max_query_chars: match section.get("max_query_chars") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(integer(section, "max_query_chars", 0, 1_000)? as usize),
+        },
     };
     if discovery.interval_secs < 60
         || discovery
@@ -285,6 +295,11 @@ fn cross_seed(v: &Value) -> Result<CrossSeedDiscovery> {
             .is_some_and(|secs| secs < 3_600)
     {
         return Err("Indexer: cross_seed interval_secs must be 60 to 86400 and search_interval_secs null or 3600 to 31536000".into());
+    }
+    if discovery.max_query_chars.is_some_and(|chars| chars < 10) {
+        return Err(
+            "Indexer: cross_seed max_query_chars must be null or 10 to 1000".into(),
+        );
     }
     if discovery.enabled
         && (!matches!(kind, "rss" | "torznab" | "json")

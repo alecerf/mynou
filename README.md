@@ -422,6 +422,16 @@ piece is verified before it is seeded. While the tracker of a new transfer
 answers with an error, as a private tracker does until it lists a new upload,
 Mynou asks it again every 7 seconds for 10 minutes, then every 30 seconds.
 
+Some sources refuse a search past a certain length, which the log shows as
+`Cross-seed search refused (<indexer>, response_rejected): name query "…", 104
+characters`. Set `max_query_chars` in that indexer's `cross_seed` section,
+from 10 to 1000, for instance `"cross_seed": {"enabled": true,
+"max_query_chars": 100}`: a longer search is cut between two words and keeps
+its first words, title and numbering first. It only finds more releases,
+which are still compared by title, numbering, size and files. Null, the
+default, sends every search whole. A search a source refused is not sent to
+it again for a day, whichever transfer would send it.
+
 Such a cross-seed reads its source's files and goes with it. Set
 `downloads.cross_seed_folder` to a folder of the download folder to make each
 new cross-seed a torrent of its own instead: Mynou hard-links the source's
