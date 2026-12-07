@@ -238,7 +238,7 @@ function paintTransfers() {
   const states = STATE_WORDS.filter(([key]) => Number(counts[key]));
   const problems = [
     { name: 'Tracker errors', n: table.tracker_errors, tone: 'bad', href: '#transfers/tracker=!error', note: 'A tracker refuses or does not answer: the transfers it serves may be unregistered.' },
-    { name: 'Failed', n: counts.errored, tone: 'bad', href: '#transfers/state=errored', note: 'Transfers that stopped on an error.' },
+    { name: 'Failed', n: counts.errored, tone: 'bad', href: '#transfers/state=errored', note: 'Transfers in error, those a tracker refuses included.' },
     { name: 'Stalled', n: table.stalled, tone: 'warn', href: '#transfers/state=downloading', note: 'Downloading, but receiving nothing for now.' },
   ];
   const speeds = [Math.round((Number(table.down_bps) || 0) / 1024), Math.round((Number(table.up_bps) || 0) / 1024)];
