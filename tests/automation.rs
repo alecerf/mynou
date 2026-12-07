@@ -395,6 +395,11 @@ impl DelayedMetadata {
     fn release(&mut self) {
         self.release.take().unwrap().send(()).unwrap();
     }
+
+    /// Closes the connection without an answer: the fetch fails.
+    fn hang_up(&mut self) {
+        drop(self.release.take().unwrap());
+    }
 }
 
 impl Drop for DelayedMetadata {
@@ -518,4 +523,60 @@ fn cancellation_during_metadata_fetch_pauses_native_transfer_and_survives_restar
             .and_then(Value::as_u64),
         Some(0)
     );
+}
+
+#[test]
+fn a_stop_during_a_step_spends_no_attempt_and_a_real_failure_counts() {
+    fn saved(engine: &Engine, id: &str) -> mynou::store::Job {
+        lock(&engine.store).unwrap().get(id).unwrap().unwrap()
+    }
+    let mut metadata = DelayedMetadata::open(Vec::new());
+    let directory = Directory::new();
+    let mut config = local_config(&directory.0);
+    config.downloads_enabled = true;
+    let server = Server::open(config.clone());
+    let request = Request {
+        kind: "movie".into(),
+        title: "Stopped Metadata".into(),
+        year: 2026,
+        season: 0,
+        episode: 0,
+        source_path: None,
+        source_url: Some(metadata.url.clone()),
+        runtime_minutes: None,
+        source_numbering: None,
+        original_language: None,
+        tmdb_id: None,
+    };
+    let id = submit(&server, &request);
+    let engine = server.engine.clone();
+    let tick = thread::spawn(move || engine.tick());
+    metadata
+        .requested
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the fixture must block the HTTP metadata fetch");
+    // Mynou stops while the step waits for the metadata, whose fetch then
+    // fails: the stop's doing, not the request's.
+    server.engine.stopped.store(true, Ordering::Release);
+    metadata.hang_up();
+    assert!(!tick.join().unwrap().unwrap());
+    let job = saved(&server.engine, &id);
+    assert_eq!((job.state.as_str(), job.attempts), ("processing", 0));
+    assert_eq!(job.last_error, None);
+    assert_eq!(job.acquisition_url, Some(metadata.url.clone()));
+    assert!(job.lease_id.is_none());
+    assert!(job.next_attempt_at <= store::now());
+    // Once Mynou is stopping, no step starts.
+    assert!(!server.engine.tick().unwrap());
+    assert_eq!(saved(&server.engine, &id), job);
+    drop(server);
+    // The next start runs it at once. Its source is gone: the fetch is
+    // refused, a real failure, which counts.
+    drop(metadata);
+    let restarted = Server::open(config);
+    assert!(restarted.engine.tick().unwrap());
+    let failed = saved(&restarted.engine, &id);
+    assert_eq!((failed.state.as_str(), failed.attempts), ("failed", 1));
+    assert!(failed.last_error.is_some());
+    assert!(failed.next_attempt_at > 0, "retried later: {failed:?}");
 }
