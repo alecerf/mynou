@@ -91,7 +91,7 @@ const TRACKER = {
 };
 const STATES = [
   ['all', 'All statuses'], ['downloading', 'Downloading'], ['seeding', 'Seeding'], ['paused', 'Paused'], ['checking', 'Checking'],
-  ['queued', 'Queued'], ['errored', 'Errored'], ['finished', 'Finished'], ['seed_only', 'Seed only'],
+  ['queued', 'Queued'], ['errored', 'Errored'], ['finished', 'Finished'], ['seed_only', 'Seed only'], ['cross_seeded', 'Cross-seeded'],
 ];
 const CATEGORIES = [['', 'All categories'], ['movie', 'Films'], ['series', 'Series'], ['other', 'Other']];
 const CATEGORY = { movie: 'Film', series: 'Series' };
@@ -109,6 +109,13 @@ const shortDate = (() => {
 const speed = (bps) => (Number(bps) ? `${formatBytes(bps)}/s` : '');
 const nameOf = (row) => row.name || row.title || `Transfer ${row.id.slice(0, 8)}`;
 const count = (here, swarm) => (swarm === null || swarm === undefined ? String(here) : `${here} (${swarm})`);
+/** A status in words and its tone, with what explains it. A tracker that
+ *  answers with an error makes it an error, as the service counts it. */
+function statusOf(row) {
+  if (row.tracker_status === 'error') return ['Error', 'bad', row.tracker_message || 'The tracker answers with an error'];
+  const [text, tone] = STATUS[row.status] ?? [row.status, 'muted'];
+  return [text, tone, row.message];
+}
 
 // ----------------------------------------------------------- columns --
 // Each column: its width in pixels, how it sorts (a number or a text, null
@@ -155,6 +162,7 @@ const rows = new Map();           // id -> row, as the service sent it
 const state = {
   totals: null, error: '', loaded: false, version: 0, watching: false,
   query: '', list: [], listed: '', param: undefined, reveal: '', queued: false,
+  groups: new Map(), grouped: -1,
 };
 const sel = { ids: new Set(), anchor: '', active: '' };
 const metrics = { row: 34, head: 34 };
@@ -165,8 +173,15 @@ const phone = () => matchMedia('(max-width: 40rem)').matches;
 const shown = () => prefs.columns.map((key) => BY_KEY.get(key));
 
 // ------------------------------------------------------------ filter --
+/** Whether a row is in a status group, or one of the two filters over them. */
+function inState(row, key) {
+  if (key === 'seed_only') return row.seed_only;
+  if (key === 'cross_seeded') return row.shared_count > 0;
+  return row.state === key;
+}
+
 function keeps(row, query) {
-  if (prefs.state !== 'all' && (prefs.state === 'seed_only' ? !row.seed_only : row.state !== prefs.state)) return false;
+  if (prefs.state !== 'all' && !inState(row, prefs.state)) return false;
   if (prefs.category && (row.category ?? 'other') !== prefs.category) return false;
   if (prefs.tracker === '!error' && row.tracker_status !== 'error') return false;
   if (prefs.tracker === '!warning' && row.tracker_status !== 'warning') return false;
@@ -211,6 +226,29 @@ function targets() {
   return ids.length ? ids : sel.active && state.index.has(sel.active) ? [sel.active] : [];
 }
 
+/** The rows of each group of transfers that seed the same data, by its key. */
+function groups() {
+  if (state.grouped !== state.version) {
+    state.grouped = state.version;
+    state.groups = new Map();
+    for (const row of rows.values()) {
+      if (!row.shared_group) continue;
+      if (!state.groups.has(row.shared_group)) state.groups.set(row.shared_group, []);
+      state.groups.get(row.shared_group).push(row);
+    }
+  }
+  return state.groups;
+}
+
+/** Which trackers seed the same data as a row, and since when. */
+function sharedTip(row) {
+  const age = (member) => Number(member.added_at) || Infinity;
+  const members = [...(groups().get(row.shared_group) ?? [])].sort((a, b) => age(a) - age(b) || (a.id < b.id ? -1 : 1));
+  const lines = members.map((member) => [member.tracker ?? 'No tracker', member.added_at ? `since ${shortDate(member.added_at)}` : '',
+    member.id === row.id ? '(this one)' : ''].filter(Boolean).join(' '));
+  return `Seeded by ${row.shared_count + 1} transfers that share the same data:\n${lines.join('\n')}`;
+}
+
 // -------------------------------------------------------------- rail --
 function counts() {
   const states = Object.fromEntries(STATES.map(([key]) => [key, 0]));
@@ -223,6 +261,7 @@ function counts() {
     states.all++;
     states[row.state] = (states[row.state] ?? 0) + 1;
     if (row.seed_only) states.seed_only++;
+    if (row.shared_count > 0) states.cross_seeded++;
     categories['']++;
     categories[row.category ?? 'other']++;
     if (row.tracker) trackers.set(row.tracker, (trackers.get(row.tracker) ?? 0) + 1); else none++;
@@ -323,6 +362,8 @@ function createCell(column) {
   if (column.kind === 'progress') cell.append(h('span', { class: 'tx-bar' }, h('span')), h('span', { class: 'tx-pct' }));
   else if (column.kind) cell.append(h('span', { class: 'tx-dot' }), h('span', { class: 'tx-text' }));
   else cell.append(h('span', { class: 'tx-text' }));
+  // The name tells when other transfers seed the same data: ×3 for three.
+  if (column.key === 'name') cell.append(h('span', { class: 'badge tx-shared', dataset: { tone: 'accent' }, hidden: true }));
   return cell;
 }
 
@@ -338,19 +379,25 @@ function paintCell(cell, column, row) {
     return;
   }
   if (column.kind) {
-    const [text, tone] = column.kind === 'status' ? STATUS[row.status] ?? [row.status, 'muted'] : TRACKER[row.tracker_status] ?? [row.tracker_status, 'muted'];
+    const [text, tone, tip] = column.kind === 'status' ? statusOf(row) : [...(TRACKER[row.tracker_status] ?? [row.tracker_status, 'muted']), row.tracker_message];
     const label = column.kind === 'status' && row.seed_only && row.state === 'seeding' ? `${text} · seed only` : text;
     setText(cell.lastChild, label);
     if (cell.dataset.tone !== tone) cell.dataset.tone = tone;
-    const tip = column.kind === 'status' ? row.message : row.tracker_message;
     const title = tip ? `${label}: ${tip}` : label;
     if (cell.title !== title) cell.title = title;
     return;
   }
   const text = column.text(row);
-  setText(cell.lastChild, text);
+  setText(cell.firstChild, text);
   const title = column.key === 'name' && row.title ? `${text}\n${row.title}` : column.key === 'name' || column.key === 'folder' || column.key === 'tracker' ? text : '';
   if (cell.title !== title) cell.title = title;
+  if (column.key !== 'name') return;
+  const badge = cell.lastChild;
+  badge.hidden = !(row.shared_count > 0);
+  if (badge.hidden) return;
+  setText(badge, `×${row.shared_count + 1}`);
+  const tip = sharedTip(row);
+  if (badge.title !== tip) badge.title = tip;
 }
 
 function createRow() {
@@ -376,11 +423,11 @@ function paintRow(el, { row, index }) {
   for (const [at, column] of columns.entries()) paintCell(el.children[at + 1], column, row);
   // A phone shows a card: the name, then one line of what matters.
   const card = el.lastChild;
-  const [status, tone] = STATUS[row.status] ?? [row.status, 'muted'];
+  const [status, tone] = statusOf(row);
   card.dataset.tone = tone;
   setText(card.lastChild, [status, `${Math.floor((Number(row.progress) || 0) * 100)}%`, formatBytes(row.size_bytes),
     row.down_bps && `↓ ${speed(row.down_bps)}`, row.up_bps && `↑ ${speed(row.up_bps)}`,
-    row.tracker_status === 'error' && 'tracker error'].filter(Boolean).join(' · '));
+    row.tracker_status === 'error' && 'tracker error', row.shared_count > 0 && `cross-seeded ×${row.shared_count + 1}`].filter(Boolean).join(' · '));
 }
 
 function measure() {
@@ -436,7 +483,6 @@ function paintToolbar(list) {
     if (button.getAttribute('aria-busy')) continue;
     button.disabled = !chosen.length;
   }
-  $('#tx-details').setAttribute('aria-pressed', String(prefs.pane));
 }
 
 function paintStatus() {
@@ -832,16 +878,15 @@ views.transfers = {
       if (event.target.closest('.tx-check')) { toggle(id); sel.active = id; }
       else if (event.shiftKey && sel.anchor) { selectRange(sel.anchor, id, event.metaKey || event.ctrlKey); sel.active = id; }
       else if (event.metaKey || event.ctrlKey) { toggle(id); sel.active = id; }
-      else if (phone()) { openDetails(id); return; }
-      else { activate(id, { scroll: false }); }
+      else {
+        // A click shows the transfer's details, as the only one selected.
+        activate(id, { scroll: false });
+        openDetails(id, false);
+        if (phone()) return;
+      }
       if (prefs.pane && paneId() !== sel.active) { showInPane(sel.active, rows.get(sel.active)); replaceAddress(`#transfers/${encodeURIComponent(sel.active)}`); }
       table.focus({ preventScroll: true });
       schedule();
-    });
-    // A double click, as on a desktop, opens the details.
-    list.addEventListener('dblclick', (event) => {
-      const el = event.target.closest('.tx-row');
-      if (el && !event.target.closest('.tx-check')) openDetails(el.dataset.key);
     });
     // Shift-click selects a range, not the text under the pointer.
     list.addEventListener('mousedown', (event) => { if (event.shiftKey) event.preventDefault(); });
@@ -864,7 +909,6 @@ views.transfers = {
       schedule();
     });
     for (const button of document.querySelectorAll('[data-bulk]')) button.addEventListener('click', () => bulk(button.dataset.bulk, button));
-    $('#tx-details').addEventListener('click', toggleDetails);
     $('#tx-columns').addEventListener('click', openColumns);
     $('#tx-keys').addEventListener('click', openShortcuts);
     const split = $('#tx-split');

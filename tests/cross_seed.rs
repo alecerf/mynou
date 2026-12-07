@@ -366,6 +366,118 @@ fn tracker_shutdown_interrupts_a_pending_header() {
 }
 
 #[test]
+fn a_cross_seed_and_its_source_are_shown_together_with_their_roles() {
+    let scratch = scratch();
+    let bytes = fixture_bytes(BLOCK * 2 + 9);
+    let source = Torrent::single(&scratch.0, "source.bin", bytes.clone());
+    let target = Torrent::single(&scratch.0, "target.bin", bytes);
+    let other = Torrent::single(&scratch.0, "other.bin", fixture_bytes(BLOCK + 3));
+    let mut settings = configuration();
+    let Value::Object(downloads) = settings.get_mut("downloads").unwrap() else {
+        panic!("downloads must be an object");
+    };
+    downloads.insert("seed".into(), true.into());
+    let cfg = config::from_json(&settings, &scratch.0).unwrap();
+    fs::create_dir_all(&cfg.downloads.state_dir).unwrap();
+    for torrent in [&source, &other] {
+        for (path, bytes) in &torrent.files {
+            let destination = cfg.downloads.data_dir.join(&torrent.id).join(path);
+            fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            fs::write(destination, bytes).unwrap();
+        }
+        let state = cfg
+            .downloads
+            .state_dir
+            .join(format!("{}.torrent", torrent.id));
+        fs::write(state, fs::read(&torrent.path).unwrap()).unwrap();
+        mynou::torrent::index_handmade_transfer(&cfg.downloads, &torrent.id).unwrap();
+    }
+    let engine = Engine::open(cfg).unwrap();
+    for torrent in [&source, &other] {
+        wait(|| engine.transfer(&torrent.id).unwrap().get("ready") == Some(&Value::Bool(true)));
+    }
+    let api = Api::bind(engine.clone()).unwrap();
+    let origin = format!("http://{}", api.address().unwrap());
+    let _server = ApiGuard {
+        engine: engine.clone(),
+        worker: Some(thread::spawn(move || api.run())),
+    };
+    let http = HttpClient::new()
+        .without_proxy()
+        .with_timeout(Duration::from_secs(5));
+    let headers = vec![
+        ("Authorization".into(), format!("Bearer {TOKEN}")),
+        ("Content-Type".into(), "application/json".into()),
+    ];
+    let get = |route: &str| {
+        let url = format!("{origin}{route}");
+        let response = http.request("GET", &url, &headers, b"").unwrap();
+        let body = std::str::from_utf8(&response.body).unwrap();
+        assert_eq!(response.status, 200, "{route}: {body}");
+        json::parse(body).unwrap()
+    };
+    let mut body = Value::object();
+    body.insert(
+        "metadata_hex",
+        fs::read(&target.path)
+            .unwrap()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+    );
+    let route = format!("{origin}/api/transfers/{}/cross-seed", source.id);
+    let body = json::stringify(&body);
+    let output = http
+        .request("POST", &route, &headers, body.as_bytes())
+        .unwrap();
+    assert_eq!(
+        output.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&output.body)
+    );
+    wait(|| engine.transfer(&target.id).unwrap().get("ready") == Some(&Value::Bool(true)));
+
+    let rows = get("/api/transfers/rows");
+    let row = |id: &str| {
+        rows.get("rows")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .find(|row| row.get("id").and_then(Value::as_str) == Some(id))
+            .unwrap()
+            .clone()
+    };
+    let count = |row: &Value| row.get("shared_count").and_then(Value::as_u64);
+    let group = |row: &Value| row.get("shared_group").cloned();
+    assert_eq!(count(&row(&source.id)), Some(1));
+    assert_eq!(count(&row(&target.id)), Some(1));
+    assert_eq!(group(&row(&source.id)), group(&row(&target.id)));
+    assert_eq!(count(&row(&other.id)), Some(0));
+    assert_eq!(group(&row(&other.id)), Some(Value::Null));
+
+    let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+    for (one, its_role, another, other_role) in [
+        (&source, "original", &target, "cross_seed"),
+        (&target, "cross_seed", &source, "original"),
+    ] {
+        let detail = get(&format!("/api/transfers/{}", one.id));
+        assert_eq!(text(&detail, "shared_role").as_deref(), Some(its_role));
+        let shared = detail.get("shared_with").and_then(Value::as_array).unwrap();
+        assert_eq!(shared.len(), 1);
+        assert_eq!(text(&shared[0], "id"), Some(another.id.clone()));
+        assert_eq!(text(&shared[0], "role").as_deref(), Some(other_role));
+        assert_eq!(shared[0].get("tracker_host"), Some(&Value::Null));
+        let name = another.files[0].0.to_str().map(str::to_owned);
+        assert_eq!(text(&shared[0], "name"), name);
+    }
+    let detail = get(&format!("/api/transfers/{}", other.id));
+    assert_eq!(detail.get("shared_role"), Some(&Value::Null));
+    let shared = detail.get("shared_with").and_then(Value::as_array).unwrap();
+    assert!(shared.is_empty());
+}
+
+#[test]
 fn mapped_cross_file_padding_reuse_uploads_and_survives_restart_without_media_writes() {
     let scratch = scratch();
     let first = fixture_bytes(11_000);

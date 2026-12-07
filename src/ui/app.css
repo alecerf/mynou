@@ -1638,6 +1638,13 @@
   .tx-peers h3:not(:first-child) { margin-top: 1.25rem; }
   .tx-copy { min-height: 0; padding: 0; border: 0; font: inherit; white-space: normal; text-align: start; overflow-wrap: anywhere; text-decoration: underline dotted var(--line-strong); text-underline-offset: 3px; }
   .tx-copy:hover { background: none; text-decoration-color: currentColor; }
+  /* Other transfers that seed the same data: a count by the name, a list in the details. */
+  .tx-shared { flex: none; padding-inline: 0.4rem; font-variant-numeric: tabular-nums; cursor: help; }
+  .tx-shared-with { margin-top: 1.25rem; }
+  .tx-shared-with h3 { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.4rem; font-size: 0.875rem; }
+  .tx-shared-with h3 small { font-size: 0.75rem; font-weight: 400; color: var(--subtle); }
+  .tx-shared-with a { text-decoration: underline dotted var(--line-strong); text-underline-offset: 3px; }
+  .tx-shared-with a:hover { text-decoration-color: currentColor; }
 
   /* The foot: the speeds, the counts, the disk and the VPN. */
   .tx-status {

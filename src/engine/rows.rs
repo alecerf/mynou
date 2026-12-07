@@ -86,6 +86,20 @@ impl Engine {
         Ok(rows::respond(table, query, free))
     }
 
+    /// A transfer's details with the transfers that seed the same data:
+    /// `shared_with` lists the others and `shared_role` says what this one
+    /// is among them. Both are null when the table could not be read in
+    /// time, so the details never wait on it longer than on their own locks.
+    pub(crate) fn with_shares(&self, mut value: Value, id: &str, deadline: Instant) -> Value {
+        let shares = self
+            .native_client()
+            .and_then(|client| client.shares(id, deadline));
+        let (role, others) = shares.unwrap_or((Value::Null, Value::Null));
+        value.insert("shared_role", role);
+        value.insert("shared_with", others);
+        value
+    }
+
     /// Labels each row. Requests are read only for transfers not labelled
     /// lately, never waiting for a store that a long operation holds: a row
     /// stays unlabelled until a later reply. A cross-seed reuses the files
