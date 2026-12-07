@@ -9,3 +9,7 @@ A transfer whose trackers answer with an error, and none without, now shows **Er
 ## Changed: A click on a transfer opens its details
 
 A click on a row of **Transfers** now opens the transfer's details, as Enter does, and the details button is gone. The checkboxes, Shift and ⌘/Ctrl still select several transfers, and `I` still shows or hides the details.
+
+## Fixed: A cancelled private torrent that already downloaded data finishes and seeds
+
+Cancelling every request of a torrent paused it for good, and the sweep of cancelled requests paused it again after a resume by hand. A private torrent that had already downloaded data then never announced or seeded again, which private trackers count against the account. Such a torrent now finishes its selected files and seeds under the seeding policy and limits, without adding anything to the library; a torrent paused that way by an earlier version resumes on its own. A torrent that downloaded nothing yet, a public torrent and a cross-seed still pause, and a torrent paused by hand stays paused. `GET /api/transfers` and `GET /api/transfers/{id}` give `owes_seeding`, whether a torrent keeps going once no request owns it, and `kept_seeding`, true while it does so after its requests were cancelled; its message and the transfer list then say "Kept seeding: its requests were cancelled".
