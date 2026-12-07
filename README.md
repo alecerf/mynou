@@ -107,9 +107,14 @@ then it is **not yet available**.
   and never write outside your library folders. A file far shorter or longer
   than the title is refused before anything is written. An upgrade deletes the
   file it replaces only once the new one is in place (and in Plex), and
-  cancelling a request never deletes anything. Mynou keeps free space on its
-  disks, 100 MB by default as in Radarr and Sonarr: below it, downloads pause
-  and imports wait instead of failing.
+  cancelling a request never deletes anything. Its torrent pauses once no
+  other request needs it, unless it is a private torrent that already
+  downloaded data: that one finishes its files and seeds under your seeding
+  limits, as a private tracker expects, shows "Kept seeding: its requests were
+  cancelled", and adds nothing to the library. A torrent you paused yourself
+  stays paused. Mynou keeps free space on its disks, 100 MB by default as in
+  Radarr and Sonarr: below it, downloads pause and imports wait instead of
+  failing.
 
 You bring the services: Plex, a TMDB account for series, and the indexers you
 want Mynou to search.

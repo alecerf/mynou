@@ -1,6 +1,7 @@
 //! The transfer table, with what the requests a transfer serves say of it:
-//! the title it was downloaded for, and whether that is a film or a series.
-use super::{Engine, lock, try_lock};
+//! the title it was downloaded for, whether that is a film or a series, and
+//! whether they were all cancelled while it goes on for its swarm.
+use super::{Engine, KEPT_SEEDING, lock, orphaned, try_lock};
 use crate::{
     Result, disk,
     json::Value,
@@ -28,6 +29,8 @@ pub(crate) struct Labels {
 struct Label {
     title: Option<String>,
     category: Option<&'static str>,
+    /// Every request that named the transfer was cancelled.
+    orphaned: bool,
     at: Instant,
 }
 
@@ -38,6 +41,7 @@ impl Label {
             return Self {
                 title: None,
                 category: None,
+                orphaned: false,
                 at,
             };
         };
@@ -61,6 +65,7 @@ impl Label {
         Self {
             title: (!request.title.trim().is_empty()).then_some(title),
             category: Some(category),
+            orphaned: false,
             at,
         }
     }
@@ -114,13 +119,24 @@ impl Engine {
                     .filter(|job| job.download_id.as_deref() == Some(id.as_str()))
                     .map(|job| &job.request)
                     .collect();
-                labels.by_id.insert(id, Label::of(&requests, now));
+                let mut label = Label::of(&requests, now);
+                label.orphaned = orphaned(&mut store, &id).unwrap_or(false);
+                labels.by_id.insert(id, label);
             }
         }
         let listed: BTreeSet<&str> = rows.iter().map(|row| row.id.as_str()).collect();
         labels.by_id.retain(|id, _| listed.contains(id.as_str()));
         for row in rows.iter_mut() {
             let own = labels.by_id.get(&row.id);
+            // A transfer whose requests were all cancelled runs only when it
+            // owes its private swarm: the row says why it still does.
+            if own.is_some_and(|label| label.orphaned)
+                && row.owes_seeding
+                && !row.paused
+                && !matches!(row.status, "failed" | "seed_limited")
+            {
+                row.message = KEPT_SEEDING.into();
+            }
             let label = match (own, &row.source_id) {
                 (Some(label), _) if label.title.is_some() => Some(label),
                 (_, Some(source)) => labels.by_id.get(source).or(own),
