@@ -659,6 +659,20 @@ impl Server {
     }
 }
 
+impl Server {
+    fn get(&self, route: &str) -> Value {
+        let url = format!("{}{route}", self.origin);
+        let response = HttpClient::new()
+            .without_proxy()
+            .with_timeout(Duration::from_secs(5))
+            .request("GET", &url, &[], b"")
+            .unwrap();
+        let body = std::str::from_utf8(&response.body).unwrap();
+        assert_eq!(response.status, 200, "{route}: {body}");
+        json::parse(body).unwrap()
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         self.engine.stopped.store(true, Ordering::Release);
@@ -739,4 +753,126 @@ fn the_api_adds_torrents_paused_and_resumes_them_in_bulk_while_downloads_are_off
         let transfer = server.engine.transfer(&fixture.id).unwrap();
         flag(&transfer, "ready") == Some(true)
     });
+}
+
+/// The row of transfer `id` in a reply of `GET /api/transfers/rows`.
+fn row<'a>(rows: &'a Value, id: &str) -> &'a Value {
+    rows.get("rows")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .find(|row| text(row, "id") == Some(id))
+        .unwrap()
+}
+
+fn shared_count(row: &Value) -> Option<u64> {
+    row.get("shared_count").and_then(Value::as_u64)
+}
+
+#[test]
+fn transfers_over_the_same_files_or_hard_links_of_them_are_shown_together() {
+    let scratch = Scratch::new();
+    let server = Server::open(&scratch.0.join("engine"));
+    let data = server.engine.config.downloads.data_dir.clone();
+    let files = [
+        ("data.bin", content(BLOCK * 3, 21)),
+        ("notes.txt", content(100, 22)),
+    ];
+    // One release on two trackers: two torrents, each its own info hash,
+    // over the same files. Added paused, neither contacts its tracker.
+    let announce = |host: &str| format!("https://{host}/0123456789abcdef/announce");
+    let one = Fixture::new("Shared", &files, Some(&announce("tracker-one.example")));
+    let two = Fixture::with_pieces(
+        "Shared",
+        &files,
+        Some(&announce("tracker-two.example")),
+        BLOCK * 2,
+    );
+    one.place(&data.join("seeds"));
+    // Two more torrents of one release: the second over hard links of the
+    // first one's files, in another folder.
+    let linked = [("video.bin", content(BLOCK * 2, 23))];
+    let first = Fixture::new("Linked", &linked, Some(&announce("tracker-one.example")));
+    let second = Fixture::with_pieces(
+        "Linked",
+        &linked,
+        Some(&announce("tracker-three.example")),
+        BLOCK * 2,
+    );
+    first.place(&data.join("first"));
+    fs::create_dir_all(data.join("second").join("Linked")).unwrap();
+    fs::hard_link(
+        data.join("first").join("Linked").join("video.bin"),
+        data.join("second").join("Linked").join("video.bin"),
+    )
+    .unwrap();
+    let alone = Fixture::new(
+        "Alone",
+        &[("alone.bin", content(BLOCK, 24))],
+        Some(&announce("tracker-one.example")),
+    );
+    alone.place(&data.join("alone"));
+    for (fixture, folder) in [
+        (&one, "seeds"),
+        (&two, "seeds"),
+        (&first, "first"),
+        (&second, "second"),
+        (&alone, "alone"),
+    ] {
+        let mut body = Value::object();
+        body.insert("torrent", base64(&fixture.metadata));
+        body.insert("folder", folder);
+        body.insert("paused", true);
+        let (status, added) = server.call("POST", "/api/transfers", &body);
+        assert_eq!(status, 200, "{}", json::stringify(&added));
+    }
+    for fixture in [&one, &two, &first, &second, &alone] {
+        wait(|| {
+            let transfer = server.engine.transfer(&fixture.id).unwrap();
+            text(&transfer, "message") == Some("Files checked and complete; paused")
+        });
+    }
+
+    let rows = server.get("/api/transfers/rows");
+    let group = |id: &str| text(row(&rows, id), "shared_group").map(str::to_owned);
+    for fixture in [&one, &two, &first, &second] {
+        assert_eq!(shared_count(row(&rows, &fixture.id)), Some(1));
+    }
+    assert_eq!(group(&one.id), group(&two.id));
+    assert_eq!(group(&first.id), group(&second.id));
+    assert!(group(&one.id).is_some() && group(&first.id).is_some());
+    assert_ne!(group(&one.id), group(&first.id));
+    assert_eq!(shared_count(row(&rows, &alone.id)), Some(0));
+    assert_eq!(
+        row(&rows, &alone.id).get("shared_group"),
+        Some(&Value::Null)
+    );
+    let counts = rows.get("counts").unwrap();
+    assert_eq!(counts.get("cross_seeded").and_then(Value::as_u64), Some(4));
+    let shared = server.get("/api/transfers/rows?state=cross_seeded");
+    assert_eq!(shared.get("matched").and_then(Value::as_u64), Some(4));
+
+    let detail = server.get(&format!("/api/transfers/{}", one.id));
+    // Nothing tells which of two torrents added over files came first.
+    assert_eq!(detail.get("shared_role"), Some(&Value::Null));
+    let others = detail.get("shared_with").and_then(Value::as_array).unwrap();
+    assert_eq!(others.len(), 1);
+    let other = &others[0];
+    assert_eq!(text(other, "id"), Some(two.id.as_str()));
+    // The host only: the announce path may carry a passkey.
+    assert_eq!(text(other, "tracker_host"), Some("tracker-two.example"));
+    assert_eq!(text(other, "name"), Some("Shared"));
+    assert!(other.get("added_at").and_then(Value::as_u64).unwrap() > 0);
+    assert_eq!(other.get("role"), Some(&Value::Null));
+    assert!(!json::stringify(&detail).contains("0123456789abcdef"));
+    let detail = server.get(&format!("/api/transfers/{}", second.id));
+    let others = detail.get("shared_with").and_then(Value::as_array).unwrap();
+    assert_eq!(text(&others[0], "id"), Some(first.id.as_str()));
+    assert_eq!(
+        text(&others[0], "tracker_host"),
+        Some("tracker-one.example")
+    );
+    let detail = server.get(&format!("/api/transfers/{}", alone.id));
+    let others = detail.get("shared_with").and_then(Value::as_array).unwrap();
+    assert!(others.is_empty());
 }
