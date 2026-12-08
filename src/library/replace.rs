@@ -341,6 +341,7 @@ impl Engine {
     /// be the current version of its film or episode; another must be a
     /// video file in a folder inside the library folder of its kind.
     fn targets(&self, item: &Item) -> Result<(Vec<Target>, Vec<Value>)> {
+        let config = self.config();
         let (title, single, path, release_title) = match item {
             Item::Job(id) => {
                 let job = {
@@ -385,12 +386,12 @@ impl Engine {
             } => (title, *single, path, release_title),
         };
         let index = self.library_index(Some(title))?;
-        let mut listed = files::title_files(&self.config, &index, title);
+        let mut listed = files::title_files(&config, &index, title);
         let movie = title.kind == "movie";
         let root = if movie {
-            &self.config.movies_root
+            &config.movies_root
         } else {
-            &self.config.series_root
+            &config.series_root
         };
         if let Some(path) = path {
             let path = PathBuf::from(path);
@@ -529,7 +530,7 @@ impl Engine {
             if self.read_only {
                 return Err("Replacements: read-only preview".into());
             }
-            if !self.config.downloads_enabled {
+            if !self.config().downloads_enabled {
                 return Err("Replacements wait while downloads are off: turn them on first".into());
             }
         }
@@ -738,7 +739,7 @@ impl Engine {
             }
             return Ok(true);
         }
-        if !self.config.downloads_enabled || self.network_waiting() {
+        if !self.config().downloads_enabled || self.network_waiting() {
             return Ok(false);
         }
         let batch = {
@@ -752,7 +753,7 @@ impl Engine {
             let pack = first.target.grouped
                 && !first.pack_tried
                 && first.target.request.kind == "episode"
-                && self.config.series_packs_enabled;
+                && self.config().series_packs_enabled;
             let mut batch = Vec::new();
             for entry in list.entries.iter_mut() {
                 let joins = entry.status == TO_SEARCH

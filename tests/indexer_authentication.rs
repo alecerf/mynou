@@ -865,7 +865,7 @@ fn protected_source_health_api_exposes_only_safe_aliases() {
     let p = Provider::open();
     let c = cfg(&d, &p, "form");
     let server = Server::open(c);
-    integrations::search(&server.engine.config, &movie()).unwrap();
+    integrations::search(&server.engine.config(), &movie()).unwrap();
     let reply = server.call(
         "GET",
         "/api/indexers",
@@ -905,7 +905,7 @@ fn protected_source_controls_bind_bearer_and_one_use_reviews() {
     let apply = format!(r#"{{"action":"pause","apply":true,"plan_id":"{plan}"}}"#);
     assert_eq!(server.call("POST", &route, &headers, &apply).status, 200);
     assert_eq!(server.call("POST", &route, &headers, &apply).status, 400);
-    assert!(integrations::search(&server.engine.config, &movie()).is_err());
+    assert!(integrations::search(&server.engine.config(), &movie()).is_err());
     assert_eq!(p.searches.load(Ordering::Acquire), 0);
 }
 

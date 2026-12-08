@@ -532,7 +532,7 @@ pub fn serve(
                     let (entries, next, missed) = logs::written_since(*cursor);
                     *cursor = next;
                     // Every level goes: the page counts them all and filters.
-                    let dir = logs::directory(&engine.config.data_dir);
+                    let dir = logs::directory(&engine.config().data_dir);
                     let mut data = Value::object();
                     data.insert("entries", Value::Array(entries));
                     data.insert("missed", Value::Number(missed as f64));

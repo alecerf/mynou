@@ -249,6 +249,35 @@ pub struct Config {
     pub irc: crate::irc::Settings,
 }
 
+/// The settings an engine runs with. A change that applies without a new
+/// engine replaces them whole: each reader takes the current ones and keeps
+/// them for what it is doing, so it never sees half of a change.
+pub struct Running {
+    current: RwLock<Arc<Config>>,
+}
+
+impl Running {
+    pub fn new(config: Config) -> Self {
+        Self {
+            current: RwLock::new(Arc::new(config)),
+        }
+    }
+
+    /// The current settings.
+    pub fn get(&self) -> Arc<Config> {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Runs with `config` from now on; returns the settings it replaces.
+    pub fn replace(&self, config: Config) -> Arc<Config> {
+        let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *current, Arc::new(config))
+    }
+}
+
 /// Where cross-seed discovery places new cross-seeds, and the folders it
 /// scans for releases that no transfer holds. Each folder is relative to the
 /// download folder; none is set by default.

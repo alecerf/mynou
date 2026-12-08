@@ -333,8 +333,8 @@ fn no_transfer(engine: &Engine) {
         engine.transfers().unwrap_err(),
         "Native downloads are disabled"
     );
-    assert!(!engine.config.downloads.data_dir.exists());
-    assert!(!engine.config.downloads.state_dir.exists());
+    assert!(!engine.config().downloads.data_dir.exists());
+    assert!(!engine.config().downloads.state_dir.exists());
 }
 
 fn stop(engine: &Engine, handles: Vec<JoinHandle<()>>, irc: Irc) {

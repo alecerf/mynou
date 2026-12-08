@@ -352,7 +352,7 @@ impl Engine {
         candidate: Candidate,
     ) -> Result<Value> {
         let _publication = self.source_publication(source.protection)?;
-        let ignored = !source.looks_up_from(&self.config.sources);
+        let ignored = !source.looks_up_from(&self.config().sources);
         let queued = !ignored && lock(&self.irc_lookup)?.push(&source.id, candidate.clone());
         let mut v = Value::object();
         v.insert("source_id", source.id.clone());
@@ -366,23 +366,24 @@ impl Engine {
     /// Resolve one due candidate outside every store lock. A failure retries a
     /// bounded number of times; the report carries only fixed outcome codes.
     pub fn irc_resolve_pending(&self) -> Result<Value> {
+        let config = self.config();
         let mut report = Value::object();
         let Some(mut p) = lock(&self.irc_lookup)?.take(Instant::now()) else {
             report.insert("outcome", "idle");
             return Ok(report);
         };
-        let source = self.config.irc.source(&p.source_id)?;
+        let source = config.irc.source(&p.source_id)?;
         let lookup = source
             .announcement_lookup
             .as_ref()
             .ok_or("IRC: source has no announcement lookup")?;
         report.insert("candidate", p.candidate.to_json());
-        if !source.looks_up_from(&self.config.sources) {
+        if !source.looks_up_from(&config.sources) {
             report.insert("outcome", "downloads_off");
             report.insert("retrying", false);
             return Ok(report);
         }
-        let resolved = resolve(&self.config, lookup, &p.candidate, Instant::now() + BUDGET);
+        let resolved = resolve(&config, lookup, &p.candidate, Instant::now() + BUDGET);
         let mut queue = lock(&self.irc_lookup)?;
         match resolved {
             Ok(a) => {
@@ -468,8 +469,9 @@ impl Engine {
         a: &Announcement,
         deadline: Instant,
     ) -> Result<String> {
+        let config = self.config();
         let unavailable = || "IRC: metadata unavailable or unauthenticated".to_owned();
-        let dir = self.config.store_dir.join(METAINFO_DIR);
+        let dir = config.store_dir.join(METAINFO_DIR);
         private_directory(&dir)?;
         let path = dir.join(format!("{}.torrent", a.info_hash));
         let text = path.to_str().ok_or_else(unavailable)?.to_owned();
@@ -477,8 +479,7 @@ impl Engine {
             return Ok(text);
         }
         // An indexer kept for seeding and cross-seeding only gives nothing new.
-        let source = self
-            .config
+        let source = config
             .sources
             .iter()
             .find(|s| s.options.id.as_deref() == Some(&lookup.indexer) && s.options.downloads)
@@ -540,7 +541,7 @@ impl Engine {
 pub(crate) fn start(engine: &Arc<Engine>, handles: &mut Vec<JoinHandle<()>>) {
     if engine.read_only
         || !engine
-            .config
+            .config()
             .irc
             .sources
             .iter()
@@ -605,7 +606,7 @@ impl Engine {
         // Serialize the complete use/publication with cleanup, not just the
         // final job-store check: an mtime check alone races a later refresh.
         let _route = lock(&self.irc_route_lock)?;
-        let dir = self.config.store_dir.join(METAINFO_DIR);
+        let dir = self.config().store_dir.join(METAINFO_DIR);
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -685,7 +686,7 @@ mod tests {
         let directory = Directory::new();
         let cfg = config::from_json(&config::default_json(), &directory.0).unwrap();
         let engine = Engine::open_for_management(cfg).unwrap();
-        let dir = engine.config.store_dir.join(super::METAINFO_DIR);
+        let dir = engine.config().store_dir.join(super::METAINFO_DIR);
         super::private_directory(&dir).unwrap();
         let path = dir.join(format!("{}.torrent", "1".repeat(40)));
         let part = dir.join(format!("{}.part", "2".repeat(40)));

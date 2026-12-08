@@ -211,8 +211,8 @@ impl Engine {
         let mut oldest = None;
         let mut enabled = false;
         let now = Instant::now();
-        for source in &self.config.sources {
-            if !self.config.downloads_enabled || !source.options.watched() {
+        for source in &self.config().sources {
+            if !self.config().downloads_enabled || !source.options.watched() {
                 continue;
             }
             enabled = true;
@@ -249,15 +249,15 @@ impl Engine {
         if self.read_only || self.stopped.load(Ordering::Acquire) {
             return Err("Feeds: polling requires the running service".into());
         }
-        if !self.config.downloads_enabled {
+        let config = self.config();
+        if !config.downloads_enabled {
             return Err("Feeds: routing requires enabled downloads".into());
         }
         let _pass = self
             .feed_lock
             .try_lock()
             .map_err(|_| "Feeds: a poll is already in progress")?;
-        let mut sources: Vec<(String, &Source)> = self
-            .config
+        let mut sources: Vec<(String, &Source)> = config
             .sources
             .iter()
             .filter(|source| source.options.watch.enabled)
@@ -499,11 +499,11 @@ impl Engine {
     /// `queued`, `duplicate` or `ignored`.
     pub(crate) fn feed_announce(&self, indexer: &str, entry: FeedEntry) -> Result<&'static str> {
         let watched = self
-            .config
+            .config()
             .sources
             .iter()
             .any(|source| watches(source, indexer));
-        if !watched || !self.config.downloads_enabled || self.read_only {
+        if !watched || !self.config().downloads_enabled || self.read_only {
             return Ok("ignored");
         }
         let mut runtime = lock(&self.feed_runtime)?;
@@ -692,7 +692,7 @@ impl Engine {
         let mut durable = header.clone();
         let mut progress = durable.clone();
         let _upgrades = if progress.library {
-            if !self.config.monitoring.enabled {
+            if !self.config().monitoring.enabled {
                 lock(&self.feed_store)?.checkpoint(&durable, None)?;
                 tally.pending = false;
                 return Ok(());
@@ -731,7 +731,7 @@ impl Engine {
                 false
             } else {
                 let requesters = lock(&self.requester_store)?;
-                interest(&*requesters, job, &self.config)?
+                interest(&*requesters, job, &self.config())?
             };
             let action = if progress.library {
                 // A season pack is read only at the start of a window.
@@ -796,7 +796,7 @@ impl Engine {
             }
         }
         if settled == page.jobs.len() && page.next.is_none() {
-            if progress.library || !self.config.monitoring.enabled {
+            if progress.library || !self.config().monitoring.enabled {
                 lock(&self.feed_store)?.checkpoint(&durable, None)?;
                 tally.pending = false;
             } else {
@@ -853,11 +853,11 @@ impl Engine {
         if self.stopped.load(Ordering::Acquire) {
             return Ok(Attach::Retry);
         }
-        if !self.config.downloads_enabled
+        if !self.config().downloads_enabled
             || !source.options.watched()
             || &current != job
             || !routable(&current)
-            || !interest(&*requesters, &current, &self.config)?
+            || !interest(&*requesters, &current, &self.config())?
         {
             return Ok(Attach::Changed);
         }
@@ -899,7 +899,7 @@ impl Engine {
                 return Ok(action);
             }
         }
-        if !self.config.series_packs_enabled {
+        if !self.config().series_packs_enabled {
             return Ok(Attach::Changed);
         }
         let pack = self.feed_season_pack(source, policy_revision, job, fresh, seasons, timing)?;
@@ -938,7 +938,7 @@ impl Engine {
             || !matches!(current.request.kind.as_str(), "movie" | "episode")
             || !jobs.is_library_tip(&current.id)?
             || !crate::library::import_exists(&current)
-            || !interest(&*requesters, &current, &self.config)?
+            || !interest(&*requesters, &current, &self.config())?
         {
             return Ok(Attach::Changed);
         }
@@ -986,7 +986,7 @@ impl Engine {
         let mut feeds = lock(&self.feed_store)?;
         let runtime = lock(&self.feed_runtime)?;
         let mut rows = Vec::new();
-        for source in self.config.sources.iter().filter(|source| {
+        for source in self.config().sources.iter().filter(|source| {
             matches!(source.kind.as_str(), "rss" | "torznab") || source.options.watched()
         }) {
             let id = feed::source_id(source);
@@ -1119,7 +1119,7 @@ impl Engine {
             rows.push(v);
         }
         let mut report = Value::object();
-        report.insert("routing_enabled", self.config.downloads_enabled);
+        report.insert("routing_enabled", self.config().downloads_enabled);
         let (generations, entries) = feeds.routing_counts()?;
         report.insert("pending_generations", generations.to_string());
         report.insert("captured_entries", entries.to_string());
@@ -1130,9 +1130,9 @@ impl Engine {
 }
 
 pub(crate) fn start(engine: &Arc<Engine>, handles: &mut Vec<JoinHandle<()>>) {
-    if !engine.config.downloads_enabled
+    if !engine.config().downloads_enabled
         || !engine
-            .config
+            .config()
             .sources
             .iter()
             .any(|source| source.options.watch.enabled)

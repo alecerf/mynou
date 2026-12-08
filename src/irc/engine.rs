@@ -8,12 +8,13 @@ use crate::{
 };
 impl Engine {
     pub fn irc_sources(&self) -> Result<Value> {
+        let config = self.config();
         let runtime = lock(&self.irc_runtime)?;
         let mut v = Value::object();
         v.insert(
             "sources",
             Value::Array(
-                self.config
+                config
                     .irc
                     .sources
                     .iter()
@@ -27,7 +28,7 @@ impl Engine {
                         if let Some(h) = runtime.health.get(&s.id) {
                             v.insert("health", h.to_json());
                         }
-                        v.insert("acquisition", routing::acquisition(&self.config, s));
+                        v.insert("acquisition", routing::acquisition(&config, s));
                         v
                     })
                     .collect(),
@@ -35,24 +36,17 @@ impl Engine {
         );
         v.insert(
             "rules",
-            Value::Array(
-                self.config
-                    .irc
-                    .rules
-                    .iter()
-                    .map(super::Rule::to_json)
-                    .collect(),
-            ),
+            Value::Array(config.irc.rules.iter().map(super::Rule::to_json).collect()),
         );
         // Rules route announcements, and release sources hand theirs to the
         // feed watch of their indexer: either way, they acquire.
-        let rules = routing::enabled(&self.config);
+        let rules = routing::enabled(&config);
         let releases = self
-            .config
+            .config()
             .irc
             .sources
             .iter()
-            .any(|source| routing::feeds_releases(&self.config, source));
+            .any(|source| routing::feeds_releases(&config, source));
         v.insert("automatic_acquisition", rules || releases);
         v.insert("rule_routing", rules);
         v.insert("release_acquisition", releases);
@@ -94,10 +88,10 @@ impl Engine {
         Ok(lock(&self.irc_route_runtime)?.annotate(&record))
     }
     pub fn irc_preview(&self, source_id: &str, value: &Value) -> Result<Value> {
-        super::preview(&self.config, source_id, value)
+        super::preview(&self.config(), source_id, value)
     }
     pub fn irc_preview_text(&self, source_id: &str, text: &str) -> Result<Value> {
-        super::preview_text(&self.config, source_id, text)
+        super::preview_text(&self.config(), source_id, text)
     }
     pub fn irc_receive_text(
         &self,
@@ -106,7 +100,8 @@ impl Engine {
         channel: &str,
         text: &str,
     ) -> Result<Option<Value>> {
-        let source = self.config.irc.source(source_id)?;
+        let config = self.config();
+        let source = config.irc.source(source_id)?;
         if self.read_only
             || !source.enabled
             || !source.sent_by(sender)
@@ -142,10 +137,11 @@ impl Engine {
         channel: &str,
         value: &Value,
     ) -> Result<Value> {
+        let config = self.config();
         if self.read_only {
             return Err("IRC: history is read-only".into());
         }
-        let source = self.config.irc.source(source_id)?;
+        let source = config.irc.source(source_id)?;
         if !source.enabled
             || !source.sent_by(sender)
             || !source.channel.eq_ignore_ascii_case(channel)
@@ -164,14 +160,14 @@ impl Engine {
             return Ok(v);
         }
         let now = store::now();
-        let evaluations = evaluate(&self.config.irc, &self.config.selection, source_id, &a)?;
+        let evaluations = evaluate(&config.irc, &config.selection, source_id, &a)?;
         let record = Record {
             id: id.clone(),
             source_id: source_id.into(),
             binding,
             announcement: a,
             evaluations,
-            fingerprint: self.config.irc.fingerprint(&self.config.selection),
+            fingerprint: config.irc.fingerprint(&config.selection),
             decision: "pending".into(),
             revision: 1,
             first_seen: now,
@@ -186,6 +182,7 @@ impl Engine {
         Ok(v)
     }
     pub fn irc_control(&self, id: &str, query: &ControlRequest) -> Result<Value> {
+        let config = self.config();
         query.validate()?;
         if !hash(id) {
             return Err("IRC: invalid announcement ID".into());
@@ -195,7 +192,7 @@ impl Engine {
         }
         let mut ledger = lock(&self.irc_store)?;
         let r = ledger.get(id)?.ok_or("IRC: unknown announcement")?;
-        let source = self.config.irc.source(&r.source_id)?;
+        let source = config.irc.source(&r.source_id)?;
         if !valid_id(&source.id) || source.binding() != r.binding {
             return Err("IRC: source identity changed".into());
         }
@@ -205,7 +202,7 @@ impl Engine {
         let mut scope = r.to_json();
         scope.insert(
             "current_configuration",
-            self.config.irc.fingerprint(&self.config.selection),
+            config.irc.fingerprint(&config.selection),
         );
         scope.insert("action", query.action.clone());
         let plan = digest(json::stringify(&scope).as_bytes());

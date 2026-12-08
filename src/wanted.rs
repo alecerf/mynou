@@ -296,7 +296,7 @@ impl Engine {
         if self.read_only {
             return Err("Read-only preview cannot search wanted titles".into());
         }
-        if !self.config.downloads_enabled {
+        if !self.config().downloads_enabled {
             return Ok(None);
         }
         lock(&self.store)?.requeue_wanted(store::now())
@@ -317,7 +317,7 @@ impl Engine {
             }
             let page = lock(&self.store)?.page(after.as_deref(), 200)?;
             for job in page.jobs.iter().filter(|job| store::adoptable(job)) {
-                if lock(&self.store)?.adopt_wanted(&job.id, self.config.wanted.interval_secs)? {
+                if lock(&self.store)?.adopt_wanted(&job.id, self.config().wanted.interval_secs)? {
                     adopted += 1;
                 }
             }
@@ -367,10 +367,10 @@ pub(crate) fn start(engine: &Arc<Engine>, handles: &mut Vec<JoinHandle<()>>) {
         if let Err(error) = engine.adopt_wanted() {
             crate::error!("Wanted titles: {error}");
         }
-        if !engine.config.downloads_enabled {
+        if !engine.config().downloads_enabled {
             return;
         }
-        let spacing = spacing(&engine.config.wanted);
+        let spacing = spacing(&engine.config().wanted);
         let mut in_flight = None;
         // A restart starts with a pause: it never searches at once.
         let mut delay = spacing.min(IDLE);

@@ -94,7 +94,7 @@ impl Engine {
             (record, false)
         } else {
             let plan = integrations::series_plan_before(
-                &self.config,
+                &self.config(),
                 request,
                 include_specials,
                 deadline,
@@ -335,7 +335,7 @@ impl Engine {
         let excluded = self.exclusion_set()?;
         // A pack search reads indexers and torrent metadata from peers: not
         // while downloads are off.
-        let pack_plan = if self.config.series_packs_enabled && self.config.downloads_enabled {
+        let pack_plan = if self.config().series_packs_enabled && self.config().downloads_enabled {
             let mut series = lock(&self.series_store)?;
             let record = series.get(id)?.ok_or("Unknown monitored series")?;
             if record.revision != revision {

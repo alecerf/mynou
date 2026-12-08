@@ -35,12 +35,12 @@ fn api_requires_authentication_strict_fields_and_current_guards() {
             400
         );
     }
-    let before = bytes(&server.engine.config.store_dir);
+    let before = bytes(&server.engine.config().store_dir);
     let preview = post(&server, &route, &query("dismiss").to_json());
     assert_eq!(preview.status, 200, "{}", preview.body);
     preview.no_secrets();
     no_credentials(&json::parse(&preview.body).unwrap());
-    assert_eq!(bytes(&server.engine.config.store_dir), before);
+    assert_eq!(bytes(&server.engine.config().store_dir), before);
     let q = reviewed(&server.engine, id, "dismiss");
     assert_eq!(post(&server, &route, &q.to_json()).status, 200);
     assert_eq!(post(&server, &route, &q.to_json()).status, 400);
@@ -66,10 +66,10 @@ fn api_requires_authentication_strict_fields_and_current_guards() {
     let mut v = Value::object();
     v.insert("source_id", "local");
     v.insert("announcement", announcement(8));
-    let before = bytes(&server.engine.config.store_dir);
+    let before = bytes(&server.engine.config().store_dir);
     let reply = post(&server, "/api/irc/preview", &v);
     assert_eq!(reply.status, 200);
-    assert_eq!(bytes(&server.engine.config.store_dir), before);
+    assert_eq!(bytes(&server.engine.config().store_dir), before);
     no_credentials(&json::parse(&reply.body).unwrap());
     no_jobs(&server.engine);
 }

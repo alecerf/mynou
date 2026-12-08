@@ -510,7 +510,7 @@ impl Engine {
 
     /// A configuration whose kind profile follows the request's title binding.
     pub(crate) fn configuration_for_request(&self, request: &Request) -> Result<Config> {
-        let mut config = self.config.clone();
+        let mut config = Config::clone(&self.config());
         if let Some(name) = self.title_binding(request)? {
             bind(&mut config, &request.kind, &name);
         }
@@ -519,7 +519,7 @@ impl Engine {
 
     pub fn title_profiles(&self, after: Option<&Title>, limit: usize) -> Result<Value> {
         list(
-            &self.config,
+            &self.config(),
             &mut *lock(&self.title_profiles)?,
             after,
             limit,
@@ -530,7 +530,7 @@ impl Engine {
         if request.apply && self.read_only {
             return Err("Read-only preview cannot change title profiles".into());
         }
-        control(&self.config, &mut *lock(&self.title_profiles)?, request)
+        control(&self.config(), &mut *lock(&self.title_profiles)?, request)
     }
 
     /// Gives one title its profile, as chosen when it is added: the preview
@@ -546,13 +546,13 @@ impl Engine {
         v.insert("profile", profile);
         let mut request = ControlRequest::from_json(&v)?;
         let mut store = lock(&self.title_profiles)?;
-        let plan = control(&self.config, &mut store, &request)?;
+        let plan = control(&self.config(), &mut store, &request)?;
         request.apply = true;
         request.plan_id = plan
             .get("plan_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        control(&self.config, &mut store, &request).map(drop)
+        control(&self.config(), &mut store, &request).map(drop)
     }
 
     /// Search preview under the title binding of the request, without recording it.

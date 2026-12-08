@@ -251,7 +251,7 @@ impl Engine {
                     && job.shared_file.is_none()
                     && jobs.is_library_tip(&job.id)?
                     && jobs.pending_for(&media)?.is_none()
-                    && interest(&*requesters, &job, &self.config)?
+                    && interest(&*requesters, &job, &self.config())?
                 {
                     parents.push(((episode.season, episode.episode), job));
                 }
@@ -542,7 +542,7 @@ impl Engine {
         if apply && self.read_only {
             return Err("Season pack upgrades require writable storage".into());
         }
-        if !self.config.downloads_enabled {
+        if !self.config().downloads_enabled {
             return Err("Season pack upgrades wait while downloads are off".into());
         }
         let deadline = Instant::now() + Duration::from_secs(90);

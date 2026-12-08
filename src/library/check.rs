@@ -410,11 +410,11 @@ impl Engine {
                 };
                 let listed = self.library_index(only).map(|index| {
                     if titles.is_empty() {
-                        return files::library_files(&self.config, &index);
+                        return files::library_files(&self.config(), &index);
                     }
                     let mut found = BTreeMap::new();
                     for title in &titles {
-                        for file in files::title_files(&self.config, &index, title) {
+                        for file in files::title_files(&self.config(), &index, title) {
                             found.entry(file.path.clone()).or_insert(file);
                         }
                     }

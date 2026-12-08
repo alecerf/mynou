@@ -331,7 +331,7 @@ impl Attempt {
 pub(crate) fn start(engine: &Arc<Engine>, handles: &mut Vec<JoinHandle<()>>) {
     let sources = if let Ok(mut runtime) = engine.irc_runtime.lock() {
         engine
-            .config
+            .config()
             .irc
             .sources
             .iter()

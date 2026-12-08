@@ -316,12 +316,12 @@ impl ControlRequest {
 impl Engine {
     pub fn indexers(&self) -> Result<Value> {
         let mut s = lock(&self.indexer_store)?;
-        let mut report = super::report(&self.config.sources);
+        let config = self.config();
+        let mut report = super::report(&config.sources);
         if let Some(Value::Array(rows)) = report.get_mut("sources") {
             for v in rows {
                 let id = text(v, "id")?;
-                let source = self
-                    .config
+                let source = config
                     .sources
                     .iter()
                     .find(|source| source.options.identity(source) == id)
@@ -339,8 +339,8 @@ impl Engine {
         if !valid_id(id) {
             return Err("Indexer policy: invalid source ID".into());
         }
-        let source = self
-            .config
+        let config = self.config();
+        let source = config
             .sources
             .iter()
             .find(|s| s.options.identity(s) == id)
@@ -386,7 +386,7 @@ impl Engine {
         if let Err(error) = store.storage.commit(row.clone()) {
             // A failed persistence response can mean the control committed. Fence
             // configured runtime callers too; only reopen may restore policy.
-            for configured in &self.config.sources {
+            for configured in &config.sources {
                 configured
                     .options
                     .policy_enabled

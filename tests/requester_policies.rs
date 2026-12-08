@@ -550,14 +550,14 @@ fn captured_destination_and_profile_cannot_be_rebound_through_job_updates() {
     let mut changed = acquired.clone();
     changed.requester.as_mut().unwrap().capture.destination = "default".into();
     assert!(lock(&engine.store).unwrap().update(changed).is_err());
-    let before = jobs_state::fingerprint(&engine.config.store_dir);
+    let before = jobs_state::fingerprint(&engine.config().store_dir);
     let mut q = demand_query("remove", id(&demand(&engine, "alice")));
     let preview = engine.requester_control("alice", &q).unwrap();
     engine.cancel(&acquired.id).unwrap();
     q.apply = true;
     q.plan_id = Some(preview.get("plan_id").unwrap().as_str().unwrap().into());
     assert!(engine.requester_control("alice", &q).is_err());
-    assert_ne!(jobs_state::fingerprint(&engine.config.store_dir), before);
+    assert_ne!(jobs_state::fingerprint(&engine.config().store_dir), before);
 }
 #[test]
 fn legacy_operator_interest_is_retained_when_the_last_requester_removes_demand() {

@@ -123,8 +123,8 @@ fn original_kept(engine: &Engine, group: &[Job], video: &[u8]) {
         engine.transfers().unwrap_err(),
         "Native downloads are disabled"
     );
-    assert!(!engine.config.downloads.data_dir.exists());
-    assert!(!engine.config.downloads.state_dir.exists());
+    assert!(!engine.config().downloads.data_dir.exists());
+    assert!(!engine.config().downloads.state_dir.exists());
 }
 
 #[test]

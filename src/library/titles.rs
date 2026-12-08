@@ -751,8 +751,8 @@ impl Engine {
         // not answer holds no answer, and its space is then unknown.
         let mut free = Value::object();
         for (name, root) in [
-            ("movies", &self.config.movies_root),
-            ("series", &self.config.series_root),
+            ("movies", &self.config().movies_root),
+            ("series", &self.config().series_root),
         ] {
             let bytes = disk::free_bytes_within(root, Root::Library, disk::FREE_FRESH);
             free.insert(name, number(bytes));
@@ -968,7 +968,7 @@ impl Engine {
                     tmdb_id: row.tmdb_id,
                 });
                 let binding = title.and_then(|title| bindings.get(&title));
-                profiles::resolve(&self.config, kind, None, binding.map(String::as_str))
+                profiles::resolve(&self.config(), kind, None, binding.map(String::as_str))
                     .ok()
                     .map(|(name, _)| name.to_owned())
             });
@@ -1025,10 +1025,11 @@ impl Engine {
         imported_at: u64,
         known: Option<&Facts>,
     ) -> Facts {
+        let config = self.config();
         let binding = Title::of(&job.request).and_then(|title| bindings.get(&title));
         let capture = job.requester.as_ref().map(|provenance| &provenance.capture);
         let resolved = profiles::resolve(
-            &self.config,
+            &config,
             &job.request.kind,
             capture,
             binding.map(String::as_str),

@@ -86,7 +86,7 @@ impl Engine {
     /// reply: the space is then unknown.
     pub(crate) fn transfer_rows(&self, query: &RowQuery) -> Result<Value> {
         let table = self.transfer_table()?;
-        let folder = &self.config.downloads.data_dir;
+        let folder = &self.config().downloads.data_dir;
         let free = disk::free_bytes_within(folder, Root::Downloads, disk::FREE_FRESH);
         Ok(rows::respond(table, query, free))
     }

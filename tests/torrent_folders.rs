@@ -707,7 +707,7 @@ fn the_api_adds_torrents_paused_and_resumes_them_in_bulk_while_downloads_are_off
     let scratch = Scratch::new();
     let server = Server::open(&scratch.0.join("engine"));
     let fixture = Fixture::new("Api", &[("api.bin", content(BLOCK * 2, 9))], None);
-    fixture.place(&server.engine.config.downloads.data_dir.join("api"));
+    fixture.place(&server.engine.config().downloads.data_dir.join("api"));
 
     let mut body = Value::object();
     body.insert("torrent", base64(&fixture.metadata));
@@ -773,7 +773,7 @@ fn shared_count(row: &Value) -> Option<u64> {
 fn transfers_over_the_same_files_or_hard_links_of_them_are_shown_together() {
     let scratch = Scratch::new();
     let server = Server::open(&scratch.0.join("engine"));
-    let data = server.engine.config.downloads.data_dir.clone();
+    let data = server.engine.config().downloads.data_dir.clone();
     let files = [
         ("data.bin", content(BLOCK * 3, 21)),
         ("notes.txt", content(100, 22)),

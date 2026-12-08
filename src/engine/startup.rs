@@ -197,7 +197,7 @@ impl Engine {
                 let (rows, done) = crate::requesters::engine::cancel_unwanted_page(
                     &*ledger,
                     &mut jobs,
-                    &self.config,
+                    &self.config(),
                 )?;
                 // The sweep keeps its own durable cursor; a placeholder marks
                 // that this stage continues.
@@ -215,11 +215,12 @@ impl Engine {
 
     /// Store initialization, run only after every read-only stage passed.
     fn initialize_stores(&self) -> Result<()> {
-        lock(&self.indexer_store)?.initialize(&self.config)?;
+        let config = self.config();
+        lock(&self.indexer_store)?.initialize(&config)?;
         let mut feeds = lock(&self.feed_store)?;
         feeds.initialize()?;
         if !self.read_only {
-            for source in &self.config.sources {
+            for source in &config.sources {
                 if !source.options.watched() {
                     feeds.suspend(&crate::indexers::feed::source_id(source))?;
                 }
@@ -231,9 +232,9 @@ impl Engine {
                     );
                 }
             }
-            let indexers = &self.config.sources;
+            let indexers = &config.sources;
             let downloads = |indexer: &str| crate::indexers::downloads_from(indexers, indexer);
-            for source in &self.config.irc.sources {
+            for source in &config.irc.sources {
                 let release = source.announcement_release.as_ref();
                 let released = release.is_some_and(|release| !downloads(&release.indexer));
                 if source.enabled && (released || !source.looks_up_from(indexers)) {
@@ -254,16 +255,17 @@ impl Engine {
     pub(crate) fn transfers_waiting(&self) -> bool {
         self.torrents_protected
             && self.start_downloads
-            && self.config.downloads_enabled
+            && self.config().downloads_enabled
             && self.downloads.get().is_none()
     }
 
     /// Whether the native client opens at startup: to download, or, with
     /// downloads off, to seed and check the transfers it already holds.
     pub(crate) fn client_wanted(&self) -> bool {
+        let config = self.config();
         self.start_downloads
-            && (self.config.downloads_enabled
-                || (self.config.downloads.seed && self.config.downloads.state_dir.is_dir()))
+            && (config.downloads_enabled
+                || (config.downloads.seed && config.downloads.state_dir.is_dir()))
     }
 
     /// The native client goes through the VPN and is not open yet.
@@ -376,8 +378,8 @@ impl Engine {
         }
         if !self.start_downloads
             || self.read_only
-            || self.config.downloads_enabled
-            || !self.config.downloads.seed
+            || self.config().downloads_enabled
+            || !self.config().downloads.seed
         {
             return self.native_client();
         }
@@ -408,15 +410,16 @@ impl Engine {
     }
 
     fn open_native_client(&self) -> Result<()> {
+        let config = self.config();
         let admission_store = Arc::clone(&self.store);
-        let mut downloads = self.config.downloads.clone();
+        let mut downloads = config.downloads.clone();
         // A forwarded port is listened on before any announce names it.
         if let Some(port) = self.forwarded_port() {
             downloads.listen_port = port;
         }
         let client = Client::open_with_mode(
             downloads,
-            self.config.download_policy.clone(),
+            config.download_policy.clone(),
             Arc::new(move |id| {
                 // Client workers must never wait for the request journal
                 // while holding their own state lock: request mutations
@@ -432,9 +435,9 @@ impl Engine {
             }),
             Arc::clone(&self.torrent_network),
             ClientMode {
-                fetch: self.config.downloads_enabled,
-                check_limit_bps: self.config.check_limit_bps,
-                identities: self.config.client_identities.clone(),
+                fetch: config.downloads_enabled,
+                check_limit_bps: config.check_limit_bps,
+                identities: config.client_identities.clone(),
             },
         )?;
         let mut sweep = lock(&self.transfer_sweep)?;

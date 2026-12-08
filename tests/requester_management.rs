@@ -48,10 +48,10 @@ fn requester_api_requires_authentication_strict_scopes_and_current_guards() {
         }
         assert_eq!(authenticated(&server, route, &v).status, 400);
     }
-    let before = snapshot(&server.engine.config.store_dir);
+    let before = snapshot(&server.engine.config().store_dir);
     let preview = authenticated(&server, route, &q.to_json());
     assert_eq!(preview.status, 200, "{}", preview.body);
-    assert_eq!(snapshot(&server.engine.config.store_dir), before);
+    assert_eq!(snapshot(&server.engine.config().store_dir), before);
     no_credentials(&json::parse(&preview.body).unwrap());
     enable(&server.engine, "alice");
     server.engine.sync_requesters().unwrap();

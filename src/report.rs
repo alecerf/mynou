@@ -116,7 +116,7 @@ fn system() -> String {
 /// What the report holds, each size known before anything is sent.
 pub fn members(engine: &Arc<Engine>) -> Vec<Member> {
     let root = name();
-    let data = &engine.config.data_dir;
+    let data = &engine.config().data_dir;
     let dir = logs::directory(data);
     let files = logs::files(&dir);
     let archive = logs::archive_usage(&dir);

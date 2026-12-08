@@ -287,6 +287,7 @@ fn public_request(request: &Request) -> Value {
 
 impl Engine {
     pub(crate) fn irc_request_control(&self, id: &str, query: &ControlRequest) -> Result<Value> {
+        let config = self.config();
         if self.stopped.load(Ordering::Acquire) || (query.apply && self.read_only) {
             return Err("IRC: request application requires a running writable service".into());
         }
@@ -294,7 +295,7 @@ impl Engine {
             .get(id)?
             .ok_or("IRC: unknown announcement")?
             .clone();
-        let rule = request_rule(&self.config, &record)?.clone();
+        let rule = request_rule(&config, &record)?.clone();
         let episode = record.announcement.request.kind == "episode";
         // Only the scopes of this catalog series are read; the store sequence
         // fences any other change that lands before the plan is applied.
@@ -324,22 +325,21 @@ impl Engine {
                 .accounts
                 .get(requester)
                 .ok_or("IRC: requester account is unavailable")?;
-            if !crate::requesters::admits(&self.config, &*ledger, record) {
+            if !crate::requesters::admits(&config, &*ledger, record) {
                 return Err("IRC: requester identity could not be verified".into());
             }
         } else {
-            let configured_account = self
-                .config
+            let configured_account = config
                 .requesters
                 .accounts
                 .iter()
                 .find(|a| a.id == requester)
                 .ok_or("IRC: requester account is unavailable")?;
-            integrations::requester_identity_before(&self.config, configured_account, deadline)
+            integrations::requester_identity_before(&config, configured_account, deadline)
                 .map_err(|_| "IRC: requester identity could not be verified".to_owned())?;
         }
         let canonical = integrations::irc_catalog_request_before(
-            &self.config,
+            &config,
             &record.announcement.request,
             retained.first(),
             deadline,
@@ -377,7 +377,7 @@ impl Engine {
             .get(account_id)
             .ok_or("IRC: requester account is unavailable")?
             .clone();
-        if !crate::requesters::bound(&self.config, &account) {
+        if !crate::requesters::bound(&config, &account) {
             return Err("IRC: requester binding changed".into());
         }
         let demand_id = Demand::identity(account_id, &canonical);
@@ -400,10 +400,10 @@ impl Engine {
         }
         let capture = match existing {
             Some(d) => d.capture.clone(),
-            None => Capture::new(&self.config, &account.policy, &canonical.kind)?,
+            None => Capture::new(&config, &account.policy, &canonical.kind)?,
         };
         if capture.profile_name != rule.profile
-            || self.config.selection.profiles.get(&rule.profile) != Some(&capture.profile)
+            || config.selection.profiles.get(&rule.profile) != Some(&capture.profile)
             || !capture
                 .profile
                 .assess_for(
@@ -419,10 +419,7 @@ impl Engine {
         let now = store::now();
         let mut guard = Value::object();
         guard.insert("announcement", record.to_json());
-        guard.insert(
-            "configuration",
-            self.config.irc.fingerprint(&self.config.selection),
-        );
+        guard.insert("configuration", config.irc.fingerprint(&config.selection));
         guard.insert("canonical_request", canonical.to_json());
         guard.insert("account", account.to_json());
         guard.insert("capture", capture.to_json());

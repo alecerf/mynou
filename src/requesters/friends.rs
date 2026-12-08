@@ -746,7 +746,8 @@ impl Engine {
     /// Settings asks for the list. A failure is kept with the list, which
     /// stays as it was.
     pub(crate) fn refresh_plex(&self, force: bool, deadline: Instant) -> Result<()> {
-        if self.read_only || !connected(&self.config) {
+        let config = self.config();
+        if self.read_only || !connected(&config) {
             return Ok(());
         }
         let (due, wants_owner) = {
@@ -759,8 +760,8 @@ impl Engine {
             let owner_known = ledger.plex.owner().is_some();
             (due, following && (due || !owner_known))
         };
-        let friends = due.then(|| list_friends(&self.config, deadline));
-        let owner = wants_owner.then(|| owner_identity(&self.config, deadline));
+        let friends = due.then(|| list_friends(&config, deadline));
+        let owner = wants_owner.then(|| owner_identity(&config, deadline));
         let mut ledger = lock(&self.requester_store)?;
         let mut registry = ledger.plex.clone();
         let now = store::now();
@@ -846,7 +847,7 @@ impl Engine {
         // a token account of the settings already reads it.
         if let Some((id, user_id)) = owner_id
             && !ledger.state.accounts.contains_key(&id)
-            && token_account(&self.config, user_id).is_none()
+            && token_account(&config, user_id).is_none()
         {
             if ledger.state.accounts.len() >= MAX_ACCOUNTS {
                 return Err(format!(
@@ -862,7 +863,7 @@ impl Engine {
                     policy: Policy {
                         // The owner's watchlist already made requests.
                         enabled: true,
-                        ..Policy::initial(&self.config)
+                        ..Policy::initial(&config)
                     },
                     revision: 1,
                     cursor: 0,
@@ -884,7 +885,7 @@ impl Engine {
         if self.read_only {
             return Err("Plex friends need a running writable service".into());
         }
-        if !connected(&self.config) {
+        if !connected(&self.config()) {
             return Err(NOT_CONNECTED.into());
         }
         self.refresh_plex(true, Instant::now() + Duration::from_secs(20))?;
@@ -896,6 +897,7 @@ impl Engine {
     /// A friend turned off keeps the work already admitted for it, like a
     /// token account whose policy is turned off.
     pub fn plex_friend(&self, id: &str, enabled: bool) -> Result<Value> {
+        let config = self.config();
         if self.read_only {
             return Err("Plex friends need a running writable service".into());
         }
@@ -908,7 +910,7 @@ impl Engine {
             .filter(|a| !a.owner)
             .cloned()
             .ok_or("Requester: unknown Plex friend")?;
-        if enabled && let Some(why) = idle_reason(&self.config, &friend) {
+        if enabled && let Some(why) = idle_reason(&config, &friend) {
             return Err(format!("Requester: {why}"));
         }
         let mut next = ledger.state.clone();
@@ -929,9 +931,9 @@ impl Engine {
                 }
                 let policy = Policy {
                     enabled: true,
-                    ..Policy::initial(&self.config)
+                    ..Policy::initial(&config)
                 };
-                policy.validate_config(&self.config)?;
+                policy.validate_config(&config)?;
                 next.accounts.insert(
                     id.to_owned(),
                     Record {
@@ -960,9 +962,10 @@ impl Engine {
     /// The accounts whose watchlists a pass reads: the token accounts, then
     /// the owner and the friends that are on, while Plex is connected.
     pub(crate) fn watchers(&self) -> Result<Vec<Watcher>> {
+        let config = self.config();
         let ledger = lock(&self.requester_store)?;
         let mut watchers: Vec<_> = self
-            .config
+            .config()
             .requesters
             .accounts
             .iter()
@@ -973,7 +976,7 @@ impl Engine {
             let Some(record) = ledger.state.accounts.get(id) else {
                 continue;
             };
-            if idle_reason(&self.config, account).is_some() || !super::bound(&self.config, record) {
+            if idle_reason(&config, account).is_some() || !super::bound(&config, record) {
                 continue;
             }
             if account.owner {
@@ -1002,7 +1005,7 @@ impl Engine {
                     .get(*id)
                     .is_some_and(|r| r.policy.enabled)
             })
-            .filter_map(|(id, account)| Some((id.clone(), idle_reason(&self.config, account)?)))
+            .filter_map(|(id, account)| Some((id.clone(), idle_reason(&self.config(), account)?)))
             .collect())
     }
 
@@ -1024,7 +1027,7 @@ impl Engine {
     /// list and each friend's state and switch.
     pub(crate) fn plex_value(&self, ledger: &super::RequesterStore) -> Result<Value> {
         let mut v = Value::object();
-        v.insert("connected", connected(&self.config));
+        v.insert("connected", connected(&self.config()));
         v.insert("checked_at", ledger.plex.checked_at.to_string());
         v.insert(
             "error",
@@ -1056,14 +1059,14 @@ impl Engine {
         let enabled = record.is_some_and(|r| r.policy.enabled);
         let (state, error) = if !account.present {
             ("left", Some("No longer your friend on Plex".to_owned()))
-        } else if let Some(other) = token_account(&self.config, account.user_id) {
+        } else if let Some(other) = token_account(&self.config(), account.user_id) {
             (
                 "duplicate",
                 Some(format!("Also set up as the requester account {}", other.id)),
             )
         } else if !enabled {
             ("off", None)
-        } else if !connected(&self.config) {
+        } else if !connected(&self.config()) {
             ("error", Some(NOT_CONNECTED.to_owned()))
         } else if let Some(error) = &account.error {
             ("error", Some(error.clone()))

@@ -94,7 +94,7 @@ fn analysed_french_audio_preserves_recorded_vff_baseline_without_an_upgrade_loop
             );
             assert!(children(&engine, &id).is_empty());
         }
-        let cfg = engine.config.clone();
+        let cfg = mynou::config::Config::clone(&engine.config());
         drop(engine);
         let resumed = Engine::open(cfg).unwrap();
         assert_eq!(queued(&resumed.check_upgrades(true).unwrap()), 0);
@@ -156,7 +156,7 @@ fn preview_is_read_only_and_application_is_idempotent_without_hiding_the_import(
         include_bytes!("fixtures/demo.mp4")
     );
 
-    let cfg = engine.config.clone();
+    let cfg = mynou::config::Config::clone(&engine.config());
     drop(engine);
     let resumed = Engine::open(cfg).unwrap();
     assert_eq!(
@@ -189,7 +189,7 @@ fn seed_count_alone_never_upgrades_and_a_lower_preference_never_replaces_a_bette
     );
 
     // A configured rejection is not evidence that the current file is worse.
-    let cfg = engine.config.clone();
+    let cfg = mynou::config::Config::clone(&engine.config());
     drop(engine);
     let value = configuration(
         Some(&indexer),
@@ -230,7 +230,7 @@ fn cutoffs_allow_revision_searches_and_unmonitoring_survives_restart() {
     engine.set_monitored(&second.id, false).unwrap();
     assert_eq!(queued(&engine.check_upgrades(true).unwrap()), 0);
     assert_eq!(indexer.calls.load(Ordering::Relaxed), before + 2);
-    let cfg = engine.config.clone();
+    let cfg = mynou::config::Config::clone(&engine.config());
     drop(engine);
     let resumed = Engine::open(cfg).unwrap();
     let second = lock(&resumed.store)
@@ -649,7 +649,7 @@ fn native_upgrade_takes_the_place_of_the_file_it_replaced() {
         .clone();
     assert_eq!(library.as_array().unwrap().len(), 1);
     assert_redacted(&library);
-    let cfg = engine.config.clone();
+    let cfg = mynou::config::Config::clone(&engine.config());
     drop(engine);
     drop(seeder);
     let resumed = Engine::open(cfg).unwrap();
@@ -718,14 +718,14 @@ fn a_download_shorter_than_the_film_is_refused_and_its_release_never_picked_agai
     assert_eq!(failed.rejected_releases, [BETTER]);
     assert!(
         !engine
-            .config
+            .config()
             .movies_root
             .join("Fixture Movie (2024)")
             .exists()
     );
     // The download is left as it was.
     let payload = engine
-        .config
+        .config()
         .downloads
         .data_dir
         .join(failed.download_id.as_deref().unwrap())

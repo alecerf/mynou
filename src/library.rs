@@ -558,7 +558,7 @@ impl Engine {
                 }) else {
                     continue;
                 };
-                let files = crate::organizer::earlier_files(job, &current, &self.config);
+                let files = crate::organizer::earlier_files(job, &current, &self.config());
                 if files.is_empty() {
                     continue;
                 }
@@ -617,11 +617,11 @@ impl Engine {
         if self.read_only {
             return Err("Read-only preview cannot delete files".into());
         }
-        let config = self.config.clone();
+        let config = self.config().clone();
         let (job, freed) = lock(&self.store)?.delete_earlier_version(id, |job, current| {
             crate::organizer::delete_earlier_files(job, current, &config)
         })?;
-        if self.config.plex.enabled {
+        if self.config().plex.enabled {
             // Plex marks the file unavailable until it scans the folder again.
             let _ = integrations::refresh(&self.configuration_for(&job)?, &job.request);
         }
@@ -697,6 +697,7 @@ impl Engine {
     }
 
     fn scan_upgrades(&self, apply: bool, force: bool) -> Result<Value> {
+        let settings = self.config();
         if apply && self.read_only {
             return Err("Read-only preview cannot apply upgrades".into());
         }
@@ -706,14 +707,14 @@ impl Engine {
             .map_err(|_| "An upgrade check is already in progress")?;
         let at = store::now();
         let started = Instant::now();
-        let max_checks = self.config.monitoring.max_checks;
+        let max_checks = settings.monitoring.max_checks;
         // Counters and the oldest-check index replace preparatory inventory scans.
         let (counts, window, shared) = {
             let mut store = lock(&self.store)?;
             let counts = store.monitoring_counts()?;
             let window = store.monitoring_due(
                 at,
-                self.config.monitoring.interval_secs,
+                settings.monitoring.interval_secs,
                 force,
                 max_checks + 1,
             )?;
@@ -741,7 +742,7 @@ impl Engine {
         let mut seasons = std::collections::BTreeSet::new();
         let deadline = started + Duration::from_secs(90);
         let excluded = self.exclusion_set()?;
-        for job in eligible.into_iter().take(self.config.monitoring.max_checks) {
+        for job in eligible.into_iter().take(settings.monitoring.max_checks) {
             if self.stopped.load(Ordering::Acquire) || started.elapsed() >= Duration::from_secs(90)
             {
                 limited = true;
@@ -778,8 +779,8 @@ impl Engine {
             // it does not upgrade are searched one by one.
             if apply
                 && job.request.kind == "episode"
-                && self.config.series_packs_enabled
-                && self.config.downloads_enabled
+                && settings.series_packs_enabled
+                && settings.downloads_enabled
                 && seasons.insert((job.request.tmdb_id, job.request.season))
                 && let Ok(count) = self.monitor_season_pack(&job, deadline)
                 && count > 0
@@ -908,7 +909,7 @@ impl Engine {
         }
         if apply
             && !force
-            && self.config.monitoring.enabled
+            && settings.monitoring.enabled
             && completed
             && !self.stopped.load(Ordering::Acquire)
             && started.elapsed() < Duration::from_secs(90)
@@ -930,7 +931,7 @@ impl Engine {
         );
         value.insert(
             "monitoring_interval_secs",
-            self.config.monitoring.interval_secs.to_string(),
+            settings.monitoring.interval_secs.to_string(),
         );
         let mut totals = Value::object();
         for (name, count) in [

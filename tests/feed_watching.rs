@@ -624,7 +624,7 @@ fn watch_configuration_is_strict_and_routing_needs_downloads() {
     let engine = Engine::open_for_management(config::from_json(&v, &dir.0).unwrap()).unwrap();
     assert!(engine.feeds_poll(None, true).is_err());
     assert_eq!(feed.requests(), 0);
-    let config = engine.config.clone();
+    let config = mynou::config::Config::clone(&engine.config());
     drop(engine);
     let preview = Engine::open_for_preview(config).unwrap();
     assert!(preview.feeds_poll(None, true).is_err());
@@ -782,7 +782,7 @@ fn a_search_never_waits_for_a_polling_source_and_both_finish() {
         thread::sleep(Duration::from_millis(2));
     }
     // The source is busy: the search fails at once instead of queueing.
-    assert!(integrations::search(&engine.config, &movie("Fixture Movie", 7)).is_err());
+    assert!(integrations::search(&engine.config(), &movie("Fixture Movie", 7)).is_err());
     assert_eq!(feed.requests(), 1);
     feed.hold.store(false, Ordering::Release);
     let report = poller.join().unwrap();
@@ -799,7 +799,7 @@ fn a_poll_that_finds_its_source_busy_skips_the_round_without_failing() {
     let search = {
         let engine = engine.clone();
         thread::spawn(move || {
-            let _ = integrations::search(&engine.config, &movie("Fixture Movie", 7));
+            let _ = integrations::search(&engine.config(), &movie("Fixture Movie", 7));
         })
     };
     let deadline = Instant::now() + Duration::from_secs(5);

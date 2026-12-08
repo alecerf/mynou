@@ -176,7 +176,7 @@ fn invalid_import_and_unknown_controls_leave_current_authority_intact_and_redact
         assert!(!error.contains("secret"));
         assert!(engine.torrent_publication().is_ok());
     }
-    assert!(!stored(&engine.config).exists());
+    assert!(!stored(&engine.config()).exists());
     let mut value = import();
     value.insert("settings", Value::object());
     assert!(engine.vpn_control(&value).is_err());

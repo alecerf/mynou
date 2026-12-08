@@ -85,7 +85,7 @@ fn expected(enabled: bool, revision: &str, action: &str) -> (bool, String, Strin
 /// The configured and failed source counts of one search.
 fn search(engine: &Engine) -> (u64, u64) {
     let request = library_support::movie("Fixture Movie");
-    let report = integrations::search_report(&engine.config, &request).unwrap();
+    let report = integrations::search_report(&engine.config(), &request).unwrap();
     let indexers = report.get("indexers").unwrap();
     let count = |key| indexers.get(key).and_then(Value::as_u64).unwrap();
     (count("configured"), count("failed"))

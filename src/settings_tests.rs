@@ -46,8 +46,8 @@ fn saved_settings_are_validated_and_survive_reopening() {
     let dir = Directory::new();
     let engine = open(&dir);
     // Folders show as full paths, under the data directory by default.
-    let defaults = super::full_folders(config::default_json(), &engine.config.data_dir).unwrap();
-    let movies = engine.config.data_dir.join("library/movies");
+    let defaults = super::full_folders(config::default_json(), &engine.config().data_dir).unwrap();
+    let movies = engine.config().data_dir.join("library/movies");
     assert_eq!(
         defaults.get("library").and_then(|l| l.get("movies_root")),
         Some(&json::Value::String(movies.to_string_lossy().into_owned()))
@@ -154,7 +154,7 @@ fn updates_are_automatic_by_default_and_only_a_staged_one_installs() {
     let _turn = SECRETS.lock().unwrap_or_else(|e| e.into_inner());
     let dir = Directory::new();
     let engine = open(&dir);
-    assert!(engine.config.updates_automatic);
+    assert!(engine.config().updates_automatic);
     let mut document = config::default_json();
     document.insert("updates", json::parse(r#"{"automatic":false}"#).unwrap());
     assert!(

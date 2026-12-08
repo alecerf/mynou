@@ -101,18 +101,19 @@ impl Engine {
     }
 
     fn read_plex(&self) -> Result<()> {
+        let config = self.config();
         let fresh = lock(&self.stats)?
             .plex
             .as_ref()
             .is_some_and(|plex| plex.read_at.elapsed() < PLEX_EVERY);
-        if fresh || !self.config.plex.enabled {
+        if fresh || !config.plex.enabled {
             return Ok(());
         }
         let plex = Plex {
             read_at: Instant::now(),
             checked_at: crate::store::now(),
-            library: integrations::plex_library_counts(&self.config),
-            watchlist: integrations::plex_watchlist(&self.config, MAX_WATCHLIST),
+            library: integrations::plex_library_counts(&config),
+            watchlist: integrations::plex_watchlist(&config, MAX_WATCHLIST),
         };
         lock(&self.stats)?.plex = Some(plex);
         Ok(())

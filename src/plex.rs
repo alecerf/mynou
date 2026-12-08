@@ -233,7 +233,7 @@ impl Engine {
         Ok(document
             .get("plex")
             .and_then(|plex| text(plex, "token_env"))
-            .unwrap_or(&self.config.plex.token_env)
+            .unwrap_or(&self.config().plex.token_env)
             .to_owned())
     }
 
@@ -243,7 +243,7 @@ impl Engine {
 
     /// Starts a sign-in: a PIN, and the Plex page where the owner confirms it.
     pub fn plex_pin(&self) -> Result<Value> {
-        let client = client_id(&self.config.data_dir)?;
+        let client = client_id(&self.config().data_dir)?;
         let pin = fetch(
             &client,
             "POST",
@@ -270,7 +270,7 @@ impl Engine {
     /// Whether the owner confirmed the PIN; once they have, the account token
     /// is saved as the Plex token.
     pub fn plex_pin_state(&self, id: u64) -> Result<Value> {
-        let client = client_id(&self.config.data_dir)?;
+        let client = client_id(&self.config().data_dir)?;
         let pin = fetch(
             &client,
             "GET",
@@ -299,7 +299,8 @@ impl Engine {
 
     /// The Plex Media Servers the account owns, and which one Mynou uses.
     pub fn plex_servers(&self) -> Result<Value> {
-        let client = client_id(&self.config.data_dir)?;
+        let config = self.config();
+        let client = client_id(&config.data_dir)?;
         let token = self.plex_token()?;
         let resources = fetch(
             &client,
@@ -308,7 +309,7 @@ impl Engine {
             Some(&token),
             TIMEOUT,
         )?;
-        let url = self.config.plex.url.as_str();
+        let url = config.plex.url.as_str();
         // The server chosen here is remembered by its identifier: every
         // server lists this machine's address first, so an address alone
         // cannot tell which one answers there.
@@ -326,7 +327,7 @@ impl Engine {
                 entry.insert("name", text(server, "name").unwrap_or("Plex Media Server"));
                 entry.insert(
                     "current",
-                    self.config.plex.enabled
+                    config.plex.enabled
                         && match &chosen {
                             Some(chosen) => chosen == id,
                             None => addresses(server).iter().skip(1).any(|a| a == url),
@@ -343,7 +344,8 @@ impl Engine {
     /// Connects Mynou to one of those servers: an address that answers from
     /// here and its film and series sections, saved with the settings.
     pub fn plex_choose(&self, body: &Value) -> Result<Value> {
-        let client = client_id(&self.config.data_dir)?;
+        let config = self.config();
+        let client = client_id(&config.data_dir)?;
         let id = text(body, "id").ok_or("id is required")?;
         let token = self.plex_token()?;
         let resources = fetch(
@@ -391,11 +393,11 @@ impl Engine {
         let plex = document
             .get_mut("plex")
             .ok_or("settings: plex is missing")?;
-        let mappings = &self.config.plex.path_mappings;
+        let mappings = &config.plex.path_mappings;
         let mut value = Value::object();
         for (field, kind, folder) in [
-            ("movies_section", "movie", &self.config.movies_root),
-            ("series_section", "show", &self.config.series_root),
+            ("movies_section", "movie", &config.movies_root),
+            ("series_section", "show", &config.series_root),
         ] {
             let current = text(plex, field).unwrap_or_default().to_owned();
             if let Some(section) = pick(&found, kind, &as_plex_sees(folder, mappings), &current) {
@@ -421,12 +423,12 @@ impl Engine {
 
     /// The film and series sections of the server Mynou uses, to choose from.
     pub fn plex_sections(&self) -> Result<Value> {
-        let client = client_id(&self.config.data_dir)?;
+        let client = client_id(&self.config().data_dir)?;
         let token = self.plex_token()?;
         let found = sections(&fetch(
             &client,
             "GET",
-            &format!("{}/library/sections", self.config.plex.url),
+            &format!("{}/library/sections", self.config().plex.url),
             Some(&token),
             TIMEOUT,
         )?);
