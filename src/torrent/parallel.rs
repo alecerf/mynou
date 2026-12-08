@@ -59,7 +59,23 @@ impl Quarantine {
     }
 }
 
+/// The peers one download connects to: the user limit in force, within
+/// what its memory budget holds.
+#[cfg(test)]
 fn peer_limit(config: &DownloadConfig, meta: &Meta) -> usize {
+    limited(config.max_peers, peer_capacity(meta))
+}
+
+/// `max_peers` within `capacity`; zero is no user limit.
+fn limited(max_peers: usize, capacity: usize) -> usize {
+    match max_peers {
+        0 => capacity,
+        n => n.min(capacity),
+    }
+}
+
+/// The peers one download's memory budget holds, whatever the user limit.
+fn peer_capacity(meta: &Meta) -> usize {
     let strings = meta
         .files
         .iter()
@@ -103,12 +119,7 @@ fn peer_limit(config: &DownloadConfig, meta: &Meta) -> usize {
     } else {
         WORKER_MEMORY_BUDGET.saturating_sub(metadata)
     };
-    // Zero: no user limit, only the memory one.
-    let wanted = match config.max_peers {
-        0 => usize::MAX,
-        n => n,
-    };
-    wanted.min((budget / footprint).max(1))
+    (budget / footprint).max(1)
 }
 
 fn current_job<'a>(
@@ -873,7 +884,9 @@ pub(super) fn download(
         upload_gate: policy.upload.clone(),
         local_upload_gate: upload_gate.clone(),
     });
-    let limit = peer_limit(config, &meta);
+    // Slots for every peer the memory budget holds; the peer limit in force
+    // decides how many connect, so a new limit applies to this download.
+    let capacity = peer_capacity(&meta);
     let claims = wire::piece_claims(&meta);
     // What new workers start from; renewed after the coordinator learns hashes.
     let mut shared = Arc::new(meta.clone());
@@ -882,10 +895,10 @@ pub(super) fn download(
     let mut ranked = Arc::new(Vec::new());
     let mut ranks = Vec::new();
     let mut rarity = vec![0u16; meta.count()];
-    let mut counted: Vec<Option<Vec<u8>>> = vec![None; limit];
-    let (events, receiver) = mpsc::sync_channel(limit);
+    let mut counted: Vec<Option<Vec<u8>>> = vec![None; capacity];
+    let (events, receiver) = mpsc::sync_channel(capacity);
     let mut group = Group {
-        workers: (0..limit).map(|_| None).collect(),
+        workers: (0..capacity).map(|_| None).collect(),
         events: Some(receiver),
         discovery: None,
         discovery_stop: Arc::new(AtomicBool::new(false)),
@@ -953,9 +966,16 @@ pub(super) fn download(
         retries.retain(|_, retry| *retry > Instant::now());
         // At most one connection and `claims` exclusive claims exist per slot.
         // A retired or panicking worker loses its claims when its slot is taken.
+        // No more than `limit` connect: peers over a lowered limit leave once
+        // idle, below.
+        let limit = limited(policy.tuning.max_peers(), capacity);
+        let mut connected = group.workers.iter().flatten().count();
         for slot in 0..limit {
             if group.workers[slot].is_some() {
                 continue;
+            }
+            if connected >= limit {
+                break;
             }
             let accepted = waiting.pop().map(|(peer, _)| peer);
             let address = match &accepted {
@@ -1023,6 +1043,7 @@ pub(super) fn download(
                     idle_since: Instant::now(),
                     received: 0,
                 });
+                connected += 1;
             }
         }
         let event = group
@@ -1168,10 +1189,20 @@ pub(super) fn download(
             .map(|index| rarity[index])
             .min()
             .unwrap_or(0);
-        for slot in 0..limit {
+        let mut connected = workers;
+        for slot in 0..capacity {
             let Some(worker) = group.workers[slot].as_mut() else {
                 continue;
             };
+            // Over a lowered limit, a peer takes no new piece and leaves
+            // once it holds none.
+            if connected > limit && slot >= limit {
+                if worker.claims.is_empty() {
+                    retire_peer(&mut group, slot, &mut quarantine, &mut retries, false);
+                    connected -= 1;
+                }
+                continue;
+            }
             let Some(availability) = &worker.availability else {
                 continue;
             };
@@ -1488,6 +1519,12 @@ mod tests {
             ..configuration(0)
         };
         assert_eq!(peer_limit(&unlimited, &small), 507);
+        // A running download keeps slots for its capacity; the limit in
+        // force, which settings may change, decides how many connect.
+        assert_eq!(peer_capacity(&small), 507);
+        assert_eq!(limited(0, 507), 507);
+        assert_eq!(limited(50, 507), 50);
+        assert_eq!(limited(600, 507), 507);
         // Bounded messages and the blocks requested ahead: a 4 MiB piece
         // includes two full payloads, even while results wait in the queue.
         let mut wide = metadata(8);

@@ -510,7 +510,7 @@ pub(super) fn run(
                     piece_on_disk(&meta, &base, index)
                 };
             point.next += 1;
-            pace(policy.mode.check_limit_bps, read, started, stop);
+            pace(policy.tuning.check_limit_bps(), read, started, stop);
             if shown.elapsed() >= SHOW_EVERY {
                 keep(context, &point, Some(point.next as f64 / count as f64))?;
                 shown = Instant::now();
