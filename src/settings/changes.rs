@@ -220,6 +220,8 @@ mod tests {
             r#"{"wanted":{"interval_secs":60}}"#,
             r#"{"series_packs":{"enabled":true},"updates":{"automatic":false}}"#,
             r#"{"poll_interval_ms":100,"max_attempts":3,"minimum_seeders":2}"#,
+            // Profiles, with how they read MULTi and the languages they prefer.
+            r#"{"selection":{"profiles":{"hd":{"multi_languages":["fr"],"preferred_languages":["vff"]}},"movie_profile":"hd","episode_profile":"hd"}}"#,
             // The listen address waits for the next start.
             r#"{"listen":"127.0.0.1:9999"}"#,
         ] {
