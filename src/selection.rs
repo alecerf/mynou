@@ -19,6 +19,8 @@ const LANGUAGES: &[&str] = &[
 ];
 /// The profile language resolved per title from TMDB's original language.
 pub const ORIGINAL: &str = "original";
+/// Preferred languages a profile may list; each takes two bits of the rank.
+const MAX_PREFERRED_LANGUAGES: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectionConfig {
@@ -195,6 +197,17 @@ pub struct Profile {
     /// match exactly; `original` is the title's own audio. The language
     /// decides before the quality.
     pub languages: Vec<String>,
+    /// The audio languages a release tagged MULTi holds when its name names
+    /// none, such as `fr` where MULTi releases are French and the original
+    /// audio. Empty: a bare MULTi tells no language.
+    pub multi_languages: Vec<String>,
+    /// Languages a release should have without being refused for lacking
+    /// them. After [`Self::languages`] they rank releases, the first ones
+    /// counting most, before the quality; a file whose name shows it lacks
+    /// one has not reached the cutoff. A name that cannot tell, such as
+    /// French without its dub for VFF, ranks between the two and lets the
+    /// cutoff be reached.
+    pub preferred_languages: Vec<String>,
     pub allow_unknown_resolution: bool,
     pub allow_unknown_source: bool,
     pub allow_unknown_codec: bool,
@@ -221,6 +234,8 @@ impl Default for Profile {
             sources: Vec::new(),
             codecs: Vec::new(),
             languages: Vec::new(),
+            multi_languages: Vec::new(),
+            preferred_languages: Vec::new(),
             allow_unknown_resolution: false,
             allow_unknown_source: false,
             allow_unknown_codec: false,
@@ -351,6 +366,35 @@ impl Profile {
             }
             score_rules.push(ScoreRule { terms, score });
         }
+        let languages = choices(value, "languages", LANGUAGES)?;
+        let multi_languages = choices(value, "multi_languages", LANGUAGES)?;
+        if multi_languages
+            .iter()
+            .any(|language| language == ORIGINAL || language == "vostfr")
+        {
+            return Err(
+                "Selection: multi_languages takes audio languages: MULTi always holds the original audio, and counts as VOSTFR once it holds French"
+                    .into(),
+            );
+        }
+        let preferred_languages = choices(value, "preferred_languages", LANGUAGES)?;
+        if preferred_languages.len() > MAX_PREFERRED_LANGUAGES {
+            return Err("Selection: preferred_languages holds at most 4 languages".into());
+        }
+        if preferred_languages
+            .iter()
+            .any(|language| language == ORIGINAL)
+        {
+            return Err("Selection: the original language can be required, not preferred".into());
+        }
+        if preferred_languages
+            .iter()
+            .any(|language| languages.contains(language))
+        {
+            return Err(
+                "Selection: a preferred language must not also be one of the languages".into(),
+            );
+        }
         Ok(Self {
             label,
             cutoff_source,
@@ -369,7 +413,9 @@ impl Profile {
             },
             sources: choices(value, "sources", SOURCES)?,
             codecs: choices(value, "codecs", CODECS)?,
-            languages: choices(value, "languages", LANGUAGES)?,
+            languages,
+            multi_languages,
+            preferred_languages,
             allow_unknown_resolution: boolean(value, "allow_unknown_resolution")?,
             allow_unknown_source: boolean(value, "allow_unknown_source")?,
             allow_unknown_codec: boolean(value, "allow_unknown_codec")?,
@@ -450,6 +496,15 @@ impl Profile {
         if let Some(mode) = self.language_mode {
             value.insert("language_mode", mode.as_str());
         }
+        // Written only when set, so that other profiles keep their documents.
+        for (field, languages) in [
+            ("multi_languages", &self.multi_languages),
+            ("preferred_languages", &self.preferred_languages),
+        ] {
+            if !languages.is_empty() {
+                value.insert(field, strings(languages));
+            }
+        }
         value
     }
 
@@ -494,6 +549,10 @@ impl Profile {
                 }
             })
         {
+            return false;
+        }
+        // Nor while its name shows it lacks a preferred one.
+        if !assessment.missing_preferred.is_empty() {
             return false;
         }
         match (current, cutoff) {
@@ -730,7 +789,8 @@ impl Profile {
         media_title: &str,
         original: Original<'_>,
     ) -> Assessment {
-        let (attributes, suffix, invalid) = parse_attributes(release_title, media_title);
+        let (attributes, suffix, invalid) =
+            parse_attributes(release_title, media_title, &self.multi_languages);
         let mut reasons = Vec::new();
         if invalid.global {
             reasons.extend(attributes.issues.iter().cloned());
@@ -794,7 +854,7 @@ impl Profile {
         );
         let mode = self.effective_language_mode();
         let mut original_audio = None;
-        let language = if mode == LanguageMode::Any {
+        let required = if mode == LanguageMode::Any {
             0
         } else {
             if let Original::Title(code) = original
@@ -839,6 +899,18 @@ impl Profile {
             }
             language_rank(&matched)
         };
+        // Each preferred language takes two bits after the required ones.
+        let mut missing_preferred = Vec::new();
+        let language = self
+            .preferred_languages
+            .iter()
+            .fold(required, |rank, language| {
+                let presence = Presence::of(language, &attributes, original);
+                if presence == Presence::Lacking {
+                    missing_preferred.push(language.clone());
+                }
+                (rank << 2) | presence as u32
+            });
         let episode_title = episode_title_positions(&suffix);
         let revision = suffix
             .iter()
@@ -862,6 +934,46 @@ impl Profile {
             },
             attributes,
             original: original_audio,
+            missing_preferred,
+        }
+    }
+}
+
+/// What a release name tells of a preferred language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Presence {
+    /// The name shows the release lacks it.
+    Lacking = 0,
+    /// The name names no audio language, or French without its dub for a
+    /// dub, or the original audio of a title whose language is unknown.
+    Unknown = 1,
+    Present = 2,
+}
+
+impl Presence {
+    fn of(language: &str, attributes: &Attributes, original: Original<'_>) -> Self {
+        let tagged = &attributes.languages;
+        if matches_language(language, tagged) {
+            return Self::Present;
+        }
+        let dub = matches!(language, "vff" | "vfq" | "vfi");
+        // VO, MULTi and VOSTFR hold the original audio: the title's own
+        // language, never a dub.
+        let holds_original =
+            attributes.multi || attributes.vo || tagged.iter().any(|tag| tag == "vostfr");
+        if holds_original && !dub {
+            match original {
+                Original::Title(Some(code)) if release_language(code) == language => {
+                    return Self::Present;
+                }
+                Original::Title(Some(_)) => {}
+                _ => return Self::Unknown,
+            }
+        }
+        if (tagged.is_empty() && !attributes.vo) || (dub && tagged.iter().any(|tag| tag == "fr")) {
+            Self::Unknown
+        } else {
+            Self::Lacking
         }
     }
 }
@@ -1122,6 +1234,8 @@ pub struct Assessment {
     /// Whether the release holds the title's original audio, when the
     /// profile asks for it and the title is known.
     pub original: Option<OriginalAudio>,
+    /// The profile's preferred languages the release's name shows it lacks.
+    pub missing_preferred: Vec<String>,
 }
 
 impl Assessment {
@@ -1134,6 +1248,9 @@ impl Assessment {
         ]);
         if let Some(original) = &self.original {
             value.insert("original", original.to_json());
+        }
+        if !self.missing_preferred.is_empty() {
+            value.insert("missing_preferred", strings(&self.missing_preferred));
         }
         value
     }
@@ -1342,9 +1459,12 @@ struct InvalidMarkers {
     codec: bool,
 }
 
+/// `multi_languages` are the languages a bare MULTi holds
+/// ([`Profile::multi_languages`]).
 fn parse_attributes(
     release_title: &str,
     media_title: &str,
+    multi_languages: &[String],
 ) -> (Attributes, Vec<String>, InvalidMarkers) {
     let mut attributes = Attributes::default();
     let mut invalid = InvalidMarkers::default();
@@ -1430,13 +1550,6 @@ fn parse_attributes(
     attributes.resolution = unique_marker(resolutions, "resolution", &mut attributes.issues);
     attributes.source = unique_marker(sources, "source", &mut attributes.issues).map(str::to_owned);
     attributes.codec = unique_marker(codecs, "codec", &mut attributes.issues).map(str::to_owned);
-    // A generic French tag alongside an explicit dub adds no extra audio track.
-    if languages
-        .iter()
-        .any(|language| matches!(*language, "vff" | "vfq" | "vfi"))
-    {
-        languages.remove("fr");
-    }
     let tagged = |tag: &str| {
         suffix
             .iter()
@@ -1445,6 +1558,22 @@ fn parse_attributes(
     };
     attributes.multi = tagged("multi");
     attributes.vo = tagged("vo");
+    // A MULTi naming no audio language holds those the profile gives it; an
+    // explicit tag such as MULTi.VFQ says which.
+    if attributes.multi && languages.iter().all(|language| *language == "vostfr") {
+        languages.extend(
+            LANGUAGES
+                .iter()
+                .filter(|known| multi_languages.iter().any(|language| language == *known)),
+        );
+    }
+    // A generic French tag alongside an explicit dub adds no extra audio track.
+    if languages
+        .iter()
+        .any(|language| matches!(*language, "vff" | "vfq" | "vfi"))
+    {
+        languages.remove("fr");
+    }
     // MULTi holds the original audio beside the French one, with French
     // subtitles in practice: it counts as VOSTFR too.
     if attributes.multi
@@ -2727,6 +2856,220 @@ mod tests {
             assert_eq!(attributes.languages, languages, "{title}");
             assert_eq!(attributes.source.as_deref(), Some(source), "{title}");
         }
+    }
+
+    #[test]
+    fn a_bare_multi_holds_the_profile_multi_languages() {
+        let plain = Profile::default();
+        let french = parse_profile(r#"{"multi_languages":["fr"]}"#);
+        let languages = |p: &Profile, tags: &str| {
+            p.assess(&format!("Show S01E01 {tags} 1080p WEB H264-GRP"), "Show")
+                .attributes
+                .languages
+        };
+        // Alone, MULTi tells no language.
+        assert!(languages(&plain, "MULTi").is_empty());
+        assert!(
+            plain
+                .assess("Show S01E01 MULTi 1080p", "Show")
+                .attributes
+                .multi
+        );
+        // With the setting, it holds French, and counts as VOSTFR as MULTi
+        // with French does.
+        assert_eq!(languages(&french, "MULTi"), ["fr", "vostfr"]);
+        assert_eq!(
+            languages(&french, "MULTi"),
+            languages(&plain, "MULTi FRENCH")
+        );
+        assert_eq!(languages(&french, "MULTi SUBFRENCH"), ["fr", "vostfr"]);
+        // An explicit audio tag wins.
+        assert_eq!(languages(&french, "MULTi VFQ"), ["vfq", "vostfr"]);
+        assert_eq!(languages(&french, "MULTi VFF"), ["vff", "vostfr"]);
+        assert_eq!(languages(&french, "MULTi VF2"), ["vff", "vfq", "vostfr"]);
+        assert_eq!(languages(&french, "MULTi ENGLISH"), ["en"]);
+        // Only MULTi does: VOSTFR, VO and untagged releases stay as they are.
+        assert_eq!(languages(&french, "VOSTFR"), ["vostfr"]);
+        assert!(languages(&french, "VO").is_empty());
+        assert!(languages(&french, "").is_empty());
+        // A dub, and a generic French beside it, keep only the dub.
+        let dubs = parse_profile(r#"{"multi_languages":["fr","vff"]}"#);
+        assert_eq!(languages(&dubs, "MULTi"), ["vff", "vostfr"]);
+    }
+
+    #[test]
+    fn multi_languages_let_a_bare_multi_meet_required_languages() {
+        let profile = |multi: &str| {
+            parse_profile(&format!(
+                r#"{{"resolutions":[1080],"cutoff_resolution":1080,"cutoff_source":"web-dl","sources":["bluray","web-dl","webrip"],"languages":["original","fr"],"language_mode":"require","allow_unknown_language":false{multi}}}"#
+            ))
+        };
+        let (plain, french) = (profile(""), profile(r#","multi_languages":["fr"]"#));
+        let english = |p: &Profile, title: &str| p.assess_for(title, "Show", Some("en"));
+        let bare = "Show S01E01 MULTi 1080p WEB H264-GRP";
+        let refused = english(&plain, bare);
+        assert!(!refused.accepted);
+        assert_eq!(refused.reasons, ["Language is unknown"]);
+        let accepted = english(&french, bare);
+        assert!(accepted.accepted, "{:?}", accepted.reasons);
+        assert!(accepted.original.as_ref().unwrap().audio);
+        assert!(french.cutoff_reached(&accepted));
+        // An explicit dub is accepted either way, and stays that dub.
+        let quebec = "Show S01E01 MULTi VFQ 1080p WEB H264-GRP";
+        for p in [&plain, &french] {
+            let assessment = english(p, quebec);
+            assert!(assessment.accepted);
+            assert_eq!(assessment.attributes.languages, ["vfq", "vostfr"]);
+        }
+        // VOSTFR has no French audio, with or without the setting.
+        for p in [&plain, &french] {
+            let vostfr = english(p, "Show S01E01 VOSTFR 1080p WEB H264-GRP");
+            assert_eq!(
+                vostfr.reasons,
+                ["The release lacks some of the profile's languages"]
+            );
+        }
+        // A French film: its MULTi is its own French audio beside a dub.
+        let film = |p: &Profile, title: &str| p.assess_for(title, "Film", Some("fr"));
+        let multi = "Film 2024 MULTi 1080p BluRay x264-GRP";
+        assert!(!film(&plain, multi).accepted);
+        assert!(film(&french, multi).accepted);
+        assert!(film(&plain, "Film 2024 FRENCH 1080p BluRay x264-GRP").accepted);
+        assert!(!film(&french, "Film 2024 VOSTFR 1080p BluRay x264-GRP").accepted);
+    }
+
+    #[test]
+    fn multi_and_preferred_languages_are_validated_and_round_trip() {
+        let p = parse_profile(
+            r#"{"languages":["original","fr"],"language_mode":"require","multi_languages":["fr"],"preferred_languages":["vff","en"]}"#,
+        );
+        assert_eq!(p.multi_languages, ["fr"]);
+        assert_eq!(p.preferred_languages, ["vff", "en"]);
+        let json = p.to_json();
+        assert_eq!(Profile::from_json(&json).unwrap(), p);
+        assert!(json.get("multi_languages").is_some());
+        // Unset, they stay out of the document.
+        let plain = Profile::default().to_json();
+        assert!(plain.get("multi_languages").is_none());
+        assert!(plain.get("preferred_languages").is_none());
+        let config = SelectionConfig::from_json(
+            &json::parse(&format!(
+                r#"{{"profiles":{{"hd":{}}},"movie_profile":"hd","episode_profile":"hd"}}"#,
+                json::stringify(&json)
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config.profiles["hd"], p);
+        assert_eq!(
+            SelectionConfig::from_json(&config.to_json()).unwrap(),
+            config
+        );
+        for invalid in [
+            r#"{"multi_languages":["original"]}"#,
+            r#"{"multi_languages":["vostfr"]}"#,
+            r#"{"multi_languages":["xx"]}"#,
+            r#"{"multi_languages":["fr","fr"]}"#,
+            r#"{"multi_languages":"fr"}"#,
+            r#"{"preferred_languages":["original"]}"#,
+            r#"{"preferred_languages":["xx"]}"#,
+            r#"{"preferred_languages":["vff","vff"]}"#,
+            r#"{"preferred_languages":["en","de","es","it","ja"]}"#,
+            r#"{"languages":["vff"],"preferred_languages":["vff"]}"#,
+        ] {
+            assert!(
+                Profile::from_json(&json::parse(invalid).unwrap()).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_preferred_language_ranks_before_the_quality_without_being_required() {
+        let p = parse_profile(
+            r#"{"resolutions":[2160],"cutoff_resolution":2160,"cutoff_source":"web-dl","sources":["bluray","web-dl","webrip"],"languages":["original","fr"],"language_mode":"require","multi_languages":["fr"],"preferred_languages":["vff"]}"#,
+        );
+        let assess = |title: &str| p.assess_for(title, "Film", Some("en"));
+        let vff_web = "Film 2024 MULTi VFF 2160p WEB-DL x265-GRP";
+        let vfq_bluray = "Film 2024 MULTi VFQ 2160p BluRay x265-GRP";
+        let vfi_web = "Film 2024 MULTi VFI 2160p WEB-DL x265-GRP";
+        let bare_web = "Film 2024 MULTi 2160p WEB-DL x265-GRP";
+        let french_web = "Film 2024 MULTi FRENCH 2160p WEB-DL x265-GRP";
+        let bare_webrip = "Film 2024 MULTi 2160p WEBRip x265-GRP";
+        // Lacking it refuses nothing.
+        for title in [vff_web, vfq_bluray, vfi_web, bare_web, french_web] {
+            assert!(assess(title).accepted, "{title}");
+        }
+        // VFF first, whatever the source; a name that cannot tell comes
+        // between, as a known dub that is not VFF comes last.
+        assert!(assess(vff_web).rank > assess(vfq_bluray).rank);
+        assert!(assess(bare_web).rank > assess(vfq_bluray).rank);
+        assert!(assess(vff_web).rank > assess(bare_web).rank);
+        assert_eq!(assess(bare_web).rank, assess(french_web).rank);
+        assert_eq!(
+            assess(vfq_bluray).rank.language,
+            assess(vfi_web).rank.language
+        );
+        // A file that shows it lacks it has not reached the cutoff; one
+        // that cannot tell has.
+        assert_eq!(assess(vfi_web).missing_preferred, ["vff"]);
+        assert!(!p.cutoff_reached(&assess(vfi_web)));
+        assert!(!p.cutoff_reached(&assess(vfq_bluray)));
+        assert!(p.cutoff_reached(&assess(vff_web)));
+        assert!(p.cutoff_reached(&assess(bare_web)));
+        assert!(p.cutoff_reached(&assess(french_web)));
+        assert!(!p.cutoff_reached(&assess(bare_webrip)));
+        let json = assess(vfi_web).to_json();
+        assert_eq!(
+            json.get("missing_preferred"),
+            Some(&Value::Array(vec!["vff".into()]))
+        );
+        assert!(assess(vff_web).to_json().get("missing_preferred").is_none());
+        // So VFF replaces a known other dub at the quality cutoff, and only that.
+        let upgrade = |to: &str, from: &str| p.is_upgrade(&assess(to), &assess(from), to, from);
+        assert!(upgrade(vff_web, vfi_web));
+        assert!(upgrade(vff_web, vfq_bluray));
+        assert!(!upgrade(vff_web, bare_web));
+        assert!(!upgrade(vfq_bluray, bare_web));
+        assert!(upgrade(vff_web, bare_webrip));
+        // A file another program judged gives way to a better quality only.
+        let quality =
+            |to: &str, from: &str| p.is_quality_upgrade(&assess(to), &assess(from), to, from);
+        assert!(!quality(vff_web, vfi_web));
+        assert!(quality(
+            "Film 2024 MULTi VFF 2160p BluRay x265-GRP",
+            vfi_web
+        ));
+        // Without a language profile, the preference still ranks.
+        let any = parse_profile(r#"{"preferred_languages":["vff"]}"#);
+        assert!(
+            any.assess("Film 2024 VFF 1080p", "Film").rank
+                > any.assess("Film 2024 VFQ 2160p", "Film").rank
+        );
+    }
+
+    #[test]
+    fn a_preferred_original_language_is_read_from_the_original_audio() {
+        let p = parse_profile(r#"{"preferred_languages":["en"]}"#);
+        let english = |title: &str| p.assess_for(title, "Film", Some("en"));
+        // MULTi, VO and VOSTFR hold an English film's English audio.
+        for tags in ["MULTi", "MULTi VFF", "VO", "VOSTFR", "ENGLISH", ""] {
+            let assessment = english(&format!("Film 2024 {tags} 1080p"));
+            assert!(assessment.missing_preferred.is_empty(), "{tags}");
+        }
+        assert_eq!(english("Film 2024 FRENCH 1080p").missing_preferred, ["en"]);
+        // A German film's MULTi may hold English or not, as may any MULTi
+        // of a title whose language is unknown; one that names its other
+        // audio does not.
+        let german = |title: &str| p.assess_for(title, "Film", Some("de"));
+        let unknown = p.assess_for("Film 2024 MULTi 1080p", "Film", None);
+        assert!(german("Film 2024 MULTi 1080p").missing_preferred.is_empty());
+        assert!(unknown.missing_preferred.is_empty());
+        let named = german("Film 2024 MULTi VFF 1080p");
+        assert_eq!(named.missing_preferred, ["en"]);
+        assert!(english("Film 2024 MULTi 1080p").rank > unknown.rank);
+        assert_eq!(german("Film 2024 MULTi 1080p").rank, unknown.rank);
+        assert!(unknown.rank > named.rank);
     }
 
     #[test]

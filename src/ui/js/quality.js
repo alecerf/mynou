@@ -29,6 +29,10 @@ const AUDIO = [
   ...LANGUAGES.filter(([value]) => value !== 'fr').map(([value, label]) => [value, label, null]),
 ];
 const FRENCH = new Set(['vff', 'vfq', 'vfi', 'fr', 'vostfr']);
+// Audio a bare MULTI can stand for: neither the original audio, which it
+// always holds, nor VOSTFR, which comes with French.
+const MULTI_AUDIO = AUDIO.filter(([key]) => key !== 'original' && key !== 'vostfr');
+const MAX_PREFERRED = 4;
 const audioGroup = (key) => (key === 'original' ? 'title' : FRENCH.has(key) ? 'french' : 'other');
 const audioName = (value) => AUDIO.find(([key]) => key === value)?.[1] ?? languageName(value);
 /** What a list of profile languages reads as: "VFF and VOSTFR", all of them needed. */
@@ -77,6 +81,8 @@ export function profileSummary(profile) {
     const name = languagesName(languages);
     parts.push(mode === 'require' ? `${name} required` : `${name} first`);
   }
+  if (profile.preferred_languages?.length) parts.push(`${languagesName(profile.preferred_languages)} preferred`);
+  if (profile.multi_languages?.length) parts.push(`MULTI read as ${languagesName(profile.multi_languages)}`);
   if (hasExtra(profile, 'prefer', MULTI)) parts.push('MULTI first');
   if (profile.max_mb_per_hour) parts.push(`up to ${Math.round((profile.max_mb_per_hour / GB) * 10) / 10} GB per hour`);
   // "Prefer HDR" reads "prefer HDR" mid-sentence; acronyms keep their case.
@@ -316,20 +322,11 @@ function cutoffChoice(id, profile, update, hooks) {
   return h('span', { class: 'cutoff-choice' }, resolution, source);
 }
 
-/** The languages, in a few plain rows: those a release must have, then what
-    happens to a release missing some. Rows that do not apply stay hidden. */
-function audioRows(id, row, profile, update, hooks) {
-  const chosen = () => profile.languages ?? [];
+/** An ordered list of languages, the first ones counting most, with a menu
+    to add one of those `offered` gives; `prompt` names the menu's first entry. */
+function languageList(selectId, chosen, set, offered, prompt) {
   const list = h('ol', { class: 'audio-list' });
-  const add = h('select', { id: id('lang'), class: 'audio-add', 'aria-label': 'Add a language' });
-  const set = (languages) => {
-    // The first language turns the choice on; none means any language.
-    if (!chosen().length && languages.length) profile.language_mode = 'prefer';
-    profile.languages = languages;
-    if (!languages.length) Object.assign(profile, { language_mode: 'any', allow_unknown_language: true });
-    paint();
-    update();
-  };
+  const add = h('select', { id: selectId, class: 'audio-add', 'aria-label': 'Add a language' });
   const paint = () => {
     const languages = chosen();
     list.replaceChildren(...languages.map((value, index) => {
@@ -348,17 +345,51 @@ function audioRows(id, row, profile, update, hooks) {
           h('button', { type: 'button', class: 'icon-button', 'aria-label': `Remove ${audioName(value)}`, onclick: () => set(languages.filter((v) => v !== value)) }, icon('close'))));
     }));
     list.hidden = !languages.length;
+    const left = offered();
     const group = (key, label) => {
-      const left = AUDIO.filter(([value]) => audioGroup(value) === key && !languages.includes(value))
+      const options = left.filter(([value]) => audioGroup(value) === key)
         .map(([value, name, detail]) => h('option', { value }, detail ? `${name} · ${detail}` : name));
-      return left.length ? h('optgroup', { label }, left) : null;
+      return options.length ? h('optgroup', { label }, options) : null;
     };
-    add.replaceChildren(h('option', { value: '' }, languages.length ? 'Also needed…' : 'Any language. Add one…'),
+    add.replaceChildren(h('option', { value: '' }, prompt(languages)),
       ...[group('title', 'Each title'), group('french', 'French'), group('other', 'Other languages')].filter(Boolean));
     add.value = '';
+    add.hidden = !left.length;
   };
   add.addEventListener('change', (event) => { event.stopPropagation(); if (add.value) set([...chosen(), add.value]); });
   paint();
+  return { node: h('div', { class: 'audio-choice' }, list, add), paint };
+}
+
+/** The languages, in a few plain rows: those a release must have, then what
+    happens to a release missing some, those it should rather have, and what
+    a bare MULTI holds. Rows that do not apply stay hidden. */
+function audioRows(id, row, profile, update, hooks) {
+  const chosen = () => profile.languages ?? [];
+  const preferred = () => profile.preferred_languages ?? [];
+  const set = (languages) => {
+    // The first language turns the choice on; none means any language.
+    if (!chosen().length && languages.length) profile.language_mode = 'prefer';
+    profile.languages = languages;
+    if (!languages.length) Object.assign(profile, { language_mode: 'any', allow_unknown_language: true });
+    // A language needed is no longer only preferred.
+    if (preferred().some((value) => languages.includes(value))) {
+      profile.preferred_languages = preferred().filter((value) => !languages.includes(value));
+      prefer.paint();
+    }
+    needed.paint();
+    update();
+  };
+  const needed = languageList(id('lang'), chosen, set,
+    () => AUDIO.filter(([value]) => !chosen().includes(value)),
+    (languages) => (languages.length ? 'Also needed…' : 'Any language. Add one…'));
+  const prefer = languageList(id('lang-prefer'), preferred, (languages) => {
+    profile.preferred_languages = languages;
+    prefer.paint();
+    update();
+  }, () => (preferred().length >= MAX_PREFERRED ? []
+    : AUDIO.filter(([value]) => value !== 'original' && !chosen().includes(value) && !preferred().includes(value))),
+  (languages) => (languages.length ? 'Also preferred…' : 'None. Add one…'));
 
   const choice = (options, current, pick) => h('div', { class: 'segmented', role: 'group' }, options.map(([value, label]) =>
     h('button', { type: 'button', 'aria-pressed': String(value === current()), dataset: { value }, onclick: () => pick(value) }, label)));
@@ -370,10 +401,26 @@ function audioRows(id, row, profile, update, hooks) {
   });
   const unknown = check(id('lang-unknown'), profile.allow_unknown_language !== false, (on) => { profile.allow_unknown_language = on; update(); });
   const multi = check(id('multi'), hasExtra(profile, 'prefer', MULTI), (on) => { setExtra(profile, 'prefer', MULTI, on); update(); });
+  // What a release marked MULTI and no audio language holds, besides the original audio.
+  const reading = h('select', { id: id('multi-means') });
+  const paintReading = () => {
+    const current = (profile.multi_languages ?? []).join(',');
+    const known = MULTI_AUDIO.some(([key]) => key === current);
+    reading.replaceChildren(h('option', { value: '', selected: !current }, 'Nothing more'),
+      ...MULTI_AUDIO.map(([value, name]) => h('option', { value, selected: value === current }, name)),
+      ...(current && !known ? [h('option', { value: current, selected: true }, languagesName(profile.multi_languages))] : []));
+  };
+  reading.addEventListener('change', () => {
+    profile.multi_languages = reading.value ? reading.value.split(',') : [];
+    update();
+  });
+  paintReading();
   const rows = [
-    row(id('lang'), 'Languages', "A release needs every one: VFF and VOSTFR take a release with both, such as MULTi.VFF. Original language is each title's own audio: an English film then needs VO, MULTi or VOSTFR, or no language tag; a French film, French audio. They decide before the quality: a 1080p with both beats a 4K with VFF alone. None: any language.", h('div', { class: 'audio-choice' }, list, add)),
+    row(id('lang'), 'Languages', "A release needs every one: VFF and VOSTFR take a release with both, such as MULTi.VFF. Original language is each title's own audio: an English film then needs VO, MULTi or VOSTFR, or no language tag; a French film, French audio. They decide before the quality: a 1080p with both beats a 4K with VFF alone. None: any language.", needed.node),
     row(id('lang-others'), 'Missing some', 'Accepted: the release with most of them comes first, the first ones counting most, and an upgrade replaces it once a release has them all. Refused: only a release with every one is downloaded.', others),
-    row(id('lang-unknown'), 'MULTI and untagged', 'A release marked only MULTI, or without a language, does not say what it holds. On: they are accepted anyway.', unknown, true),
+    row(id('lang-unknown'), 'MULTI and untagged', 'A release without a language, or marked only MULTI when MULTI alone says nothing, does not say what it holds. On: it is accepted anyway.', unknown, true),
+    row(id('lang-prefer'), 'Preferred', 'Languages a release should rather have, without being refused for lacking them: after the ones needed, they come before the quality, so a VFF WEB-DL beats a VFQ Blu-ray. Upgrades go on while a file is known to lack one; a name that does not say, such as MULTI or FRENCH for VFF, ranks between and lets them stop. At most 4.', prefer.node),
+    row(id('multi-means'), 'MULTI alone holds', 'What a release marked MULTI and no audio language holds besides the original audio, where you download: French on French trackers. An explicit tag, such as MULTi.VFQ, still says which.', reading),
     row(id('multi'), 'MULTI first', 'Releases that also hold the original audio, such as MULTi.VFF, go before VFF alone.', multi, true),
   ];
   const [, othersRow, unknownRow] = rows;

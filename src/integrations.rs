@@ -4525,6 +4525,7 @@ mod tests {
             },
             attributes: Default::default(),
             original: None,
+            missing_preferred: Vec::new(),
         };
         let low = [0; 32];
         let high = [255; 32];
