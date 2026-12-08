@@ -101,9 +101,8 @@ function setExtra(profile, kind, rules, on) {
 }
 
 /** Words the operator typed, apart from the named preferences. */
-const preferWords = (profile) => (profile.score_rules ?? [])
-  .filter((rule) => rule.score > 0 && !(rule.terms?.length === 1 && EXTRA_TERMS.has(rule.terms[0])))
-  .map((rule) => rule.terms.join(' '));
+const typedRule = (rule) => rule.score > 0 && !(rule.terms?.length === 1 && EXTRA_TERMS.has(rule.terms[0]));
+const preferWords = (profile) => (profile.score_rules ?? []).filter(typedRule).map((rule) => rule.terms.join(' '));
 const avoidWords = (profile) => (profile.blocked_terms ?? []).filter((term) => !EXTRA_TERMS.has(term));
 
 /** A fresh profile, a copy of `from` when given. */
@@ -415,8 +414,10 @@ function setWords(profile, kind, list) {
     profile.blocked_terms = [...(profile.blocked_terms ?? []).filter((term) => EXTRA_TERMS.has(term)), ...list];
     return;
   }
-  const extras = (profile.score_rules ?? []).filter((rule) => rule.terms?.length === 1 && EXTRA_TERMS.has(rule.terms[0]));
-  profile.score_rules = [...extras, ...list.map((term) => ({ terms: [term], score: PREFER_SCORE }))];
+  // Rules the field does not show, such as the named preferences or a
+  // negative score written in the settings, stay as they are.
+  const kept = (profile.score_rules ?? []).filter((rule) => !typedRule(rule));
+  profile.score_rules = [...kept, ...list.map((term) => ({ terms: [term], score: PREFER_SCORE }))];
 }
 
 /** Tries the profile as it is being edited on a real search, saving nothing. */
