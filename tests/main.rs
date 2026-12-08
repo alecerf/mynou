@@ -29,6 +29,7 @@ mod feed_watching;
 mod http_connector;
 mod import_layout;
 mod indexer_authentication;
+mod indexer_links;
 mod integrations;
 mod irc_authentication;
 mod irc_connections;
