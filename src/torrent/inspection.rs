@@ -1,6 +1,7 @@
 //! Metadata-only discovery: no transfer queue, payload request, or disk write.
 use super::{
-    RateGate, Source, TransferCounters, discovery, metainfo::Meta, transport::Network, wire,
+    RateGate, Source, TransferCounters, discovery, metainfo::Meta, rejected_status,
+    transport::Network, wire,
 };
 use crate::Result;
 use std::{
@@ -78,8 +79,16 @@ pub fn inspect_metadata(
 ) -> Result<TorrentMetadata> {
     network.publication()?;
     remaining(deadline)?;
-    let mut source = Source::parse_with_deadline(network, source, Some(deadline))
-        .map_err(|_| "Torrent source metadata could not be read or authenticated")?;
+    // A link's refusal keeps its status, which names no key; any other
+    // error stays general.
+    let mut source =
+        Source::parse_with_deadline(network, source, Some(deadline)).map_err(|error| {
+            if rejected_status(&error).is_some() {
+                error
+            } else {
+                "Torrent source metadata could not be read or authenticated".into()
+            }
+        })?;
     let id = source.id();
     if let Some(meta) = source.meta.take() {
         let _publication = network.publication()?;

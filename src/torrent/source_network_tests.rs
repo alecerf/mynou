@@ -160,6 +160,62 @@ fn denied_remote_http_and_https_never_fall_back_to_a_direct_trap() {
 }
 
 #[test]
+fn a_refused_metadata_link_keeps_its_status_and_neither_its_key_nor_the_body() {
+    let link = "http://tracker.invalid/download.php?id=7&passkey=0123456789abcdef";
+    for status in [403, 404, 429, 500] {
+        let network = Fake::default();
+        let refusal = format!(
+            "HTTP/1.1 {status} Refused\r\nContent-Length: 22\r\n\r\nYour passkey is banned"
+        );
+        network
+            .http
+            .replies
+            .lock()
+            .unwrap()
+            .extend([refusal.clone().into_bytes(), refusal.into_bytes()]);
+        let expected = format!("Metadata download was rejected (HTTP {status})");
+        // A transfer reads its source this way before it is added.
+        let error = Source::parse(&network, link).err().unwrap();
+        assert_eq!(error, expected);
+        assert_eq!(rejected_status(&error), Some(status));
+        // Metadata inspection, for packs and pasted links, keeps it too.
+        assert_eq!(
+            inspect_metadata(&network, link, end()).unwrap_err(),
+            expected
+        );
+        assert_eq!(network.http.calls.lock().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn rejected_status_reads_a_metadata_refusal_only() {
+    assert_eq!(
+        rejected_status("Metadata download was rejected (HTTP 403)"),
+        Some(403)
+    );
+    assert_eq!(
+        rejected_status(&format!("{METADATA_REJECTED} (HTTP 503): try later")),
+        Some(503)
+    );
+    for other in [
+        "",
+        "Metadata download was rejected",
+        "Metadata download was rejected (HTTP )",
+        "Metadata download was rejected (HTTP 40",
+        "Metadata download was rejected (HTTP 4x3)",
+        "Metadata download was rejected (403)",
+        "Metadata download was rejected: HTTP 403",
+        "metadata download was rejected (HTTP 403)",
+        "IRC: Metadata download was rejected (HTTP 403)",
+        "Tracker rejected request (HTTP 403)",
+        "Indexer: response rejected",
+        "Torrent source metadata could not be read or authenticated",
+    ] {
+        assert_eq!(rejected_status(other), None, "{other}");
+    }
+}
+
+#[test]
 fn restored_magnet_names_and_ip_families_resolve_only_through_the_active_network() {
     let source = Source::parse_magnet_with_deadline(
         &magnet("&x.pe=peer.invalid:6881&x.pe=192.0.2.1:6881&x.pe=[2001:db8::1]:6881"),

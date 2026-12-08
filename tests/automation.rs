@@ -580,3 +580,73 @@ fn a_stop_during_a_step_spends_no_attempt_and_a_real_failure_counts() {
     assert!(failed.last_error.is_some());
     assert!(failed.next_attempt_at > 0, "retried later: {failed:?}");
 }
+
+/// A .torrent link with a key that answers its one request with `status`
+/// and a body of its own.
+fn refusing_link(status: u16) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://{}/download.php?id=7&passkey=0123456789abcdef",
+        listener.local_addr().unwrap()
+    );
+    let thread = thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut byte = [0];
+        while !request.ends_with(b"\r\n\r\n") && request.len() < 16_384 {
+            if stream.read_exact(&mut byte).is_err() {
+                return;
+            }
+            request.push(byte[0]);
+        }
+        let body = "Your passkey is banned";
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status} Refused\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    (url, thread)
+}
+
+#[test]
+fn a_refused_torrent_link_fails_its_job_with_the_http_status() {
+    let (url, link) = refusing_link(403);
+    let directory = Directory::new();
+    let mut config = local_config(&directory.0);
+    config.downloads_enabled = true;
+    let server = Server::open(config);
+    let request = Request {
+        kind: "movie".into(),
+        title: "Refused Link".into(),
+        year: 2026,
+        season: 0,
+        episode: 0,
+        source_path: None,
+        source_url: Some(url),
+        runtime_minutes: None,
+        source_numbering: None,
+        original_language: None,
+        tmdb_id: None,
+    };
+    let id = submit(&server, &request);
+    assert!(server.engine.tick().unwrap());
+    link.join().unwrap();
+    let job = lock(&server.engine.store)
+        .unwrap()
+        .get(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!((job.state.as_str(), job.attempts), ("failed", 1));
+    // The status tells a refusal from a missing file or a busy tracker; the
+    // link's key and the tracker's body stay out.
+    assert_eq!(
+        job.last_error.as_deref(),
+        Some("Metadata download was rejected (HTTP 403)")
+    );
+}

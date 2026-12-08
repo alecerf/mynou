@@ -128,6 +128,21 @@ struct Source {
     peers: Vec<String>,
     meta: Option<Meta>,
 }
+
+/// How an error for a .torrent link that answered other than with success
+/// begins; the status follows as " (HTTP NNN)".
+pub(crate) const METADATA_REJECTED: &str = "Metadata download was rejected";
+
+/// The HTTP status of a [`METADATA_REJECTED`] error, if it is one.
+pub(crate) fn rejected_status(error: &str) -> Option<u16> {
+    error
+        .strip_prefix(METADATA_REJECTED)?
+        .strip_prefix(" (HTTP ")?
+        .get(..3)?
+        .parse()
+        .ok()
+}
+
 pub(crate) struct TransferCounters {
     pub downloaded: AtomicU64,
     pub uploaded: AtomicU64,
@@ -467,8 +482,10 @@ impl Source {
                 );
             }
             let r = client.get(source)?;
+            // The status only: the link may carry a key, and the body is
+            // the tracker's.
             if r.status != 200 {
-                return Err("Metadata download was rejected".into());
+                return Err(format!("{METADATA_REJECTED} (HTTP {})", r.status));
             }
             r.body
         } else {
