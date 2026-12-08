@@ -1371,6 +1371,7 @@ fn parse_attributes(
     let mut languages = BTreeSet::new();
     let subtitle_languages = subtitle_language_positions(&suffix);
     let episode_title = episode_title_positions(&suffix);
+    let mut bare_web = false;
     for (index, token) in suffix.iter().enumerate() {
         let next = suffix.get(index + 1).map(String::as_str).unwrap_or("");
         let issues_before = attributes.issues.len();
@@ -1381,6 +1382,7 @@ fn parse_attributes(
         if let Some(source) = source_marker(token, next) {
             sources.insert(source);
         }
+        bare_web |= !episode_title[index] && bare_web_marker(&suffix, index);
         let issues_before = attributes.issues.len();
         if let Some(codec) = codec_marker(token, next, &mut attributes.issues) {
             codecs.insert(codec);
@@ -1415,6 +1417,10 @@ fn parse_attributes(
                 languages.extend(marked_languages.iter().copied());
             }
         }
+    }
+    // A bare WEB is a WEB-DL, but a weaker sign than an explicit source.
+    if bare_web && sources.is_empty() {
+        sources.insert("web-dl");
     }
     // Blu-ray remux is a single, more specific source, not two contradictory sources.
     if sources.contains("remux") {
@@ -1545,6 +1551,28 @@ fn source_marker(token: &str, next: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+/// Whether the bare `WEB` at `index` names a WEB-DL, as in `1080p.WEB.H264`
+/// or `FRENCH.WEB.x265`: a resolution, codec, language or other release
+/// marker stands beside it. Elsewhere it may be a word ("Web of Lies").
+fn bare_web_marker(tokens: &[String], index: usize) -> bool {
+    let next = tokens.get(index + 1).map(String::as_str).unwrap_or("");
+    if tokens[index] != "web" || matches!(next, "dl" | "rip") {
+        return false;
+    }
+    let marker = |at: usize| {
+        let Some(token) = tokens.get(at) else {
+            return false;
+        };
+        let next = tokens.get(at + 1).map(String::as_str).unwrap_or("");
+        let mut scratch = Vec::new();
+        resolution_marker(token, &mut scratch).is_some()
+            || codec_marker(token, next, &mut scratch).is_some()
+            || release_tag(token)
+            // A two-letter code is also a word ("It", "de", "en").
+            || (token.len() > 2 && !language_markers(token).is_empty())
+    };
+    marker(index + 1) || index.checked_sub(1).is_some_and(marker)
+}
 fn codec_marker(token: &str, next: &str, issues: &mut Vec<String>) -> Option<&'static str> {
     match token {
         "h264" | "x264" | "avc" | "h26410bit" | "x26410bit" => Some("h264"),
@@ -1598,6 +1626,7 @@ fn episode_title_positions(tokens: &[String]) -> Vec<bool> {
             let next = tokens.get(index + 1).map(String::as_str).unwrap_or("");
             resolution_marker(token, &mut scratch).is_some()
                 || source_marker(token, next).is_some()
+                || bare_web_marker(tokens, index)
                 || codec_marker(token, next, &mut scratch).is_some()
                 || release_tag(token)
                 || is_subtitle_marker(token)
@@ -2391,6 +2420,46 @@ mod tests {
         let episode = Profile::default().assess("Example 2026 2x03 1080p WEB-DL", "Example");
         assert!(episode.accepted, "{:?}", episode.reasons);
         assert_eq!(episode.attributes.resolution, Some(1080));
+    }
+
+    #[test]
+    fn a_bare_web_beside_a_release_marker_is_a_web_dl() {
+        let source = |title: &str| {
+            let assessment = Profile::default().assess(title, "Example");
+            assert!(assessment.accepted, "{title}: {:?}", assessment.reasons);
+            assessment.attributes.source
+        };
+        for title in [
+            "Example.S06E01.MULTi.VFF.1080p.WEB.EAC3.5.1.H264-GROUP",
+            "Example.2026.FRENCH.WEB.x265-GROUP",
+            "Example.S01E01.WEB.H264-GROUP",
+            "Example.2026.2160p.WEB",
+        ] {
+            assert_eq!(source(title).as_deref(), Some("web-dl"), "{title}");
+        }
+        // In an episode title, or with nothing beside it, it is a word.
+        assert_eq!(
+            source("Example.S01E03.Web.of.Lies.1080p.WEBRip.x264-GROUP").as_deref(),
+            Some("webrip")
+        );
+        assert_eq!(source("Example 2026 Web"), None);
+        // An explicit source is the stronger sign.
+        assert_eq!(
+            source("Example.S01E05.The.Web.1080p.WEBRip.x264-GROUP").as_deref(),
+            Some("webrip")
+        );
+        // So a WEBRip no longer replaces a bare WEB release it ranks below.
+        let p = parse_profile(
+            r#"{"resolutions":[1080],"cutoff_resolution":1080,"sources":["bluray","web-dl","webrip","hdtv"],"cutoff_source":"bluray","allow_unknown_source":true,"allow_unknown_codec":true}"#,
+        );
+        let kept = "Example.S06E01.MULTi.VFF.1080p.WEB.EAC3.5.1.H264-GROUP";
+        let offered = "Example.S06E01.Multi.VFF.1080p.WEBrip.EAC3.5.1.x265-OTHER";
+        let (offered_assessment, kept_assessment) =
+            (p.assess(offered, "Example"), p.assess(kept, "Example"));
+        assert!(!p.is_upgrade(&offered_assessment, &kept_assessment, offered, kept));
+        assert!(!p.is_quality_upgrade(&offered_assessment, &kept_assessment, offered, kept));
+        let bluray = "Example.S06E01.MULTi.VFF.1080p.BluRay.x264-OTHER";
+        assert!(p.is_upgrade(&p.assess(bluray, "Example"), &kept_assessment, bluray, kept));
     }
 
     #[test]
