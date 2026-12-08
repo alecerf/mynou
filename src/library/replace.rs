@@ -31,7 +31,7 @@ use crate::{
     store::{self, Job, RecordedRelease, Request},
 };
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -128,6 +128,33 @@ impl Replacements {
                 let target = &entry.target;
                 (target.job_id.as_deref(), &target.request, entry.status)
             })
+    }
+
+    /// Whether a replacement on its way names a file below `folder`, or an
+    /// episode of a series `series` holds the TMDB identifier of.
+    pub(super) fn busy_with(&self, folder: &Path, series: &BTreeSet<u64>) -> bool {
+        self.entries.iter().any(|entry| {
+            let target = &entry.target;
+            matches!(
+                entry.status,
+                WAITING | CHECKING | TO_SEARCH | SEARCHING | QUEUED
+            ) && (target.path.starts_with(folder)
+                || (target.request.kind == "episode"
+                    && target
+                        .request
+                        .tmdb_id
+                        .is_some_and(|id| series.contains(&id))))
+        })
+    }
+
+    /// Names the files below `from` by their place below `to`, the folder's
+    /// new name.
+    pub(super) fn moved(&mut self, from: &Path, to: &Path) {
+        for entry in &mut self.entries {
+            if let Some(path) = crate::organizer::moved_path(&entry.target.path, from, to) {
+                entry.target.path = path;
+            }
+        }
     }
 
     /// Adds the entries of one control, forgetting the oldest settled ones

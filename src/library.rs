@@ -3,6 +3,7 @@ mod check;
 mod files;
 mod groups;
 mod replace;
+mod seasons;
 mod titles;
 #[cfg(test)]
 mod tunnel_tests;
@@ -20,6 +21,7 @@ use crate::{
 pub(crate) use check::Check;
 pub use groups::GroupRequest;
 pub(crate) use replace::Replacements;
+pub(crate) use seasons::SeasonPass;
 use std::{
     fs,
     path::{Component, Path},
