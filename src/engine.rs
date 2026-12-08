@@ -5,6 +5,8 @@ mod import_tests;
 #[cfg(test)]
 mod kept_seeding_tests;
 mod readings;
+#[cfg(test)]
+mod refusal_tests;
 mod rows;
 mod startup;
 #[cfg(test)]
@@ -235,6 +237,55 @@ fn transfer_queue(mut value: Value) -> Value {
         );
     }
     value
+}
+
+/// Statuses with which a .torrent link refuses a download for good: its key
+/// is refused, or the torrent is gone. Asked again, it refuses again.
+const FINAL_LINK_STATUSES: [u16; 4] = [401, 403, 404, 410];
+
+/// How long a request waits before it asks a source that limits its rate
+/// again, when the source does not say.
+const RATE_LIMIT_SECS: u64 = 300;
+
+/// The indexer runtime's error for a source that limits its rate, such as
+/// after a 429: it holds the source back for the 429's Retry-After.
+const SOURCE_RATE_LIMITED: &str = "Indexer: source rate limit reached";
+
+/// Whether `error` says the release's .torrent link refused it for good.
+fn link_refused(error: &str) -> bool {
+    crate::torrent::rejected_status(error)
+        .is_some_and(|status| FINAL_LINK_STATUSES.contains(&status))
+}
+
+/// The indexer `job` takes its release from, if known.
+fn release_source(job: &Job) -> Option<&str> {
+    job.release
+        .as_ref()
+        .or_else(|| job.pack_origin.as_ref().map(|origin| &origin.release))?
+        .source_id
+        .as_deref()
+}
+
+/// When `error` says the release's source, `source` of `sources`, limits its
+/// rate, how long to wait before asking it again: what is left of the
+/// source's own cooldown, which follows its Retry-After, else
+/// [`RATE_LIMIT_SECS`].
+fn rate_limit_wait(
+    sources: &[crate::config::Source],
+    source: Option<&str>,
+    error: &str,
+) -> Option<u64> {
+    if crate::torrent::rejected_status(error) != Some(429) && error != SOURCE_RATE_LIMITED {
+        return None;
+    }
+    let cooldown = source
+        .and_then(|id| {
+            sources
+                .iter()
+                .find(|source| crate::indexers::feed::source_id(source) == id)
+        })
+        .and_then(crate::indexers::cooldown);
+    Some(cooldown.map_or(RATE_LIMIT_SECS, |left| left.as_secs().saturating_add(1)))
 }
 
 /// Logs the step a job just took: a download, an import, a failure. A job
@@ -1563,6 +1614,9 @@ impl Engine {
             return Ok(false);
         }
         let mut refused = None;
+        let mut search_again = false;
+        // The indexer and the link that refused the release for good.
+        let mut refused_link = None;
         let wanted = result.as_ref().err().and_then(|error| {
             crate::wanted::unfulfilled(error).filter(|_| crate::wanted::searchable(&job))
         });
@@ -1596,6 +1650,20 @@ impl Engine {
                 crate::disk::RETRY_SECS / 60,
                 job.id
             );
+        } else if let Err(error) = &result
+            && let Some(wait) = rate_limit_wait(&config.sources, release_source(&job), error)
+        {
+            // A source that limits its rate refuses no release: the request
+            // spends no attempt, and asks for the same link again once the
+            // source allows it.
+            job.state = "queued".into();
+            job.next_attempt_at = store::now().saturating_add(wait);
+            job.last_error = Some(error.clone());
+            crate::warn!(
+                "{}: {error}; trying again in {wait} s [job {}]",
+                job.request.title,
+                job.id
+            );
         } else if let (Err(error), Some(reason)) = (&result, wanted) {
             // No release yet, or no indexer to ask: wanted, not failed, and
             // no attempt spent. The wanted search tries again later.
@@ -1609,16 +1677,30 @@ impl Engine {
             } else {
                 0
             };
-            if error.starts_with(organizer::RUNTIME_MISMATCH)
+            let link = link_refused(&error);
+            if link
+                || error.starts_with(organizer::RUNTIME_MISMATCH)
                 || error.starts_with(crate::library::DAMAGED_DOWNLOAD)
             {
-                // The same file would be refused again: no automatic retry.
-                // The release is refused for this title; a retry searches
-                // for another one.
-                job.next_attempt_at = 0;
+                // The same file, or the same link, would be refused again:
+                // the release is refused for this title. A link refused for
+                // good leaves a request that searches by itself free to
+                // search for another release at its next attempt; else no
+                // automatic retry, and a retry searches for another one.
                 if let Some(release) = &job.release {
                     store::refuse_release(&mut job.rejected_releases, &release.title);
                     refused = Some(release.title.clone());
+                }
+                search_again = link && job.next_attempt_at > 0 && store::searches_again(&job);
+                if !search_again {
+                    job.next_attempt_at = 0;
+                }
+                // Cross-seeding would meet the same refusal: it sets the
+                // link aside too.
+                if link {
+                    refused_link = release_source(&job)
+                        .map(str::to_owned)
+                        .zip(job.acquisition_url.clone());
                 }
             }
             job.last_error = Some(error);
@@ -1637,8 +1719,22 @@ impl Engine {
         ) {
             store.release_lease(&job.id, &lease)?;
         }
+        if search_again {
+            job = store.search_again(&job.id)?;
+            crate::warn!(
+                "{}: {}; release {} refused for this title, searching for another in {} s [job {}]",
+                job.request.title,
+                job.last_error.as_deref().unwrap_or("download refused"),
+                refused.as_deref().unwrap_or_default(),
+                job.next_attempt_at.saturating_sub(store::now()),
+                job.id
+            );
+        }
         drop(store);
         drop(gate);
+        if let Some((indexer, url)) = &refused_link {
+            self.set_aside_link(indexer, url);
+        }
         log_step(&previous, &job);
         if job.state == "ready"
             && job.shared_file.is_none()

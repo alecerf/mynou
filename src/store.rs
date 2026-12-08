@@ -120,8 +120,9 @@ pub struct Job {
     /// How the last import went: where it was filed and why, the runtime
     /// check, skipped subtitles. Each note starts with a code.
     pub import_notes: Vec<String>,
-    /// Titles of releases refused for this title once downloaded (their file
-    /// did not match its runtime). Searches for it no longer pick them.
+    /// Titles of releases refused for this title: their file did not match
+    /// its runtime or was damaged, or their link refused the download for
+    /// good. Searches for it no longer pick them.
     pub rejected_releases: Vec<String>,
     /// When the last search that left this request wanted ran; 0 before.
     pub searched_at: u64,
@@ -153,6 +154,17 @@ pub fn refuse_release(refused: &mut Vec<String>, title: &str) {
         }
         refused.push(title);
     }
+}
+
+/// Whether `job`, whose release is refused, can search for another one by
+/// itself: a film or an episode Mynou searches for, bound to no other source,
+/// with nothing downloaded yet. Any other request would take the same release
+/// again.
+pub(crate) fn searches_again(job: &Job) -> bool {
+    let mut fresh = job.clone();
+    fresh.release = None;
+    fresh.acquisition_url = None;
+    job.release.is_some() && crate::wanted::searchable(&fresh)
 }
 
 /// Bounds the retirements one request can owe at the same time.
@@ -3416,6 +3428,37 @@ impl Store {
                 job.progress = 0.0;
             }
             db.commit_jobs(vec![job.clone()], "request retried")?;
+            Ok(job)
+        })
+    }
+
+    /// Sends a request that failed with its release refused back to search
+    /// for another release at its next attempt, as a retry does, without the
+    /// owner: it keeps its attempts, its wait and its error. Only a request
+    /// that [`searches_again`] qualifies.
+    pub fn search_again(&mut self, id: &str) -> Result<Job> {
+        self.mutate(|db| {
+            let mut job = db.get(id)?.ok_or_else(|| "unknown job".to_owned())?;
+            let refused = job.release.as_ref().is_some_and(|release| {
+                job.rejected_releases
+                    .contains(&bounded_note(&release.title))
+            });
+            if job.state != "failed"
+                || job.lease_id.is_some()
+                || job.next_attempt_at == 0
+                || !refused
+                || !searches_again(&job)
+            {
+                return Err(
+                    "only a failed request whose release was refused can search again".to_owned(),
+                );
+            }
+            job.state = "queued".to_owned();
+            job.release = None;
+            job.acquisition_url = None;
+            job.progress = 0.0;
+            job.updated_at = now();
+            db.commit_jobs(vec![job.clone()], "release refused; searching for another")?;
             Ok(job)
         })
     }

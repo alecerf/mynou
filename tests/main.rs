@@ -60,6 +60,7 @@ mod pack_upgrades;
 mod parallel_config;
 mod parallel_transfers;
 mod plex_friends;
+mod refused_links;
 mod requester_acquisition;
 mod requester_management;
 mod requester_policies;

@@ -353,6 +353,27 @@ fn a_refused_query_is_held_back_for_every_key_that_would_send_it() {
 }
 
 #[test]
+fn a_link_refused_for_good_is_not_fetched_again_for_a_while() {
+    use std::time::Instant;
+    let now = Instant::now();
+    let mut runtime = super::Runtime::default();
+    let link = "https://tracker.example/download/1?passkey=fixture-passkey";
+    runtime.refuse_link("tracker-a", link, now);
+    assert!(runtime.refuses_link("tracker-a", link, now));
+    // Another link, or the same one on another source, is fetched.
+    let other = "https://tracker.example/download/2?passkey=fixture-passkey";
+    assert!(!runtime.refuses_link("tracker-a", other, now));
+    assert!(!runtime.refuses_link("tracker-b", link, now));
+    // Until the window ends.
+    assert!(!runtime.refuses_link("tracker-a", link, now + super::REFUSED_RETRY));
+    // Neither the link nor its key is kept.
+    let kept = format!("{:?}", runtime.links);
+    assert!(!kept.contains("passkey") && !kept.contains("tracker.example"));
+    // Refused queries are held apart.
+    assert!(!runtime.refuses("tracker-a", link, now));
+}
+
+#[test]
 fn a_refused_query_is_logged_as_sent_with_its_kind_and_length_only() {
     let id = "a".repeat(40);
     let line = |key: &str, query| super::refusal_line("fixture", "response_rejected", key, query);

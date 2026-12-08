@@ -2748,7 +2748,7 @@ struct SearchChoice<'a> {
     /// The baseline is a file adopted from another program: only a better
     /// quality replaces it ([`crate::selection::Profile::is_quality_upgrade`]).
     adopted: bool,
-    /// Release titles refused for this title once downloaded.
+    /// Release titles refused for this title: their file or their link.
     refused: &'a [String],
     /// The search replaces a damaged file.
     replacing: Option<Replacing<'a>>,
@@ -2768,7 +2768,7 @@ pub(crate) struct Replacing<'a> {
 }
 
 const REFUSED_RELEASE: &str =
-    "Release was refused for this title once downloaded: its file did not match the runtime";
+    "Release was refused for this title: its file or its link was refused";
 const BELOW_DAMAGED: &str = "Release is of a lower quality than the damaged file it would replace";
 const DAMAGED_LINK: &str = "Release is the link the damaged file was fetched from";
 
