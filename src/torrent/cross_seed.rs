@@ -656,8 +656,9 @@ impl Client {
             request.mapping.as_deref(),
             Some(request.missing_limit),
         )?;
-        trim_jobs(&self.config, &mut jobs, self.config.resident(31))?;
-        if working(&self.config, &jobs) >= self.config.resident(64) {
+        let tuned = self.tuned();
+        trim_jobs(&tuned, &mut jobs, tuned.resident(31))?;
+        if working(&tuned, &jobs) >= tuned.resident(64) {
             return Err("Native transfer working set is busy; retry later".into());
         }
         let order = self
@@ -1358,13 +1359,17 @@ mod tests {
             CrossSeed::bind((&source_id, &id), Arc::new(meta.clone()), &meta, None, None).unwrap();
         let job = queued(meta, reuse, id.clone(), 1, &config).unwrap();
         let policy = PolicyRuntime {
-            policy: TransferPolicy::default(),
             seed_queue: queue::SeedQueue::new(0),
             download: Arc::new(RateGate::default()),
             upload: Arc::new(RateGate::default()),
             network: super::super::transport::direct(),
             mode: ClientMode::default(),
             identities: super::super::identity::Identities::new(&[], &[0; 12]),
+            tuning: super::super::tuning::Tuning::new(
+                &config,
+                TransferPolicy::default(),
+                &ClientMode::default(),
+            ),
         };
         let old = job.cancel.clone();
         let jobs: Jobs = Arc::new(Mutex::new(BTreeMap::from([(id.clone(), job)])));

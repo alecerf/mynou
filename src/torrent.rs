@@ -33,6 +33,8 @@ mod schedule;
 mod selection;
 #[path = "torrent/transport.rs"]
 pub mod transport;
+#[path = "torrent/tuning.rs"]
+mod tuning;
 #[path = "torrent/utp.rs"]
 mod utp;
 #[path = "torrent/wire.rs"]
@@ -311,15 +313,18 @@ impl Default for ClientMode {
     }
 }
 struct PolicyRuntime {
-    policy: TransferPolicy,
     seed_queue: queue::SeedQueue,
     download: Arc<RateGate>,
     upload: Arc<RateGate>,
     /// Every outbound peer, tracker and DHT exchange of the client.
     network: Arc<dyn transport::Network>,
+    /// How the client opened; its limits and check rate are in `tuning`.
     mode: ClientMode,
     /// What each transfer shows its trackers and peers.
     identities: identity::Identities,
+    /// What changes while the client runs: limits, default policy and the
+    /// check rate.
+    tuning: tuning::Tuning,
 }
 pub(crate) fn add_payload(counter: &AtomicU64, bytes: u64) {
     let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -1975,6 +1980,12 @@ fn trim_jobs(
     Ok(())
 }
 
+/// Refuses a default policy or client identities a client would refuse.
+pub fn check_settings(policy: &TransferPolicy, identities: &[ClientIdentity]) -> Result<()> {
+    policy.validate()?;
+    ClientIdentity::validate_all(identities)
+}
+
 impl Client {
     pub fn open(config: DownloadConfig) -> Result<Self> {
         Self::open_with_policy(config, TransferPolicy::default())
@@ -2030,7 +2041,6 @@ impl Client {
         let jobs = Arc::new(Mutex::new(map));
         let stop = Arc::new(AtomicBool::new(false));
         let random = peer_random(&config.state_dir)?;
-        let identities = identity::Identities::new(&mode.identities, &random);
         // The same port over UDP, for uTP and the DHT node. Best effort:
         // without it peers use TCP only and lookups stay read-only.
         let hub = network
@@ -2055,14 +2065,15 @@ impl Client {
             ),
             None => (network, listener),
         };
+        let tuning = tuning::Tuning::new(&config, policy, &mode);
         let policy = Arc::new(PolicyRuntime {
             seed_queue: queue::SeedQueue::new(config.max_seeding),
             download,
             upload,
-            policy,
             network,
+            identities: identity::Identities::new(&mode.identities, &random),
             mode,
-            identities,
+            tuning,
         });
         let manager = {
             let admission = admission.clone();
@@ -2254,8 +2265,9 @@ impl Client {
             persist_index(job)?;
             return Ok(job.status.clone());
         }
-        trim_jobs(&self.config, &mut jobs, self.config.resident(31))?;
-        if working(&self.config, &jobs) >= self.config.resident(64) {
+        let tuned = self.tuned();
+        trim_jobs(&tuned, &mut jobs, tuned.resident(31))?;
+        if working(&tuned, &jobs) >= tuned.resident(64) {
             return Err("Native transfer working set is busy; retry later".into());
         }
         let status = DownloadStatus {
@@ -2763,7 +2775,7 @@ impl Client {
             job.status.message = "Download verified and available".into();
         }
         cross_seed::retire_proof(job);
-        apply_seed_limits(job, &self.config, &self.policy.policy);
+        apply_seed_limits(job, &self.config, &self.policy.tuning.defaults());
         persist_control(&self.config, job)
     }
     pub fn transfer(&self, id: &str) -> Result<crate::json::Value> {
@@ -2788,8 +2800,8 @@ impl Client {
         let mut value = transfer_value(
             job,
             0,
-            &self.policy.policy,
-            &self.config,
+            &self.policy.tuning.defaults(),
+            &self.tuned(),
             &self.policy.seed_queue,
         );
         transfer_details(job, &self.config, &mut value);
@@ -2844,7 +2856,12 @@ impl Client {
             (values, cold, next, total, sequence, incoming(&jobs))
         };
         for (position, id) in cold {
-            let value = match indexed_job(&self.config, &self.index, &id, &self.policy.policy) {
+            let value = match indexed_job(
+                &self.config,
+                &self.index,
+                &id,
+                &self.policy.tuning.defaults(),
+            ) {
                 Ok(job) => self.listed(&job, position),
                 Err(error) => {
                     // A damaged inactive metadata file must not hide every
@@ -2891,8 +2908,8 @@ impl Client {
         transfer_value(
             job,
             position,
-            &self.policy.policy,
-            &self.config,
+            &self.policy.tuning.defaults(),
+            &self.tuned(),
             &self.policy.seed_queue,
         )
     }
@@ -3032,11 +3049,17 @@ impl Client {
     }
     fn load(&self, jobs: &mut BTreeMap<String, Job>, id: &str) -> Result<()> {
         if !jobs.contains_key(id) {
-            trim_jobs(&self.config, jobs, self.config.resident(31))?;
-            if working(&self.config, jobs) >= self.config.resident(64) {
+            let tuned = self.tuned();
+            trim_jobs(&tuned, jobs, tuned.resident(31))?;
+            if working(&tuned, jobs) >= tuned.resident(64) {
                 return Err("Native transfer working set is busy; retry later".into());
             }
-            let mut job = indexed_job(&self.config, &self.index, id, &self.policy.policy)?;
+            let mut job = indexed_job(
+                &self.config,
+                &self.index,
+                id,
+                &self.policy.tuning.defaults(),
+            )?;
             job.admitted = admit(self.admission.as_ref(), id, &job);
             job.seed_queued = self.policy.seed_queue.waiting(self.config.seed, &job);
             if job.seed_queued {
@@ -3049,6 +3072,44 @@ impl Client {
     }
     pub fn listen_port(&self) -> u16 {
         self.config.listen_port
+    }
+
+    /// The download settings in force now, with the limits a change set
+    /// since the client opened.
+    pub(crate) fn tuned(&self) -> DownloadConfig {
+        self.policy.tuning.current(&self.config)
+    }
+
+    /// Takes new download settings while it runs: the queue, peer and
+    /// free-space limits, the default policy with its rate limits and the
+    /// check rate. No transfer closes or reopens and no tracker is asked
+    /// again: each limit applies from the next turn that reads it. The
+    /// folders, seeding, DHT, PEX, downloading at all and the client
+    /// identities need a client opened again, so a change of one is refused
+    /// and changes nothing.
+    pub fn reconfigure(
+        &self,
+        config: &DownloadConfig,
+        policy: &TransferPolicy,
+        mode: &ClientMode,
+    ) -> Result<()> {
+        let current = &self.config;
+        if config.data_dir != current.data_dir
+            || config.state_dir != current.state_dir
+            || config.seed != current.seed
+            || config.dht != current.dht
+            || config.pex != current.pex
+            || mode.fetch != self.policy.mode.fetch
+            || mode.identities != self.policy.mode.identities
+        {
+            return Err("This download setting needs the native client opened again".into());
+        }
+        policy.validate()?;
+        self.policy.download.set_limit(policy.download_limit_bps)?;
+        self.policy.upload.set_limit(policy.upload_limit_bps)?;
+        self.policy.seed_queue.set_limit(config.max_seeding);
+        self.policy.tuning.set(config, policy.clone(), mode);
+        Ok(())
     }
 }
 
@@ -3630,8 +3691,37 @@ fn waits_for_room(job: &Job) -> bool {
         && (job.check.folder.is_none() || job.check.checked)
 }
 
+/// Downloads over a lowered download limit go back to the queue, the last
+/// in queue order first, as a client that queues torrents does: each keeps
+/// what it verified, and the next turns start the first ones again. A check
+/// of existing files finishes first, and a download already stopping no
+/// longer counts.
+fn queue_excess(jobs: &mut BTreeMap<String, Job>, slots: usize) {
+    let mut running: Vec<_> = jobs
+        .iter_mut()
+        .filter(|(_, job)| job.running && !job.cancel.load(Ordering::Acquire))
+        .collect();
+    if running.len() <= slots {
+        return;
+    }
+    running.sort_by(|(aid, a), (bid, b)| {
+        b.control
+            .priority
+            .cmp(&a.control.priority)
+            .then_with(|| a.control.queue_order.cmp(&b.control.queue_order))
+            .then_with(|| aid.cmp(bid))
+    });
+    for (_, job) in running.into_iter().skip(slots) {
+        if job.check.checking {
+            continue;
+        }
+        job.cancel.store(true, Ordering::Release);
+        job.status.message = "Download queued".into();
+    }
+}
+
 fn manager_loop(
-    config: DownloadConfig,
+    mut config: DownloadConfig,
     jobs: Jobs,
     stop: Arc<AtomicBool>,
     policy: Arc<PolicyRuntime>,
@@ -3656,7 +3746,16 @@ fn manager_loop(
     let mut full_seen = 0;
     let mut room_checked: Option<Instant> = None;
     let mut short_of_room: Option<String> = None;
+    let mut tuned = policy.tuning.revision();
     while !stop.load(Ordering::Acquire) {
+        // New limits apply from this turn: the seed queue scans again, the
+        // free space is read again, and downloads over a lowered limit wait.
+        if policy.tuning.revision() != tuned {
+            tuned = policy.tuning.revision();
+            policy.tuning.apply_to(&mut config);
+            seed_scan = queue::SeedScan::default();
+            room_checked = None;
+        }
         if policy.network.generation().is_err() {
             // Keep controls and verified data available for a new protected
             // engine; generation loss is not a failed transfer.
@@ -3801,7 +3900,7 @@ fn manager_loop(
                         if let std::collections::btree_map::Entry::Vacant(slot) =
                             map.entry(id.clone())
                         {
-                            match indexed_job(&config, &index, &id, &policy.policy) {
+                            match indexed_job(&config, &index, &id, &policy.tuning.defaults()) {
                                 Ok(mut job) => {
                                     job.seed_queued = policy.seed_queue.waiting(config.seed, &job);
                                     if job.seed_queued {
@@ -3850,7 +3949,7 @@ fn manager_loop(
                             if let std::collections::btree_map::Entry::Vacant(slot) =
                                 map.entry(id.clone())
                             {
-                                match indexed_job(&config, &index, &id, &policy.policy) {
+                                match indexed_job(&config, &index, &id, &policy.tuning.defaults()) {
                                     Ok(mut job) => {
                                         // A seed to verify again waits for room.
                                         if unqueued && !pinned(&config, &job) {
@@ -3907,6 +4006,11 @@ fn manager_loop(
                     job.status.message.clone_from(reason);
                 }
             }
+        }
+        if workers.len() > config.download_slots()
+            && let Ok(mut jobs) = jobs.lock()
+        {
+            queue_excess(&mut jobs, config.download_slots());
         }
         if workers.len() < config.download_slots() {
             let fetch = policy.mode.fetch;
@@ -4068,8 +4172,9 @@ fn manager_loop(
             }));
         }
         let flush = if let Ok(mut map) = jobs.lock() {
+            let defaults = policy.tuning.defaults();
             for job in map.values_mut() {
-                apply_seed_limits(job, &config, &policy.policy);
+                apply_seed_limits(job, &config, &defaults);
             }
             // Byte counters and progress change every second while a transfer
             // moves, and on macOS each durable sync also flushes the disk cache
@@ -5064,7 +5169,7 @@ fn persist_meta(config: &DownloadConfig, id: &str, meta: &Meta) -> Result<()> {
 
 fn listen_loop(
     listener: Box<dyn transport::NetworkListener>,
-    config: DownloadConfig,
+    mut config: DownloadConfig,
     jobs: Jobs,
     stop: Arc<AtomicBool>,
     policy: Arc<PolicyRuntime>,
@@ -5084,6 +5189,8 @@ fn listen_loop(
         }
         match listener.accept() {
             Ok((stream, address)) if peers.len() < 32 => {
+                // A peer is served with the limits in force when it came.
+                policy.tuning.apply_to(&mut config);
                 let cfg = config.clone();
                 let js = jobs.clone();
                 let st = stop.clone();
@@ -5241,7 +5348,7 @@ fn serve_peer(
                 if working(config, &map) >= config.resident(64) {
                     return Err("Native transfer working set is busy".into());
                 }
-                let mut job = indexed_job(config, index, &id, &policy.policy)?;
+                let mut job = indexed_job(config, index, &id, &policy.tuning.defaults())?;
                 // A complete transfer waiting in the seed queue is refused
                 // before it takes a place in the working set; a download is not.
                 if policy.seed_queue.waiting(true, &job) {
@@ -5258,13 +5365,14 @@ fn serve_peer(
             }
         }
     }
+    let defaults = policy.tuning.defaults();
     let (torrent_id, meta, ready, known_peers, cancel, counters, upload_gate, reuse, inbound, base) = {
         let mut jobs = jobs
             .lock()
             .map_err(|_| "BitTorrent state lock is poisoned")?;
         jobs.iter_mut()
             .find_map(|(id, job)| {
-                apply_seed_limits(job, config, &policy.policy);
+                apply_seed_limits(job, config, &defaults);
                 if job.paused
                     || !job.admitted
                     || job.persistence_failed.load(Ordering::Acquire)
@@ -5425,7 +5533,7 @@ fn serve_peer(
                 .lock()
                 .map_err(|_| "BitTorrent state lock is poisoned")?;
             let job = map.get_mut(&torrent_id).ok_or("Unknown incoming torrent")?;
-            peer_available(job, config, &policy.policy, &cancel)?;
+            peer_available(job, config, &policy.tuning.defaults(), &cancel)?;
             publish(job, &view);
         }
         match id {
@@ -5487,7 +5595,7 @@ fn serve_peer(
                     &torrent_id,
                     length as u64,
                     config,
-                    &policy.policy,
+                    &policy.tuning.defaults(),
                     &cancel,
                 )?;
                 wire::reserve_payload(
@@ -5502,8 +5610,8 @@ fn serve_peer(
                         .lock()
                         .map_err(|_| "BitTorrent state lock is poisoned")?;
                     let job = map.get_mut(&torrent_id).ok_or("Unknown incoming torrent")?;
-                    peer_available(job, config, &policy.policy, &cancel)?;
-                    if seed_budget(job, &policy.policy).is_some_and(|limit| {
+                    peer_available(job, config, &policy.tuning.defaults(), &cancel)?;
+                    if seed_budget(job, &policy.tuning.defaults()).is_some_and(|limit| {
                         u128::from(job.counters.uploaded.load(Ordering::Relaxed))
                             + u128::from(job.upload_reserved)
                             > u128::from(limit)
@@ -5530,7 +5638,7 @@ fn serve_peer(
                         .lock()
                         .map_err(|_| "BitTorrent state lock is poisoned")?;
                     let job = map.get_mut(&torrent_id).ok_or("Unknown incoming torrent")?;
-                    apply_seed_limits(job, config, &policy.policy);
+                    apply_seed_limits(job, config, &policy.tuning.defaults());
                     publish(job, &view);
                 }
             }
@@ -6631,6 +6739,24 @@ mod control_runtime_tests {
         queue.advance(&index, &mut scan, Some(&admission)).unwrap();
         assert!(queue.allowed(&first));
         assert!(!queue.allowed(&second));
+        // Settings change the limit while the client runs. Without one,
+        // every seed goes on at once.
+        queue.set_limit(0);
+        assert!(queue.allowed(&first) && queue.allowed(&second));
+        // A new limit chooses as a start does, once its scan is complete.
+        queue.set_limit(1);
+        let mut scan = queue::SeedScan::default();
+        queue.advance(&index, &mut scan, Some(&admission)).unwrap();
+        assert!(queue.allowed(&second));
+        queue.advance(&index, &mut scan, Some(&admission)).unwrap();
+        assert!(queue.allowed(&first));
+        assert!(!queue.allowed(&second));
+        queue.set_limit(2);
+        let mut scan = queue::SeedScan::default();
+        queue.advance(&index, &mut scan, None).unwrap();
+        assert!(!queue.allowed(&second));
+        queue.advance(&index, &mut scan, None).unwrap();
+        assert!(queue.allowed(&first) && queue.allowed(&second));
         drop(index);
         fs::remove_dir_all(root).unwrap();
     }
@@ -6800,6 +6926,141 @@ mod control_runtime_tests {
         assert_eq!(client.transfer_stats(&id).unwrap(), (RETAINED as u64, 0));
         drop(client);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_running_client_takes_new_limits_without_reopening() {
+        let root = std::env::temp_dir().join(format!(
+            "mynou-transfer-tuning-{}-{}",
+            std::process::id(),
+            hex(&crate::crypto::random_bytes::<8>().unwrap())
+        ));
+        let config = DownloadConfig {
+            data_dir: root.join("data"),
+            state_dir: root.join("state"),
+            listen_port: 0,
+            seed: true,
+            dht: false,
+            pex: false,
+            max_active: 1,
+            max_seeding: 0,
+            max_peers: 4,
+            min_free_bytes: 0,
+        };
+        let allowed: AdmissionGate = Arc::new(|_| Ok(true));
+        let client = Client::open_with_policy_and_admission(
+            config.clone(),
+            TransferPolicy::default(),
+            allowed,
+            transport::direct(),
+        )
+        .unwrap();
+        let port = client.listen_port();
+        let id = "0123456789012345678901234567890123456789";
+        client.ensure(&format!("magnet:?xt=urn:btih:{id}")).unwrap();
+        let tuned = DownloadConfig {
+            max_active: 3,
+            max_seeding: 2,
+            max_peers: 9,
+            min_free_bytes: 7,
+            ..config.clone()
+        };
+        let policy = TransferPolicy {
+            download_limit_bps: 1_000_000,
+            upload_limit_bps: 500_000,
+            seed_ratio_milli: Some(1_500),
+            seed_time_secs: Some(3_600),
+        };
+        let mode = ClientMode {
+            fetch: true,
+            check_limit_bps: 4_096,
+            identities: Vec::new(),
+        };
+        client.reconfigure(&tuned, &policy, &mode).unwrap();
+        let now = client.tuned();
+        assert_eq!((now.max_active, now.max_seeding, now.max_peers), (3, 2, 9));
+        assert_eq!(now.min_free_bytes, 7);
+        assert_eq!(client.policy.tuning.defaults(), policy);
+        assert_eq!(client.policy.download.limit(), 1_000_000);
+        assert_eq!(client.policy.upload.limit(), 500_000);
+        assert_eq!(client.policy.tuning.check_limit_bps(), 4_096);
+        // The transfer and the listener stay as they were.
+        assert!(client.contains(id).unwrap());
+        assert_eq!(client.listen_port(), port);
+        // What needs the client opened again is refused, and changes nothing.
+        for refused in [
+            DownloadConfig {
+                data_dir: root.join("elsewhere"),
+                ..tuned.clone()
+            },
+            DownloadConfig {
+                seed: false,
+                ..tuned.clone()
+            },
+            DownloadConfig {
+                dht: true,
+                ..tuned.clone()
+            },
+        ] {
+            let lowered = DownloadConfig {
+                max_active: 1,
+                ..refused
+            };
+            assert!(client.reconfigure(&lowered, &policy, &mode).is_err());
+        }
+        let seed_only = ClientMode {
+            fetch: false,
+            ..mode.clone()
+        };
+        assert!(client.reconfigure(&tuned, &policy, &seed_only).is_err());
+        // A transfer running when identities changed would show two.
+        let identity = ClientIdentity {
+            trackers: vec!["tracker.invalid".into()],
+            user_agent: "Example/1.0".into(),
+            peer_id_prefix: "-EX0100-".into(),
+            client_name: None,
+        };
+        let shown = ClientMode {
+            identities: vec![identity],
+            ..mode.clone()
+        };
+        assert!(client.reconfigure(&tuned, &policy, &shown).is_err());
+        let invalid = TransferPolicy {
+            seed_ratio_milli: Some(0),
+            ..policy.clone()
+        };
+        assert!(client.reconfigure(&config, &invalid, &mode).is_err());
+        assert_eq!(client.tuned().max_active, 3);
+        assert_eq!(client.policy.tuning.defaults(), policy);
+        drop(client);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_lowered_download_limit_queues_the_last_downloads_in_order() {
+        let id = |byte: u8| discovery_job(byte, 0).status.id;
+        let mut jobs = BTreeMap::new();
+        for byte in 1..=4u8 {
+            let mut job = discovery_job(byte, 0);
+            job.running = true;
+            job.control.queue_order = u64::from(byte);
+            jobs.insert(job.status.id.clone(), job);
+        }
+        jobs.get_mut(&id(4)).unwrap().control.priority = 10;
+        jobs.get_mut(&id(3)).unwrap().check.checking = true;
+        let cancelled =
+            |jobs: &BTreeMap<String, Job>, byte| jobs[&id(byte)].cancel.load(Ordering::Acquire);
+        queue_excess(&mut jobs, 2);
+        // The higher priority and the first in the queue go on; a check
+        // finishes; the other download waits for its turn.
+        assert!(!cancelled(&jobs, 4) && !cancelled(&jobs, 1));
+        assert!(!cancelled(&jobs, 3));
+        assert!(cancelled(&jobs, 2));
+        assert_eq!(jobs[&id(2)].status.message, "Download queued");
+        assert!(!jobs[&id(2)].paused && !jobs[&id(2)].failed);
+        // Within the limit, nothing else stops.
+        queue_excess(&mut jobs, 3);
+        assert!(!cancelled(&jobs, 1) && !cancelled(&jobs, 3));
     }
 
     #[test]

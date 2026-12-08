@@ -434,11 +434,7 @@ impl Engine {
                 Ok(!store.transfer_cancelled(id)? || store.transfer_has_owner(id)?)
             }),
             Arc::clone(&self.torrent_network),
-            ClientMode {
-                fetch: config.downloads_enabled,
-                check_limit_bps: config.check_limit_bps,
-                identities: config.client_identities.clone(),
-            },
+            client_mode(&config),
         )?;
         let mut sweep = lock(&self.transfer_sweep)?;
         cancel_orphaned_transfers(&client, &mut *lock(&self.store)?, &mut sweep)?;
@@ -452,6 +448,33 @@ impl Engine {
         self.downloads
             .set(client)
             .map_err(|_| "Native transfers already started")?;
+        // Settings applied while it opened apply to it now.
+        if !Arc::ptr_eq(&config, &self.config()) {
+            self.retune_client()?;
+        }
         Ok(())
+    }
+
+    /// Gives the open native client, if any, the download settings the
+    /// engine runs with now (see `Client::reconfigure`).
+    pub(crate) fn retune_client(&self) -> Result<()> {
+        let Some(client) = self.downloads.get() else {
+            return Ok(());
+        };
+        let config = self.config();
+        client.reconfigure(
+            &config.downloads,
+            &config.download_policy,
+            &client_mode(&config),
+        )
+    }
+}
+
+/// How the native client runs with `config`, besides its download settings.
+pub(crate) fn client_mode(config: &crate::config::Config) -> ClientMode {
+    ClientMode {
+        fetch: config.downloads_enabled,
+        check_limit_bps: config.check_limit_bps,
+        identities: config.client_identities.clone(),
     }
 }
