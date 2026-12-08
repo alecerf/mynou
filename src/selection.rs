@@ -1391,10 +1391,8 @@ fn parse_attributes(
         // VOSTFR, SUBFRENCH or French subtitles: the original audio with
         // French subtitles.
         if !episode_title[index]
-            && (matches!(
-                token.as_str(),
-                "vostfr" | "vostfre" | "subfrench" | "subfr" | "subfre" | "stfr"
-            ) || (subtitle_languages[index] && language_markers(token) == ["fr"]))
+            && (vostfr_marker(token)
+                || (subtitle_languages[index] && language_markers(token) == ["fr"]))
         {
             languages.insert("vostfr");
         }
@@ -1646,7 +1644,7 @@ fn episode_title_positions(tokens: &[String]) -> Vec<bool> {
 
 /// Release markers other than resolution, source and codec that end an
 /// episode title: audio formats with their channels, and edition, repack,
-/// dynamic range and bit depth tags.
+/// dynamic range, bit depth and VOSTFR tags.
 fn release_tag(token: &str) -> bool {
     const AUDIO: [&str; 12] = [
         "aac", "ac3", "eac3", "ddp", "dd", "dts", "truehd", "atmos", "opus", "flac", "pcm", "lpcm",
@@ -1674,11 +1672,21 @@ fn release_tag(token: &str) -> bool {
         "vo",
     ];
     TAGS.contains(&token)
+        || vostfr_marker(token)
         || AUDIO.iter().any(|codec| {
             token
                 .strip_prefix(codec)
                 .is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_digit()))
         })
+}
+
+/// VOSTFR, SUBFRENCH and their spellings: the original audio with French
+/// subtitles.
+fn vostfr_marker(token: &str) -> bool {
+    matches!(
+        token,
+        "vostfr" | "vostfre" | "subfrench" | "subfr" | "subfre" | "stfr"
+    )
 }
 
 fn subtitle_language_positions(tokens: &[String]) -> Vec<bool> {
@@ -2693,6 +2701,32 @@ mod tests {
                 .collect(),
         );
         assert!(SelectionConfig::from_json(&object([("profiles", oversized)])).is_err());
+    }
+
+    #[test]
+    fn vostfr_right_after_the_episode_number_is_read() {
+        for (title, languages, source) in [
+            (
+                "Show S29E05 VOSTFR 1080p WEB H265-GRP",
+                vec!["vostfr"],
+                "web-dl",
+            ),
+            (
+                "Show S01E01 SUBFRENCH 720p HDTV x264",
+                vec!["vostfr"],
+                "hdtv",
+            ),
+            ("Show S01E01 VOSTFR WEB H264", vec!["vostfr"], "web-dl"),
+            (
+                "Show S01E01 Pilot VOSTFR 1080p WEB",
+                vec!["vostfr"],
+                "web-dl",
+            ),
+        ] {
+            let attributes = Profile::default().assess(title, "Show").attributes;
+            assert_eq!(attributes.languages, languages, "{title}");
+            assert_eq!(attributes.source.as_deref(), Some(source), "{title}");
+        }
     }
 
     #[test]
