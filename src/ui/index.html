@@ -290,27 +290,27 @@
       </section>
 
       <section id="view-transfers" class="view compact" aria-labelledby="t-transfers" hidden>
-        <header class="page-heading tx-heading">
+        <header class="page-heading slim">
           <div>
             <h1 id="t-transfers">Transfers</h1>
           </div>
-          <button type="button" id="torrent-add" class="secondary"><svg class="icon" aria-hidden="true"><use href="#i-requests"></use></svg><span>Add a torrent</span></button>
+          <button type="button" id="torrent-add" class="secondary small"><svg class="icon" aria-hidden="true"><use href="#i-requests"></use></svg><span>Add a torrent</span></button>
         </header>
         <div id="tx-console" class="tx-console">
           <div class="tx-toolbar">
             <label class="filter-search tx-search"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><input id="tx-search" type="search" placeholder="Find a transfer" aria-label="Find a transfer by name, title or tracker" maxlength="200" spellcheck="false" autocomplete="off"><kbd aria-hidden="true">/</kbd></label>
-            <div class="tx-menus">
-              <select id="tx-state-menu" aria-label="Status"></select>
-              <select id="tx-category-menu" aria-label="Category"></select>
-              <select id="tx-tracker-menu" aria-label="Tracker"></select>
-              <select id="tx-sort-menu" aria-label="Sort by"></select>
-            </div>
             <div class="tx-actions" role="toolbar" aria-label="Selected transfers" aria-controls="tx-table">
               <span id="tx-selected" class="tx-selected" aria-live="polite"></span>
               <button type="button" class="secondary small" data-bulk="pause" aria-keyshortcuts="P" title="Pause (P)"><svg class="icon" aria-hidden="true"><use href="#i-pause"></use></svg><span>Pause</span></button>
               <button type="button" class="secondary small" data-bulk="resume" aria-keyshortcuts="R" title="Resume (R)"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>Resume</span></button>
               <button type="button" class="secondary small" data-bulk="recheck" aria-keyshortcuts="V" title="Check the files again (V)"><svg class="icon" aria-hidden="true"><use href="#i-retry"></use></svg><span>Recheck</span></button>
               <button type="button" class="secondary small removes" data-bulk="remove" aria-keyshortcuts="Delete" title="Remove (Delete)"><svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg><span>Remove</span></button>
+            </div>
+            <div class="tx-menus">
+              <select id="tx-state-menu" aria-label="Status"></select>
+              <select id="tx-category-menu" aria-label="Category"></select>
+              <select id="tx-tracker-menu" aria-label="Tracker"></select>
+              <select id="tx-sort-menu" aria-label="Sort by"></select>
             </div>
             <div class="tx-tools">
               <button type="button" id="tx-columns" class="icon-button" aria-label="Columns" title="Columns"><svg class="icon" aria-hidden="true"><use href="#i-grid"></use></svg></button>
@@ -379,13 +379,13 @@
       </section>
 
       <section id="view-logs" class="view compact" aria-labelledby="t-logs" hidden>
-        <header class="page-heading log-heading">
+        <header class="page-heading slim log-heading">
           <div>
             <h1 id="t-logs">Logs</h1>
           </div>
           <div class="log-report">
-            <a class="secondary button-link report-button" href="/api/report" download><svg class="icon" aria-hidden="true"><use href="#i-down"></use></svg><span>Download a report</span></a>
-            <p>Something wrong? Send this one file with your message: 30 days of log, the versions and each service’s state, secrets hidden.</p>
+            <p id="logs-report-hint">Something wrong? Send this one file with your message: 30 days of log, the versions and each service’s state, secrets hidden.</p>
+            <a class="secondary small button-link report-button" href="/api/report" download aria-describedby="logs-report-hint"><svg class="icon" aria-hidden="true"><use href="#i-down"></use></svg><span>Download a report</span></a>
           </div>
         </header>
         <div class="log-console">

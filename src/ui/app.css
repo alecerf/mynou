@@ -1103,6 +1103,12 @@
      every page whether it has actions or not. */
   .page-heading { align-items: center; min-height: 5.75rem; padding: 1.25rem 0 1.75rem; }
   .page-heading h1 { margin: 0; font-size: clamp(1.75rem, 2.3vw, 2.25rem); font-weight: 650; letter-spacing: -0.035em; line-height: 1.1; }
+  /* A console page (the logs, the transfers) keeps its header to one slim
+     row, near the top of the window: the list under it gets the height. */
+  main:has(> :is(#view-logs, #view-transfers):not([hidden])) { padding-top: 0.75rem; }
+  .page-heading.slim { min-height: 0; gap: 0.75rem 1.25rem; padding: 0 0 0.75rem; }
+  .page-heading.slim h1 { font-size: clamp(1.5rem, 1.9vw, 1.875rem); }
+  @media (max-width: 40rem) { main:has(> :is(#view-logs, #view-transfers):not([hidden])) { padding-top: 0.5rem; } }
   /* A state the page reports under its name, such as settings being applied. */
   .page-status { margin-top: 0.5rem; max-width: 40rem; font-size: 0.9375rem; }
   h1, h2, h3 { text-wrap: balance; }
@@ -1171,10 +1177,10 @@
   #view-logs [data-level="warn"] { --level: light-dark(#dd9f22, #f0c264); }
   #view-logs [data-level="debug"] { --level: light-dark(#e2d8d5, #3d3335); }
 
-  /* The report: one button, and what the file holds under it. */
-  .page-heading.log-heading { align-items: start; }
-  .log-report { flex: none; display: grid; justify-items: end; gap: 0.55rem; max-width: 18.5rem; margin-bottom: 0.2rem; }
-  .log-report p { font-size: 0.75rem; line-height: 1.55; color: var(--subtle); text-align: end; text-wrap: pretty; }
+  /* The report: one button, and what the file holds beside it. */
+  .log-report { flex: 0 1 auto; display: flex; align-items: center; gap: 1rem; min-width: 0; }
+  .log-report p { max-width: 25rem; font-size: 0.75rem; line-height: 1.45; color: var(--subtle); text-align: end; text-wrap: pretty; }
+  .log-report .secondary { flex: none; }
 
   /* One console: the tools, the timeline, the records, then what is left. */
   #view-logs { --log-x: 1.25rem; }
@@ -1186,41 +1192,45 @@
   /* The tools stay at the top while the records are read. */
   .log-toolbar {
     position: sticky; top: 0; z-index: 4;
-    display: flex; align-items: center; justify-content: space-between; gap: 0.75rem 1rem; flex-wrap: wrap;
-    padding: 0.75rem var(--log-x);
+    display: flex; align-items: center; justify-content: space-between; gap: 0.5rem 1rem; flex-wrap: wrap;
+    padding: 0.5rem var(--log-x);
     border-block-end: 1px solid var(--line);
     background: var(--surface);
   }
-  .log-levels > button { display: inline-flex; align-items: center; padding-inline: 0.85rem; white-space: nowrap; }
+  .log-levels > button { display: inline-flex; align-items: center; min-height: 2.1rem; padding-block: 0.3rem; padding-inline: 0.85rem; white-space: nowrap; }
   .log-levels > button > span::before {
     content: ""; display: inline-block; width: 7px; height: 7px; margin-inline-end: 0.5rem; vertical-align: 0.06em;
     border-radius: 50%; background: var(--level); box-shadow: 0 0 0 1px color-mix(in oklab, var(--level) 40%, transparent);
   }
   .log-levels small { font-family: var(--mono); font-size: 0.6875rem; letter-spacing: 0; }
   .log-tools { flex: 1 1 20rem; display: flex; align-items: center; justify-content: end; gap: 0.5rem; }
-  .log-search { flex: 1 1 auto; max-width: 21rem; min-width: 0; }
+  .log-search { flex: 1 1 auto; max-width: 21rem; min-width: 0; min-height: 2.35rem; }
+  .log-search input { min-height: 2rem; }
   :is(.log-search, .settings-search, .tx-search) kbd {
     flex: none; padding: 0.05rem 0.45rem; border: 1px solid var(--line-strong); border-radius: 6px;
     background: var(--tint); font: 500 0.6875rem/1.5 var(--mono); color: var(--subtle);
   }
   :is(.log-search, .settings-search, .tx-search):focus-within kbd, :is(.log-search, .settings-search, .tx-search):has(input:not(:placeholder-shown)) kbd { display: none; }
   @media (hover: none) { :is(.log-search, .settings-search, .tx-search) kbd { display: none; } }
-  #logs-source { flex: none; width: 9.25rem; border-radius: var(--pill); box-shadow: var(--lift); padding-inline-start: 1rem; }
+  #logs-source { flex: none; width: 9.25rem; min-height: 2.35rem; padding-block: 0.3rem; border-radius: var(--pill); box-shadow: var(--lift); padding-inline-start: 1rem; }
   #logs-source.chosen { border-color: color-mix(in oklab, var(--accent) 55%, transparent); color: var(--accent); }
 
-  /* Live, how much the log holds, and when it was written. */
+  /* Live, how much the log holds, and when it was written: one row, the
+     state on the left and the timeline beside it, under it when narrow. */
   .log-overview {
-    padding: 0.95rem var(--log-x) 0.8rem; border-block-end: 1px solid var(--line);
+    --log-plot: 2.25rem;
+    display: flex; align-items: center; flex-wrap: wrap; gap: 0.6rem 1.75rem;
+    padding: 0.6rem var(--log-x) 0.55rem; border-block-end: 1px solid var(--line);
     background: linear-gradient(to bottom, var(--tint), var(--surface));
   }
-  .log-status { display: flex; align-items: center; gap: 0.6rem 1.1rem; flex-wrap: wrap; }
-  #logs-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.2rem 1.1rem; font-size: 0.8125rem; color: var(--subtle); }
+  .log-status { flex: 0 1 23rem; min-width: 0; display: flex; align-items: center; gap: 1rem; }
+  #logs-meta { flex: 1 1 0; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0.15rem 1rem; font-size: 0.8125rem; color: var(--subtle); }
   #logs-meta strong { color: var(--text); font-weight: 650; font-variant-numeric: tabular-nums; }
   .log-disk { display: inline-flex; align-items: center; gap: 0.5rem; }
   .log-disk .gauge { position: relative; width: 2.75rem; height: 4px; border-radius: var(--pill); background: var(--raised); overflow: hidden; }
   .log-disk .gauge::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: var(--muted); transform-origin: left; scale: var(--fill, 0) 1; }
   .log-live {
-    display: inline-flex; align-items: center; gap: 0.5rem; min-height: 2rem; padding: 0.25rem 0.6rem 0.25rem 0.75rem;
+    flex: none; display: inline-flex; align-items: center; gap: 0.5rem; min-height: 2rem; padding: 0.25rem 0.6rem 0.25rem 0.75rem;
     border: 1px solid var(--line); border-radius: var(--pill); background: var(--surface);
     font: 600 0.6875rem var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted);
   }
@@ -1234,8 +1244,8 @@
   .log-live:hover { background: var(--raised); }
 
   /* The timeline: when the records were written, by level. */
-  .log-chart { position: relative; margin-top: 1rem; }
-  .log-bars { display: flex; gap: 2px; height: 3.25rem; cursor: pointer; touch-action: pan-y; }
+  .log-chart { position: relative; flex: 1 1 20rem; min-width: 0; }
+  .log-bars { display: flex; gap: 2px; height: var(--log-plot); cursor: pointer; touch-action: pan-y; }
   .log-col { position: relative; flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; justify-content: end; border-radius: 3px; transition: background-color 0.15s; }
   .log-col:empty::after { content: ""; height: 2px; border-radius: 2px; background: var(--raised); }
   .log-col.turns::before { content: ""; position: absolute; inset: -0.25rem auto -0.4rem -1.5px; border-inline-start: 1px dashed var(--line-strong); }
@@ -1244,13 +1254,19 @@
   .log-stack i { flex: 0 0 0; min-height: 1px; background: var(--level); }
   .log-stack i:is([data-level="error"], [data-level="warn"]) { min-height: 3px; }
   .log-bars:hover .log-col:not(.on) .log-stack { opacity: 0.5; }
-  .log-axis { position: relative; height: 1rem; margin-top: 0.45rem; font: 0.6875rem/1 var(--mono); color: var(--subtle); }
+  .log-axis { position: relative; height: 0.85rem; margin-top: 0.3rem; font: 0.6875rem/1 var(--mono); color: var(--subtle); }
   .log-axis span { position: absolute; top: 0; translate: 5px 0; white-space: nowrap; }
   .log-axis .edge { left: 0; translate: none; }
   .log-axis .edge.end { left: auto; right: 0; }
-  /* Under the bars, over the first records: the tools above stay in view. */
-  .log-tip { top: calc(3.25rem + 0.5rem); z-index: 6; width: max-content; max-width: 17rem; font-size: 0.75rem; }
-  .log-tip .key::before { width: 7px; height: 7px; border-radius: 50%; background: var(--level, var(--subtle)); }
+  /* Under the bars, over the first records: the tools above stay in view,
+     and the list does not move. One line for the span, one for each level. */
+  .log-tip {
+    position: absolute; top: calc(var(--log-plot) + 0.5rem); z-index: 6; display: grid; gap: 0.2rem;
+    width: max-content; max-width: 17rem; padding: 0.5rem 0.7rem; border: 1px solid var(--line); pointer-events: none;
+    font-size: 0.75rem; color: var(--text);
+  }
+  .log-tip .key { display: inline-flex; align-items: center; gap: 0.45rem; color: var(--muted); }
+  .log-tip .key::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--level, var(--subtle)); }
 
   .log-alert {
     display: flex; align-items: center; gap: 0.6rem; padding: 0.7rem var(--log-x);
@@ -1360,10 +1376,18 @@
     .log-search { flex: 1 1 auto; max-width: none; }
   }
   @container log (max-width: 50rem) {
+    /* Too narrow for both: the timeline goes under the state, lower. */
+    .log-overview { --log-plot: 2rem; }
+    .log-status { flex-basis: 100%; }
     .log-line { grid-template-columns: auto auto minmax(0, 1fr) auto auto; row-gap: 0.1rem; padding-block: 0.5rem; }
     .log-message { grid-column: 1 / -1; grid-row: 2; }
     .log-repeat { grid-column: 4; grid-row: 1; justify-self: end; }
     .log-copy { grid-column: 5; grid-row: 1; }
+  }
+  /* A phone: the figures in two short lines beside Live. */
+  @container log (max-width: 30rem) {
+    .log-status { gap: 0.75rem; }
+    #logs-meta { column-gap: 0.75rem; font-size: 0.75rem; }
   }
   @media (max-width: 48rem) {
     /* The tools scroll away with the page: a phone needs its height. */
@@ -1373,12 +1397,13 @@
   }
   @media (max-width: 40rem) {
     #view-logs { --log-x: 0.95rem; }
-    .page-heading.log-heading { flex-direction: column; align-items: stretch; }
-    .log-report { justify-items: start; max-width: none; }
-    .log-report p { text-align: start; }
+    /* The name and the button on one row, what the report holds under them. */
+    .page-heading.log-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; row-gap: 0.35rem; }
+    .log-report { display: contents; }
+    .log-report p { grid-column: 1 / -1; grid-row: 2; max-width: none; text-align: start; }
     /* Four levels with their counts side by side, the count under the name. */
     .log-levels { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; border-radius: 16px; }
-    .log-levels > button { flex-direction: column; gap: 0.1rem; min-height: 3.2rem; padding: 0.4rem 0.2rem; border-radius: 12px; font-size: 0.8125rem; }
+    .log-levels > button { flex-direction: column; gap: 0.1rem; min-height: 2.9rem; padding: 0.3rem 0.2rem; border-radius: 12px; font-size: 0.8125rem; }
     .log-levels > button > span::before { margin-inline-end: 0.35rem; }
     .log-levels small { margin: 0; }
     .log-levels::before { border-radius: 12px !important; }
@@ -1394,7 +1419,6 @@
      scrolls inside, under a header that stays. */
   #view-transfers { --tx-x: 1rem; --tx-check: 2.25rem; --tx-row: 2.125rem; --tx-head: 2.25rem; }
   main:has(> #view-transfers:not([hidden])) { max-width: none; padding-bottom: 1rem; }
-  .tx-heading { padding-bottom: 1.4rem; }
   .tx-console {
     display: flex; flex-direction: column; height: var(--tx-height, 75vh); min-height: 0;
     border: 1px solid var(--line); border-radius: var(--radius);
@@ -1407,8 +1431,8 @@
   .tx-console [data-tone="muted"] { --tone: var(--subtle); }
 
   .tx-toolbar {
-    flex: none; display: flex; align-items: center; gap: 0.6rem 0.75rem; flex-wrap: wrap;
-    padding: 0.65rem var(--tx-x); border-block-end: 1px solid var(--line);
+    flex: none; display: flex; align-items: center; gap: 0.5rem 0.75rem; flex-wrap: wrap;
+    padding: 0.5rem var(--tx-x); border-block-end: 1px solid var(--line);
   }
   .tx-search { flex: 0 1 20rem; min-width: 12rem; min-height: 2.35rem; }
   .tx-search input { min-height: 2rem; }
@@ -1565,16 +1589,21 @@
     .tx-body { grid-template-columns: 11rem minmax(0, 1fr); }
   }
   @media (max-width: 56rem) {
-    /* The filters become menus above the table. */
+    /* The filters become menus above the table: the search and the bulk
+       actions on one row, the menus and the tools on the next. */
     .tx-body { grid-template-columns: minmax(0, 1fr); }
     .tx-rail { display: none; }
-    .tx-search { flex: 1 1 100%; }
-    .tx-menus { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.5rem; flex: 1 1 100%; }
-    .tx-menus select { width: 100%; min-height: 2.35rem; padding-block: 0.35rem; font-size: 0.8125rem; }
+    .tx-search { flex: 2 1 12rem; }
+    .tx-menus { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.4rem; flex: 1 1 20rem; }
+    .tx-menus select { width: 100%; min-height: 2.35rem; padding-block: 0.35rem; padding-inline: 0.6rem 1.9rem; font-size: 0.8125rem; }
     #tx-sort-menu { display: none; }
-    .tx-actions { margin-inline-start: 0; flex: 1; }
+    .tx-actions { margin-inline-start: 0; flex: 1 1 auto; }
     .tx-selected { flex: 1; }
-    /* The bulk actions keep their icons; their names stay for assistive technology and in a tip. */
+    .tx-tools { margin-inline-start: auto; }
+  }
+  /* Narrower than a large laptop, the bulk actions keep their icons, so the
+     tools hold on one row; their names stay for assistive technology and in a tip. */
+  @media (width < 75rem) {
     .tx-actions .small { width: 2.35rem; padding: 0; }
     .tx-actions .small > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   }
@@ -1583,7 +1612,13 @@
     #view-transfers { --tx-x: 0.85rem; --tx-row: 3.75rem; --tx-head: 2.6rem; }
     .workspace:has(#view-transfers:not([hidden])) { padding-bottom: 0; }
     .tx-console { border-radius: 18px; }
-    .tx-menus { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .tx-search { flex-basis: 100%; }
+    /* The four menus on one row that scrolls sideways, edge to edge. */
+    .tx-menus {
+      display: flex; gap: 0.4rem; flex-basis: 100%; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain;
+      margin: -0.3rem calc(-1 * var(--tx-x)); padding: 0.3rem var(--tx-x);
+    }
+    .tx-menus select { flex: none; width: auto; max-width: 14rem; }
     #tx-sort-menu { display: block; }
     .tx-search kbd { display: none; }
     .tx-tools { display: none; }
