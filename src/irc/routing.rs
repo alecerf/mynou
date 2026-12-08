@@ -898,18 +898,18 @@ fn candidate(
 impl Engine {
     /// One bounded automatic pass. Configuration authorizes grabs; this creates no demand.
     pub fn irc_route_pending(&self) -> Result<Value> {
-        if self.read_only || !self.config.downloads_enabled || self.stopped.load(Ordering::Acquire)
-        {
+        let config = self.config();
+        if self.read_only || !config.downloads_enabled || self.stopped.load(Ordering::Acquire) {
             return Err("IRC: automatic routing requires writable enabled downloads".into());
         }
         let _pass = lock(&self.irc_route_lock)?;
-        let fingerprint = self.config.irc.fingerprint(&self.config.selection);
+        let fingerprint = config.irc.fingerprint(&config.selection);
         let now = Instant::now();
         let record = {
             let ledger = lock(&self.irc_store)?;
             // One bounded scheduling page per turn, wrapping on the next turn.
             lock(&self.irc_route_runtime)?.select(&ledger, now, |r| {
-                matched_rule(&self.config, r, &fingerprint).is_ok()
+                matched_rule(&config, r, &fingerprint).is_ok()
             })?
         };
         let mut report = Value::object();
@@ -970,11 +970,12 @@ impl Engine {
         Ok(report)
     }
     fn route_announcement(&self, record: &Record, fingerprint: &str) -> Result<(Job, bool)> {
-        let rule = matched_rule(&self.config, record, fingerprint)?;
+        let config = self.config();
+        let rule = matched_rule(&config, record, fingerprint)?;
         let job = {
             let requesters = lock(&self.requester_store)?;
             let mut jobs = lock(&self.store)?;
-            candidate(&self.config, record, rule, &mut jobs, &*requesters, &|r| {
+            candidate(&config, record, rule, &mut jobs, &*requesters, &|r| {
                 self.title_binding(r)
             })?
         };
@@ -982,7 +983,7 @@ impl Engine {
         if self.excluded_job(&job)? {
             return Err("IRC: admitted request is excluded".into());
         }
-        let source = self.config.irc.source(&record.source_id)?;
+        let source = config.irc.source(&record.source_id)?;
         drop(self.source_publication(source.protection)?);
         let deadline = Instant::now() + Duration::from_secs(10);
         let cfg = self.configuration_for(&job)?;
@@ -1005,14 +1006,9 @@ impl Engine {
             }
             let requesters = lock(&self.requester_store)?;
             let mut jobs = lock(&self.store)?;
-            if candidate(
-                &self.config,
-                &current,
-                rule,
-                &mut jobs,
-                &*requesters,
-                &|r| self.title_binding(r),
-            )? != job
+            if candidate(&config, &current, rule, &mut jobs, &*requesters, &|r| {
+                self.title_binding(r)
+            })? != job
             {
                 return Err("IRC: admitted job changed during metadata inspection".into());
             }
@@ -1047,7 +1043,7 @@ impl Engine {
         let (file, file_length) =
             choose_file(&job, &metadata).map_err(|_| "IRC: metadata file rejected")?;
         let bound = self.title_binding(&job.request)?;
-        let (_, profile) = admitted_profile(&self.config, &job, bound.as_deref())?;
+        let (_, profile) = admitted_profile(&config, &job, bound.as_deref())?;
         // Check the verified size before reserving ownership.
         if !profile
             .assess_with_runtime(
@@ -1091,11 +1087,11 @@ impl Engine {
         if &current != record || self.stopped.load(Ordering::Acquire) {
             return Err("IRC: admission changed or stopped".into());
         }
-        let current_rule = matched_rule(&self.config, &current, fingerprint)?;
+        let current_rule = matched_rule(&config, &current, fingerprint)?;
         let requesters = lock(&self.requester_store)?;
         let mut jobs = lock(&self.store)?;
         let current_job = candidate(
-            &self.config,
+            &config,
             &current,
             current_rule,
             &mut jobs,
@@ -1151,7 +1147,7 @@ impl Engine {
 }
 
 pub(crate) fn start(engine: &Arc<Engine>, handles: &mut Vec<JoinHandle<()>>) {
-    if !enabled(&engine.config) {
+    if !enabled(&engine.config()) {
         return;
     }
     let engine = engine.clone();
@@ -1326,7 +1322,7 @@ mod tests {
                 .collect();
             let metainfo = bencode::encode(&B::Dict(BTreeMap::from([(b"info".to_vec(), info)])));
             let cache = engine
-                .config
+                .config()
                 .store_dir
                 .join(crate::irc::lookup::METAINFO_DIR);
             fs::DirBuilder::new().mode(0o700).create(&cache).unwrap();

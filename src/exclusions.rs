@@ -1165,7 +1165,7 @@ impl Engine {
         if !lifted(&job)
             || lock(&self.exclusions)?.set.job(&job).is_some()
             || (job.requester.is_some()
-                && !crate::requesters::engine::interest(&*ledger, &job, &self.config)?)
+                && !crate::requesters::engine::interest(&*ledger, &job, &self.config())?)
         {
             return Ok(false);
         }

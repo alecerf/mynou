@@ -202,9 +202,9 @@ pub(crate) fn no_acquisition(engine: &Engine) {
         engine.transfers().unwrap_err(),
         "Native downloads are disabled"
     );
-    assert!(!engine.config.downloads.data_dir.exists());
-    assert!(!engine.config.downloads.state_dir.exists());
-    assert!(!engine.config.series_root.exists());
+    assert!(!engine.config().downloads.data_dir.exists());
+    assert!(!engine.config().downloads.state_dir.exists());
+    assert!(!engine.config().series_root.exists());
 }
 
 #[test]
@@ -264,8 +264,8 @@ fn shared_pack_preview_and_guarded_apply_use_tunnel_metadata_without_workers() {
         engine.transfers().unwrap_err(),
         "Native downloads are disabled"
     );
-    assert!(!engine.config.downloads.data_dir.exists());
-    assert!(!engine.config.downloads.state_dir.exists());
+    assert!(!engine.config().downloads.data_dir.exists());
+    assert!(!engine.config().downloads.state_dir.exists());
     assert_eq!(worker.join().unwrap().len(), 2);
     assert_eq!(redirect_worker.join().unwrap().len(), 2);
     assert!(pair.dns.load(Ordering::Relaxed) >= 4);

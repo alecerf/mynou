@@ -187,7 +187,7 @@ impl Engine {
                 names.requesters.insert(id.clone(), (name, account.owner));
             }
         }
-        for source in &self.config.sources {
+        for source in &self.config().sources {
             let id = crate::indexers::feed::source_id(source);
             names.indexers.insert(id, source.name.clone());
         }

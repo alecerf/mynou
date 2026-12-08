@@ -467,7 +467,7 @@ impl Engine {
         let Some(announced) = format.read(line) else {
             return Ok("unmatched");
         };
-        if !format.follows(&announced) || !self.config.downloads_enabled || self.read_only {
+        if !format.follows(&announced) || !self.config().downloads_enabled || self.read_only {
             return Ok("ignored");
         }
         let Ok(entry) = format.entry(&announced) else {

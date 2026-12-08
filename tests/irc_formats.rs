@@ -424,7 +424,7 @@ fn protected_api_text_previews_never_write_storage() {
     let v = settings("irc://127.0.0.1:1");
     let cfg = config::from_json(&v, &dir.0).unwrap();
     let server = Server::open(cfg);
-    let before = irc_support::bytes(&server.engine.config.store_dir);
+    let before = irc_support::bytes(&server.engine.config().store_dir);
     let mut body = Value::object();
     body.insert("source_id", "local");
     body.insert("text", claim());
@@ -452,6 +452,9 @@ fn protected_api_text_previews_never_write_storage() {
             .status,
         400
     );
-    assert_eq!(irc_support::bytes(&server.engine.config.store_dir), before);
+    assert_eq!(
+        irc_support::bytes(&server.engine.config().store_dir),
+        before
+    );
     irc_support::no_jobs(&server.engine);
 }

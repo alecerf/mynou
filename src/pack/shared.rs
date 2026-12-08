@@ -397,7 +397,7 @@ impl Engine {
                 last_episode: *episodes.last().ok_or("Missing shared owners")?,
                 import_path: String::new(),
             };
-            file.import_path = organizer::shared_target(&self.config.series_root, &file)?
+            file.import_path = organizer::shared_target(&self.config().series_root, &file)?
                 .to_str()
                 .ok_or("Shared import path is not UTF-8")?
                 .into();

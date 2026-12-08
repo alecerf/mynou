@@ -73,35 +73,33 @@ impl Engine {
             .as_ref()
             .map(|config| config.document.clone());
         let current = pending.or(saved).unwrap_or_else(config::default_json);
-        Ok(shown_folders(current, &self.config.data_dir))
+        Ok(shown_folders(current, &self.config().data_dir))
     }
 
     /// Saved settings (or the defaults), the document the engine runs with,
     /// and whether a change is still applying or failed to apply.
     pub fn settings(&self) -> Result<Value> {
+        let config = self.config();
         let pending = lock(&self.pending_settings)?.is_some();
         let current = self.current_settings()?;
         let mut value = Value::object();
         let saved = current.get("listen").and_then(Value::as_str).map(|listen| {
-            match &self.config.listen_override {
+            match &config.listen_override {
                 Some(value) => value.apply(listen).unwrap_or_else(|_| listen.to_owned()),
                 None => listen.to_owned(),
             }
         });
         value.insert(
             "restart_required",
-            saved.as_deref() != Some(self.config.listen.as_str()),
+            saved.as_deref() != Some(config.listen.as_str()),
         );
         value.insert("settings", current);
-        value.insert("active", self.config.document.clone());
+        value.insert("active", config.document.clone());
         value.insert(
             "defaults",
-            shown_folders(config::default_json(), &self.config.data_dir),
+            shown_folders(config::default_json(), &config.data_dir),
         );
-        value.insert(
-            "data_dir",
-            self.config.data_dir.to_string_lossy().into_owned(),
-        );
+        value.insert("data_dir", config.data_dir.to_string_lossy().into_owned());
         value.insert("applying", pending);
         value.insert(
             "error",
@@ -114,8 +112,9 @@ impl Engine {
 
     /// Validates and saves a whole settings document (`{"settings": {...}}`).
     pub fn update_settings(&self, body: &Value) -> Result<Value> {
-        let document = &full_folders(document(body)?.clone(), &self.config.data_dir)?;
-        let config = config::from_json(document, &self.config.data_dir)?;
+        let data_dir = self.config().data_dir.clone();
+        let document = &full_folders(document(body)?.clone(), &data_dir)?;
+        let config = config::from_json(document, &data_dir)?;
         crate::access::require(
             &config.listen,
             lock(&self.store)?.access()?.is_some(),
@@ -148,12 +147,15 @@ impl Engine {
     pub(crate) fn take_pending_settings(&self) -> Option<Config> {
         lock(&self.pending_settings).ok()?.take()
     }
+}
 
+impl Engine {
     /// Every secret the settings name, with where its value comes from.
     pub fn secrets(&self) -> Result<Value> {
+        let config = self.config();
         let saved = lock(&self.store)?.secrets()?;
         let document = lock(&self.saved_settings)?.clone();
-        let mut documents = vec![&self.config.document];
+        let mut documents = vec![&config.document];
         documents.extend(document.as_ref());
         Ok(secrets_report(&documents, &saved))
     }

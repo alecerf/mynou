@@ -226,7 +226,7 @@ fn incorrect_missing_future_or_unavailable_catalog_facts_cannot_admit() {
     let e = Engine::open(configured(&dir, &c, &a)).unwrap();
     enable(&e, "alice");
     let row = irc_support::receive(&e, 7);
-    let before = irc_support::bytes(&e.config.store_dir);
+    let before = irc_support::bytes(&e.config().store_dir);
     for (key, v) in [
         ("id", Value::from(8_u32)),
         ("title", "Wrong title".into()),
@@ -243,7 +243,7 @@ fn incorrect_missing_future_or_unavailable_catalog_facts_cannot_admit() {
                 .unwrap_err(),
             "IRC: catalog identity could not be verified"
         );
-        assert_eq!(irc_support::bytes(&e.config.store_dir), before);
+        assert_eq!(irc_support::bytes(&e.config().store_dir), before);
     }
     c.response("/3/movie/7", 503, Value::from("private fixture failure"));
     assert_eq!(
@@ -266,14 +266,14 @@ fn stale_policy_job_scope_and_catalog_races_reject_before_intent() {
     let id = irc_support::record_id(&row);
     let old = irc_support::reviewed(&e, id, "request");
     apply(&e, "alice", policy_query(policy(&e, "alice")));
-    let before = irc_support::bytes(&e.config.store_dir);
+    let before = irc_support::bytes(&e.config().store_dir);
     assert!(e.irc_control(id, &old).is_err());
-    assert_eq!(irc_support::bytes(&e.config.store_dir), before);
+    assert_eq!(irc_support::bytes(&e.config().store_dir), before);
     let old = irc_support::reviewed(&e, id, "request");
     e.submit(irc_routing_support::request(7)).unwrap();
-    let before = irc_support::bytes(&e.config.store_dir);
+    let before = irc_support::bytes(&e.config().store_dir);
     assert!(e.irc_control(id, &old).is_err());
-    assert_eq!(irc_support::bytes(&e.config.store_dir), before);
+    assert_eq!(irc_support::bytes(&e.config().store_dir), before);
     let calls = c.calls.load(Ordering::Acquire);
     c.blocked.store(true, Ordering::Release);
     let worker = {
@@ -284,10 +284,10 @@ fn stale_policy_job_scope_and_catalog_races_reject_before_intent() {
     c.wait_for_calls(calls);
     e.irc_control(id, &irc_support::reviewed(&e, id, "dismiss"))
         .unwrap();
-    let before = irc_support::bytes(&e.config.store_dir);
+    let before = irc_support::bytes(&e.config().store_dir);
     c.blocked.store(false, Ordering::Release);
     assert!(worker.join().unwrap().is_err());
-    assert_eq!(irc_support::bytes(&e.config.store_dir), before);
+    assert_eq!(irc_support::bytes(&e.config().store_dir), before);
     assert!(demands(&e, "alice").is_empty());
 }
 
@@ -573,7 +573,7 @@ fn requester_identity_mismatch_or_failure_cannot_borrow_configured_authority() {
     let e = Engine::open(configured(&dir, &c, &a)).unwrap();
     enable(&e, "alice");
     let row = irc_support::receive(&e, 7);
-    let before = irc_support::bytes(&e.config.store_dir);
+    let before = irc_support::bytes(&e.config().store_dir);
     let calls = c.calls.load(Ordering::Acquire);
     for (status, body) in [
         (200, json::parse(r#"{"id":202}"#).unwrap()),
@@ -585,7 +585,7 @@ fn requester_identity_mismatch_or_failure_cannot_borrow_configured_authority() {
                 .unwrap_err(),
             "IRC: requester identity could not be verified"
         );
-        assert_eq!(irc_support::bytes(&e.config.store_dir), before);
+        assert_eq!(irc_support::bytes(&e.config().store_dir), before);
     }
     assert_eq!(c.calls.load(Ordering::Acquire), calls);
     irc_support::no_jobs(&e);
@@ -614,13 +614,16 @@ fn protected_api_reviews_bind_the_request_action() {
     let row = irc_support::receive(&server.engine, 7);
     let id = irc_support::record_id(&row);
     let route = format!("/api/irc/announcements/{id}/control");
-    let before = irc_support::bytes(&server.engine.config.store_dir);
+    let before = irc_support::bytes(&server.engine.config().store_dir);
     let response = post(&server, &route, &irc_support::query("request").to_json());
     assert_eq!(response.status, 200, "{}", response.body);
     response.no_secrets();
     let review = json::parse(&response.body).unwrap();
     no_private(&review);
-    assert_eq!(irc_support::bytes(&server.engine.config.store_dir), before);
+    assert_eq!(
+        irc_support::bytes(&server.engine.config().store_dir),
+        before
+    );
     let plan = review.get("plan_id").unwrap().as_str().unwrap();
     let apply = format!(r#"{{"action":"request","apply":true,"plan_id":"{plan}"}}"#);
     let applied = server.call(

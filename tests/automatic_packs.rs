@@ -925,7 +925,7 @@ fn pack_preview_uses_covered_runtime_and_a_temporary_profile() {
     assert!(lock(&engine.store).unwrap().list().unwrap().is_empty());
     assert_eq!(
         engine
-            .config
+            .config()
             .selection
             .profile("episode")
             .unwrap()

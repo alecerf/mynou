@@ -189,15 +189,16 @@ fn requester_value(
 impl Engine {
     /// Precedence: title binding, then the requester capture, then the global profile.
     pub(crate) fn configuration_for(&self, job: &Job) -> Result<crate::config::Config> {
+        let current = self.config();
         let mut config = job.requester.as_ref().map_or_else(
-            || self.config.clone(),
-            |p| p.capture.configuration(&self.config, &job.request.kind),
+            || crate::config::Config::clone(&current),
+            |p| p.capture.configuration(&current, &job.request.kind),
         );
         if let Some(name) = self.title_binding(&job.request)? {
             // The title policy overrides even a capture with the same name.
             // Keep the captured destination, but resolve the profile from the
             // current configuration; a removed name must remain unresolved.
-            if let Some(profile) = self.config.selection.profiles.get(&name) {
+            if let Some(profile) = current.selection.profiles.get(&name) {
                 config
                     .selection
                     .profiles
@@ -216,12 +217,12 @@ impl Engine {
     fn covers(&self, demand: &Demand, job: &Job) -> Result<bool> {
         let Some(p) = &job.requester else {
             let binding = self.title_binding(&job.request)?;
-            let covered = operator_covers(&self.config, demand, job, binding.as_deref());
+            let covered = operator_covers(&self.config(), demand, job, binding.as_deref());
             return Ok(covered);
         };
         Ok(p.capture == demand.capture
             && (job.state != "ready"
-                || crate::organizer::check_retained_imports(job, &self.config).is_ok()))
+                || crate::organizer::check_retained_imports(job, &self.config()).is_ok()))
     }
     pub fn requesters(&self) -> Result<Value> {
         let ledger = lock(&self.requester_store)?;
@@ -233,7 +234,7 @@ impl Engine {
                     .state
                     .accounts
                     .values()
-                    .map(|a| public_account(&ledger, a, &self.config))
+                    .map(|a| public_account(&ledger, a, &self.config()))
                     .collect::<Result<Vec<_>>>()?,
             ),
         );
@@ -242,7 +243,7 @@ impl Engine {
             Value::Array(
                 std::iter::once("default")
                     .chain(
-                        self.config
+                        self.config()
                             .requesters
                             .destinations
                             .iter()
@@ -263,15 +264,15 @@ impl Engine {
         let ledger = lock(&self.requester_store)?;
         let after = after.map(super::decode_cursor).transpose()?;
         let (page, next) = ledger.account_page(id, after, limit)?;
-        requester_value(&ledger, id, page, next, limit, &self.config, &excluded)
+        requester_value(&ledger, id, page, next, limit, &self.config(), &excluded)
     }
     pub fn requester_control(&self, id: &str, query: &ControlRequest) -> Result<Value> {
+        let config = self.config();
         query.validate()?;
         if !valid_id(id) {
             return Err("Requester: invalid account ID".into());
         }
-        if super::plex_user(id).is_none()
-            && !self.config.requesters.accounts.iter().any(|a| a.id == id)
+        if super::plex_user(id).is_none() && !config.requesters.accounts.iter().any(|a| a.id == id)
         {
             return Err("Requester: account is not configured".into());
         }
@@ -283,11 +284,11 @@ impl Engine {
             .get(id)
             .ok_or("Requester: unknown account")?
             .clone();
-        if !super::bound(&self.config, &record) {
+        if !super::bound(&config, &record) {
             return Err("Requester: account identity changed".into());
         }
         if let Some(policy) = &query.policy {
-            policy.validate_config(&self.config)?;
+            policy.validate_config(&config)?;
         }
         let mut proposed = ledger.state.clone();
         if query.action == "policy" {
@@ -363,13 +364,13 @@ impl Engine {
             }
         }
         guard.insert("jobs_sequence", Value::String(jobs.sequence()?.to_string()));
-        guard.insert("profiles", self.config.selection.to_json());
+        guard.insert("profiles", config.selection.to_json());
         guard.insert(
             "destinations",
             Value::Array(
-                std::iter::once((&self.config.movies_root, &self.config.series_root))
+                std::iter::once((&config.movies_root, &config.series_root))
                     .chain(
-                        self.config
+                        config
                             .requesters
                             .destinations
                             .iter()
@@ -443,6 +444,7 @@ impl Engine {
         ledger: &mut super::RequesterStore,
         jobs: &mut Store,
     ) -> Result<()> {
+        let config = self.config();
         let now = store::now();
         let excluded = self.exclusion_set()?;
         let mut patch = ledger.state.clone();
@@ -470,7 +472,7 @@ impl Engine {
                     .accounts
                     .get(&demand.account_id)
                     .ok_or("Requester: missing demand account")?;
-                if !record.policy.enabled || !super::admits(&self.config, &*ledger, record) {
+                if !record.policy.enabled || !super::admits(&config, &*ledger, record) {
                     continue;
                 }
                 // An excluded demand keeps its place and starts nothing; once
@@ -479,8 +481,7 @@ impl Engine {
                     continue;
                 }
                 if demand.revision != record.revision && demand.admitted_at.is_none() {
-                    demand.capture =
-                        Capture::new(&self.config, &record.policy, &demand.request.kind)?;
+                    demand.capture = Capture::new(&config, &record.policy, &demand.request.kind)?;
                     demand.revision = record.revision;
                     demand.state = "pending".into();
                 }
@@ -641,7 +642,7 @@ impl Engine {
                 cleaned += 1;
             }
         }
-        cancel_unwanted(ledger, jobs, &self.config, false)?;
+        cancel_unwanted(ledger, jobs, &config, false)?;
         self.pause_unwanted_transfers(jobs)?;
         self.retire_previous_transfers(jobs)?;
         if !self.stopped.load(Ordering::Acquire) {
@@ -650,7 +651,7 @@ impl Engine {
         Ok(())
     }
     pub(crate) fn requester_reconcile(&self) -> Result<()> {
-        if self.config.requesters.accounts.is_empty()
+        if self.config().requesters.accounts.is_empty()
             && lock(&self.requester_store)?.state.accounts.is_empty()
         {
             return Ok(());
@@ -663,15 +664,16 @@ impl Engine {
         self.admit_requester_demand(&mut ledger, &mut jobs)
     }
     pub(crate) fn claim_requester_job(&self) -> Result<Option<Job>> {
+        let config = self.config();
         let ledger = lock(&self.requester_store)?;
         let excluded = self.exclusion_set()?;
-        lock(&self.store)?.claim_filtered(store::now(), self.config.lease_duration_secs, |job| {
+        lock(&self.store)?.claim_filtered(store::now(), config.lease_duration_secs, |job| {
             // An excluded request is held where it is: never searched,
             // downloaded further by its worker, or imported.
             Ok(excluded.job(job).is_none()
-                && interest(&*ledger, job, &self.config)?
+                && interest(&*ledger, job, &config)?
                 && !crate::irc::routing::waits_for_candidate(
-                    &self.config,
+                    &config,
                     job,
                     &*ledger,
                     self.title_binding(&job.request)?.as_deref(),
@@ -701,7 +703,7 @@ impl Engine {
         if job.requester.is_none() || ledger.operator_interest(id)? {
             return Ok(());
         }
-        if !interest(&*ledger, &job, &self.config)? {
+        if !interest(&*ledger, &job, &self.config())? {
             return Err("Requester: acquisition has no admitted demand".into());
         }
         Ok(())
@@ -886,10 +888,10 @@ impl Engine {
         if progress.pages == 0 && sweep.cursor.position > 0 {
             sweep.multipass = true;
         }
-        let page = account.page(&self.config, &sweep.cursor, deadline)?;
+        let page = account.page(&self.config(), &sweep.cursor, deadline)?;
         progress.pages += 1;
         progress.requests += u64::from(page.requests);
-        previous.policy.validate_config(&self.config)?;
+        previous.policy.validate_config(&self.config())?;
         let mut batch = Vec::new();
         for (after, item) in page.entries {
             let origin = item.media_key();
@@ -1028,7 +1030,7 @@ impl Engine {
                     origins: BTreeSet::new(),
                     request: request.clone(),
                     revision: previous.revision,
-                    capture: Capture::new(&self.config, policy, &request.kind)?,
+                    capture: Capture::new(&self.config(), policy, &request.kind)?,
                     state: "pending".into(),
                     job_id: None,
                     admitted_at: None,
@@ -1043,7 +1045,7 @@ impl Engine {
                 && demand.revision != previous.revision
                 && demand.state != "removed"
             {
-                demand.capture = Capture::new(&self.config, policy, &request.kind)?;
+                demand.capture = Capture::new(&self.config(), policy, &request.kind)?;
                 demand.revision = previous.revision;
                 demand.state = "pending".into();
             }
@@ -1089,7 +1091,7 @@ impl Engine {
         if item.kind == "movie" {
             return Ok(vec![(
                 origin.to_owned(),
-                integrations::requester_movie_before(&self.config, item, deadline)?,
+                integrations::requester_movie_before(&self.config(), item, deadline)?,
             )]);
         }
         let mut identity = item.clone();
@@ -1105,7 +1107,7 @@ impl Engine {
         // episodes become demands below.
         let plan = match &previous {
             Some(previous) => previous.fetch_catalog(self, false, deadline)?,
-            None => integrations::series_plan_before(&self.config, &identity, false, deadline)?,
+            None => integrations::series_plan_before(&self.config(), &identity, false, deadline)?,
         };
         let record = if let Some(previous) = previous {
             let normalized = previous.normalize_catalog(plan)?;

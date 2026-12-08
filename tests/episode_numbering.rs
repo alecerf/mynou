@@ -550,7 +550,7 @@ fn source_search_uses_only_the_approved_labels_under_the_existing_profile() {
         job.request.source_numbering,
         Some(SourceNumber::Absolute(13))
     );
-    let report = integrations::search_report(&engine.config, &job.request).unwrap();
+    let report = integrations::search_report(&engine.config(), &job.request).unwrap();
     assert_eq!(report.get("accepted").unwrap().as_array().unwrap().len(), 1);
     assert_eq!(report.get("rejected").unwrap().as_array().unwrap().len(), 1);
     assert!(!json::stringify(&report).contains("magnet:?"));

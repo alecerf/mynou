@@ -222,7 +222,7 @@ impl Engine {
     /// client and the worker read it again by its path. True when this call
     /// wrote it: the same bytes uploaded earlier share one file.
     fn keep_torrent_file(&self, bytes: &[u8]) -> Result<(String, bool)> {
-        let directory = self.config.data_dir.join("state/manual");
+        let directory = self.config().data_dir.join("state/manual");
         fs::create_dir_all(&directory)
             .map_err(|e| format!("Cannot create {}: {e}", directory.display()))?;
         let digest: String = sha256(bytes).iter().map(|b| format!("{b:02x}")).collect();
@@ -242,7 +242,7 @@ impl Engine {
     }
 
     pub(crate) fn maintain_manual_torrents(&self) {
-        if self.read_only || !self.config.downloads_enabled || self.native_client().is_err() {
+        if self.read_only || !self.config().downloads_enabled || self.native_client().is_err() {
             return;
         }
         let result = (|| {
@@ -269,7 +269,7 @@ impl Engine {
     }
 
     fn sweep_manual_files(&self, sweep: &mut ManualSweep, now: SystemTime) -> Result<()> {
-        let directory = self.config.data_dir.join("state/manual");
+        let directory = self.config().data_dir.join("state/manual");
         if sweep.files.is_none() && sweep.batch.is_none() {
             if sweep
                 .last_run
@@ -315,6 +315,7 @@ impl Engine {
 
     /// True when this batch is finished, including when uncertainty keeps it.
     fn sweep_manual_batch(&self, batch: &mut ManualBatch, now: SystemTime) -> Result<bool> {
+        let config = self.config();
         if !batch.jobs_done {
             for _ in 0..MANUAL_SWEEP_JOB_PAGES {
                 let page = lock(&self.store)?.page(batch.after.as_deref(), 200)?;
@@ -355,11 +356,9 @@ impl Engine {
             }
         }
         if batch.sources.is_none() {
-            manual_directory(&self.config.downloads.state_dir)?;
-            batch.sources = Some(
-                fs::read_dir(&self.config.downloads.state_dir)
-                    .map_err(|error| error.to_string())?,
-            );
+            manual_directory(&config.downloads.state_dir)?;
+            batch.sources =
+                Some(fs::read_dir(&config.downloads.state_dir).map_err(|error| error.to_string())?);
         }
         let sources = batch
             .sources
@@ -374,7 +373,7 @@ impl Engine {
                     if Some(store.sequence()?) != batch.sequence {
                         break;
                     }
-                    manual_directory(&self.config.data_dir.join("state/manual"))?;
+                    manual_directory(&config.data_dir.join("state/manual"))?;
                     if old_manual_file(Path::new(path), now) {
                         fs::remove_file(path).map_err(|error| error.to_string())?;
                     }
@@ -605,7 +604,7 @@ mod tests {
     }
 
     fn old_file(engine: &Engine, byte: u8, extension: &str) -> PathBuf {
-        let directory = engine.config.data_dir.join("state/manual");
+        let directory = engine.config().data_dir.join("state/manual");
         fs::create_dir_all(&directory).unwrap();
         let path = directory.join(format!(
             "{}.{}",
@@ -683,7 +682,7 @@ mod tests {
         drop(store);
         fs::write(
             engine
-                .config
+                .config()
                 .downloads
                 .state_dir
                 .join(format!("{}.source", "ab".repeat(20))),
@@ -729,7 +728,7 @@ mod tests {
         let unexpected = old_file(&engine, 0xab, "torrent");
         let upper = unexpected.with_file_name(format!("{}.torrent", "AB".repeat(32)));
         fs::rename(unexpected, &upper).unwrap();
-        let manual = engine.config.data_dir.join("state/manual");
+        let manual = engine.config().data_dir.join("state/manual");
         let target = directory.0.join("outside.torrent");
         fs::write(&target, b"keep").unwrap();
         let link = manual.join(format!("{}.torrent", "12".repeat(32)));
@@ -759,7 +758,7 @@ mod tests {
         let orphan = old_file(&engine, 1, "torrent");
         engine.maintain_manual_torrents();
         assert!(orphan.exists());
-        let config = engine.config.clone();
+        let config = crate::config::Config::clone(&engine.config());
         drop(engine);
         let preview = Engine::open_for_preview(config).unwrap();
         preview.maintain_manual_torrents();
@@ -774,7 +773,7 @@ mod tests {
         for index in 0..MANUAL_SWEEP_ENTRIES + 1 {
             fs::write(
                 engine
-                    .config
+                    .config()
                     .downloads
                     .state_dir
                     .join(format!("{index}.other")),
@@ -850,7 +849,7 @@ mod tests {
         symlink(
             &orphan,
             engine
-                .config
+                .config()
                 .downloads
                 .state_dir
                 .join(format!("{}.source", "ab".repeat(20))),

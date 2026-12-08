@@ -81,7 +81,8 @@ impl TransferPageQuery {
 }
 
 pub struct Engine {
-    pub config: Config,
+    /// The settings it runs with; see [`Engine::config`].
+    running: crate::config::Running,
     pub store: Arc<Mutex<Store>>,
     pub(crate) series_store: Mutex<crate::series::SeriesStore>,
     pub(crate) series_refresh_lock: Mutex<()>,
@@ -285,6 +286,13 @@ fn note_error(slot: &Mutex<Option<String>>, task: &str, error: Option<String>) {
 }
 
 impl Engine {
+    /// The settings the engine runs with now. A change applied without a new
+    /// engine replaces them, so code that reads several settings for one task
+    /// takes them once and keeps them for the task.
+    pub fn config(&self) -> Arc<Config> {
+        self.running.get()
+    }
+
     pub fn open(config: Config) -> Result<Arc<Self>> {
         Self::open_with_downloads(config, true)
     }
@@ -434,7 +442,7 @@ impl Engine {
             (Some(operator), Some(gate))
         });
         let engine = Arc::new(Self {
-            config,
+            running: crate::config::Running::new(config),
             store,
             series_store: Mutex::new(series_store),
             series_refresh_lock: Mutex::new(()),
@@ -561,7 +569,7 @@ impl Engine {
             self.requester_operator_interest(&jobs)?;
             return Ok(jobs);
         }
-        let requests = integrations::expand(&self.config, &request)?;
+        let requests = integrations::expand(&self.config(), &request)?;
         for request in &requests {
             self.refuse_excluded(request)?;
         }
@@ -625,7 +633,7 @@ impl Engine {
             .accounts
             .keys()
             .any(|id| crate::requesters::plex_user(id).is_some());
-        if !self.config.requesters.accounts.is_empty() || plex_requesters {
+        if !self.config().requesters.accounts.is_empty() || plex_requesters {
             let before = lock(&self.store)?.counts()?.jobs;
             let report = self.sync_requesters()?;
             let complete = report
@@ -652,7 +660,7 @@ impl Engine {
             if self.stopped.load(Ordering::Acquire) || Instant::now() >= deadline {
                 break;
             }
-            let page = integrations::watchlist_page_before(&self.config, &cursor, deadline)?;
+            let page = integrations::watchlist_page_before(&self.config(), &cursor, deadline)?;
             // Submissions are idempotent, so an interrupted page is read again.
             for (_, request) in page.entries {
                 if request.kind == "series" {
@@ -875,7 +883,7 @@ impl Engine {
         let request = crate::torrent::CrossSeedRequest {
             metadata: request.metadata.clone(),
             mapping: request.mapping.clone(),
-            missing_limit: self.config.cross_seed_missing_bytes,
+            missing_limit: self.config().cross_seed_missing_bytes,
         };
         let status = self.native_client()?.cross_seed(source_id, &request)?;
         self.transfer(&status.id)
@@ -1018,10 +1026,11 @@ impl Engine {
     /// index that failed are null instead of failing the whole report;
     /// `storage` says why and `storage_errors` lists the failures.
     pub fn status(&self) -> Result<Value> {
+        let config = self.config();
         use readings::Fresh;
         let mut errors = Vec::new();
         let at = store::now();
-        let upgrades_off = library_upgrades_off(&self.config);
+        let upgrades_off = library_upgrades_off(&config);
         let (counts, maintenance_error, library_backlog, job_backlog) = match try_lock(&self.store)? {
             Some(mut store) => (
                 Fresh::of(store.counts(), &mut errors),
@@ -1029,7 +1038,7 @@ impl Engine {
                 store
                     .library_backlog(
                         at,
-                        self.config.monitoring.interval_secs,
+                        config.monitoring.interval_secs,
                         upgrades_off.is_none(),
                     )
                     .unwrap_or_else(|_| {
@@ -1079,7 +1088,7 @@ impl Engine {
         let mut v = Value::object();
         v.insert("vpn", self.vpn_status());
         v.insert("version", env!("CARGO_PKG_VERSION"));
-        v.insert("downloads_enabled", self.config.downloads_enabled);
+        v.insert("downloads_enabled", config.downloads_enabled);
         v.insert("update", crate::update::report());
         v.insert("jobs", number(counts.map(|counts| counts.jobs)));
         v.insert("active", number(counts.map(|counts| counts.active)));
@@ -1108,8 +1117,8 @@ impl Engine {
                 .clone()
                 .map_or(Value::Null, Value::String),
         );
-        v.insert("monitoring_enabled", self.config.monitoring.enabled);
-        v.insert("monitoring_search", self.config.monitoring.search);
+        v.insert("monitoring_enabled", config.monitoring.enabled);
+        v.insert("monitoring_search", config.monitoring.search);
         v.insert("monitored_series", number(monitored));
         v.insert("series_storage", series_storage);
         let mut inventory = Value::object();
@@ -1118,7 +1127,7 @@ impl Engine {
         // Idle workers look for a job once a poll interval, which may be
         // longer than the checkpoint of their pass.
         let mut job_backlog = job_backlog;
-        let poll = self.config.poll_interval_ms.div_ceil(1000);
+        let poll = config.poll_interval_ms.div_ceil(1000);
         crate::inventory::backlog::passes_every(&mut job_backlog, poll);
         inventory.insert("jobs", job_backlog);
         let requesters = match try_lock(&self.requester_store)? {
@@ -1132,7 +1141,7 @@ impl Engine {
                 let mut value = ledger
                     .backlog(at)
                     .unwrap_or_else(|_| crate::inventory::backlog::unavailable());
-                if !crate::irc::routing::enabled(&self.config)
+                if !crate::irc::routing::enabled(&config)
                     && value.get("state").and_then(Value::as_str) == Some("ready")
                 {
                     value.insert("state", "disabled");
@@ -1147,7 +1156,7 @@ impl Engine {
             None => crate::inventory::report("busy", None),
         };
         inventory.insert("requesters", requesters);
-        inventory.insert("irc", crate::irc::routing::describe(&self.config, irc));
+        inventory.insert("irc", crate::irc::routing::describe(&config, irc));
         inventory.insert(
             "feeds",
             self.feed_backlog(at)
@@ -1322,7 +1331,7 @@ impl Engine {
         name(&mut handles, "wanted titles");
         crate::library::start_damage_work(self, &mut handles);
         name(&mut handles, "library repair");
-        if self.config.updates_automatic && crate::update::executable().is_ok() {
+        if self.config().updates_automatic && crate::update::executable().is_ok() {
             let engine = self.clone();
             handles.push(thread::spawn(move || {
                 let mut deferred = false;
@@ -1352,7 +1361,7 @@ impl Engine {
             }));
             name(&mut handles, "automatic updates");
         }
-        if self.config.catalog.enabled {
+        if self.config().catalog.enabled {
             let engine = self.clone();
             handles.push(thread::spawn(move || {
                 while !engine.stopped.load(Ordering::Acquire) {
@@ -1363,13 +1372,13 @@ impl Engine {
             }));
             name(&mut handles, "series refresh");
         }
-        for _ in 0..self.config.workers {
+        for _ in 0..self.config().workers {
             let engine = self.clone();
             handles.push(thread::spawn(move || {
                 while !engine.stopped.load(Ordering::Acquire) {
                     match engine.tick() {
                         Ok(true) => {}
-                        Ok(false) => engine.wait(engine.config.poll_interval_ms),
+                        Ok(false) => engine.wait(engine.config().poll_interval_ms),
                         Err(error) => {
                             crate::error!("{error}");
                             engine.wait(1000);
@@ -1379,7 +1388,7 @@ impl Engine {
             }));
         }
         name(&mut handles, "request workers");
-        if self.config.plex.enabled || !self.config.requesters.accounts.is_empty() {
+        if self.config().plex.enabled || !self.config().requesters.accounts.is_empty() {
             let engine = self.clone();
             handles.push(thread::spawn(move || {
                 while !engine.stopped.load(Ordering::Acquire) {
@@ -1395,9 +1404,9 @@ impl Engine {
         }
         // Looking for better versions searches indexers: not while downloads
         // are off, and not at all when only feeds and IRC bring them.
-        if self.config.monitoring.enabled
-            && self.config.monitoring.search
-            && self.config.downloads_enabled
+        if self.config().monitoring.enabled
+            && self.config().monitoring.search
+            && self.config().downloads_enabled
         {
             let engine = self.clone();
             handles.push(thread::spawn(move || {
@@ -1418,7 +1427,7 @@ impl Engine {
     /// open job once, at a second a check, and is never under a minute.
     fn downloads_off_wait(&self) -> Result<u64> {
         let active = lock(&self.store)?.counts()?.active;
-        let workers = self.config.workers.max(1) as u64;
+        let workers = self.config().workers.max(1) as u64;
         Ok((active / workers).max(60))
     }
 
@@ -1465,6 +1474,7 @@ impl Engine {
 
     /// Run one step and release the lease before waiting for the next poll.
     pub fn tick(self: &Arc<Self>) -> Result<bool> {
+        let config = self.config();
         // A retired VPN generation suspends acquisition, not the request's
         // retry budget. Its durable intent gates restart until protected again.
         // Transfers that wait for the VPN to connect suspend it the same way.
@@ -1511,7 +1521,7 @@ impl Engine {
         }
         let result = result.and_then(|()| {
             if job.state == "ready" {
-                organizer::check_retained_imports(&job, &self.config)?;
+                organizer::check_retained_imports(&job, &config)?;
             }
             store.check_ready_promotion(&job)
         });
@@ -1556,12 +1566,12 @@ impl Engine {
         } else if let (Err(error), Some(reason)) = (&result, wanted) {
             // No release yet, or no indexer to ask: wanted, not failed, and
             // no attempt spent. The wanted search tries again later.
-            crate::wanted::settle(&mut job, reason, &self.config.wanted, store::now());
+            crate::wanted::settle(&mut job, reason, &config.wanted, store::now());
             job.last_error = Some(error.clone());
         } else if let Err(error) = result {
             job.attempts = job.attempts.saturating_add(1);
             job.state = "failed".into();
-            job.next_attempt_at = if job.attempts < self.config.max_attempts {
+            job.next_attempt_at = if job.attempts < config.max_attempts {
                 store::now().saturating_add((1_u64 << job.attempts.min(10)).min(900))
             } else {
                 0
@@ -1718,7 +1728,7 @@ impl Engine {
             return Ok(());
         }
         if crate::irc::routing::selection_from_irc(
-            &self.config,
+            &self.config(),
             job,
             &*lock(&self.requester_store)?,
             self.title_binding(&job.request)?.as_deref(),
@@ -2038,7 +2048,7 @@ impl Engine {
             .as_ref()
             .or_else(|| job.irc_origin.as_ref().map(|o| &o.file))
             .map_or(status.ready, |path| {
-                let expected = self.config.downloads.data_dir.join(&status.id).join(path);
+                let expected = self.config().downloads.data_dir.join(&status.id).join(path);
                 status.available_files.contains(&expected)
             })
     }
@@ -2193,7 +2203,7 @@ impl Heartbeat {
         let a = active.clone();
         let d = done.clone();
         let handle = thread::spawn(move || {
-            let period = Duration::from_secs((engine.config.lease_duration_secs / 3).max(1));
+            let period = Duration::from_secs((engine.config().lease_duration_secs / 3).max(1));
             let mut last = std::time::Instant::now();
             while !d.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(100));
@@ -2207,12 +2217,17 @@ impl Heartbeat {
                     let j = s.get(&id)?.ok_or("Missing job")?;
                     if j.lease_id.as_deref() != Some(&lease)
                         || j.lease_until <= store::now()
-                        || !crate::requesters::engine::interest(&*ledger, &j, &engine.config)?
+                        || !crate::requesters::engine::interest(&*ledger, &j, &engine.config())?
                     {
                         return Err("Lease or admitted demand lost".into());
                     }
                     if last.elapsed() >= period {
-                        s.renew(&id, &lease, store::now(), engine.config.lease_duration_secs)?;
+                        s.renew(
+                            &id,
+                            &lease,
+                            store::now(),
+                            engine.config().lease_duration_secs,
+                        )?;
                         last = std::time::Instant::now();
                     }
                     Ok(())

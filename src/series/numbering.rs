@@ -248,7 +248,7 @@ impl Record {
             request.episode = 0;
         }
         integrations::series_plan_before(
-            &engine.config,
+            &engine.config(),
             &request,
             full || self.include_specials,
             deadline,

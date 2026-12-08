@@ -308,14 +308,11 @@ fn release_by(engine: Arc<Engine>, deadline: Instant) -> Option<&'static str> {
 
 impl Api {
     pub fn bind(engine: Arc<Engine>) -> Result<Self> {
+        let config = engine.config();
         let access = Arc::new(Access::new(lock(&engine.store)?.access()?));
-        access::require(
-            &engine.config.listen,
-            access.is_set(),
-            engine.config.local_network_open,
-        )?;
+        access::require(&config.listen, access.is_set(), config.local_network_open)?;
         Ok(Self {
-            listener: listen(&engine.config.listen)?,
+            listener: listen(&config.listen)?,
             engine,
             access,
         })
@@ -350,7 +347,7 @@ impl Api {
                 let holding = Holding::start(&self.listener, self.gate(listener));
                 let deadline = Instant::now() + stopping::STOP_WITHIN;
                 let mut unfinished = stop_by(&mut threads, workers.take(), deadline);
-                let previous = self.engine.config.clone();
+                let previous = crate::config::Config::clone(&self.engine.config());
                 let settings = self.engine.take_pending_settings().map(|mut config| {
                     // The listener stays bound until the next start.
                     config.listen = previous.listen.clone();
@@ -462,8 +459,8 @@ impl Api {
         Gate {
             access: self.access.clone(),
             listener,
-            allowed_hosts: self.engine.config.allowed_hosts.clone(),
-            local_network_open: self.engine.config.local_network_open,
+            allowed_hosts: self.engine.config().allowed_hosts.clone(),
+            local_network_open: self.engine.config().local_network_open,
         }
     }
 }
@@ -707,7 +704,7 @@ fn session_cookie(value: &str, max_age: u64) -> String {
 /// Records a refused sign-in without the password: the service journal takes
 /// a fixed code, the terminal also the address.
 fn note_refusal(engine: &Engine, stream: &TcpStream, code: &str) {
-    let _ = crate::service::log(&engine.config.data_dir, code);
+    let _ = crate::service::log(&engine.config().data_dir, code);
     if let Ok(peer) = stream.peer_addr() {
         crate::warn!("{} from {}", code.replace('_', " "), peer.ip());
     }
@@ -743,7 +740,7 @@ fn respond_art(stream: &mut TcpStream, engine: &Engine, tail: &str) -> Result<()
         return respond(stream, 404, error("Unknown library image"));
     };
     let wide = *size == "backdrop";
-    let image = integrations::catalog_art(&engine.config, kind, tmdb_id, wide);
+    let image = integrations::catalog_art(&engine.config(), kind, tmdb_id, wide);
     let (content_type, body) = match image {
         Ok(image) => image,
         Err(e) => return respond(stream, 404, error(&e)),
@@ -848,16 +845,17 @@ fn network_access(
     method: &str,
     body: &[u8],
 ) -> Result<(u16, Value)> {
+    let config = engine.config();
     let report = || {
         let mut value = Value::object();
         value.insert("password_set", gate.access.is_set());
         value.insert("from_this_mac", local);
-        value.insert("listen", engine.config.listen.as_str());
-        value.insert("listen_from_start", engine.config.listen_override.is_some());
+        value.insert("listen", config.listen.as_str());
+        value.insert("listen_from_start", config.listen_override.is_some());
         value.insert(
             "local_network_open_from_start",
             engine
-                .config
+                .config()
                 .listen_override
                 .is_some_and(|value| value.opens_local_network),
         );
@@ -912,8 +910,7 @@ fn network_access(
                             == Some(true);
                         listen.is_none_or(access::loopback) || open
                     });
-                    if !(access::loopback(&engine.config.listen)
-                        || engine.config.local_network_open)
+                    if !(access::loopback(&config.listen) || config.local_network_open)
                         || saved == Some(false)
                     {
                         return Ok((
@@ -983,7 +980,7 @@ pub(crate) fn route(
         ("GET", path) if path == "/api/logs" || path.starts_with("/api/logs?") => {
             let query = crate::logs::query(path.split_once('?').map_or("", |(_, query)| query))?;
             crate::logs::fold_output();
-            let logs = crate::logs::directory(&engine.config.data_dir);
+            let logs = crate::logs::directory(&engine.config().data_dir);
             Ok((200, crate::logs::tail(&logs, &query)?))
         }
         ("GET", "/api/settings") => Ok((200, engine.settings()?)),
@@ -1177,14 +1174,17 @@ pub(crate) fn route(
                 .ok_or("Catalog: the poster query is path=/NAME.jpg")?;
             let poster =
                 crate::torrent::url_decode(poster).map_err(|_| "Catalog: invalid poster path")?;
-            Ok((200, integrations::catalog_poster(&engine.config, &poster)?))
+            Ok((
+                200,
+                integrations::catalog_poster(&engine.config(), &poster)?,
+            ))
         }
         ("GET", path) if path == "/api/catalog" || path.starts_with("/api/catalog?") => {
             let catalog = CatalogQuery::parse(path.split_once('?').map_or("", |(_, query)| query))?;
             let found = match catalog.tmdb_id {
-                Some(id) => integrations::catalog_title(&engine.config, &catalog.kind, id)?,
+                Some(id) => integrations::catalog_title(&engine.config(), &catalog.kind, id)?,
                 None => integrations::catalog_search(
-                    &engine.config,
+                    &engine.config(),
                     &catalog.kind,
                     &catalog.text,
                     catalog.year,
@@ -1206,7 +1206,7 @@ pub(crate) fn route(
             let torrent = crate::manual::ManualTorrent::from_json(&value)?;
             Ok((201, engine.add_torrent(&torrent)?))
         }
-        ("GET", "/api/profiles") => Ok((200, engine.config.selection.to_json())),
+        ("GET", "/api/profiles") => Ok((200, engine.config().selection.to_json())),
         ("GET", path)
             if path == "/api/title-profiles" || path.starts_with("/api/title-profiles?") =>
         {

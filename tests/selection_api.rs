@@ -362,7 +362,7 @@ fn api_preview_works_while_the_engine_journal_is_locked() {
     let mut store = lock(&server.engine.store).unwrap();
     let (status, profiles) = server.call("GET", "/api/profiles", Some(TOKEN), None);
     assert_eq!(status, 200);
-    assert_eq!(profiles, server.engine.config.selection.to_json());
+    assert_eq!(profiles, server.engine.config().selection.to_json());
     let (status, report) =
         server.call("POST", "/api/search", Some(TOKEN), Some(&movie().to_json()));
     assert_eq!(status, 200, "{}", json::stringify(&report));

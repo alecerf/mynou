@@ -167,7 +167,7 @@ fn protected_authentication_search_feed_detail_and_metainfo_use_virtual_tls_dns(
             let _ = stream.read(&mut [0]);
         }
     });
-    let s = &engine.config.sources[0];
+    let s = &engine.config().sources[0];
     assert!(
         integrations::poll_feed(s, deadline())
             .unwrap()
@@ -253,7 +253,7 @@ fn a_download_link_on_another_host_is_fetched_without_the_source_key() {
         }
         heads
     });
-    let s = &engine.config.sources[0];
+    let s = &engine.config().sources[0];
     let offers = integrations::offers_before(s, None, deadline()).unwrap();
     assert_eq!(offers.len(), 1);
     assert_eq!(offers[0].url, link);
@@ -368,8 +368,8 @@ fn protected_feed_cursors_and_pending_demand_survive_restart_and_loss_without_ho
     let count = pair.dns.load(Ordering::Relaxed);
     assert!(
         indexers::fetch(
-            &engine.config.sources[0],
-            &engine.config.sources[0].url,
+            &engine.config().sources[0],
+            &engine.config().sources[0].url,
             "text/plain",
             deadline()
         )
@@ -397,8 +397,8 @@ fn protection_is_strict_and_never_uses_an_unbound_or_direct_network() {
             .unwrap();
     assert!(
         indexers::fetch(
-            &engine.config.sources[0],
-            &engine.config.sources[0].url,
+            &engine.config().sources[0],
+            &engine.config().sources[0].url,
             "text/plain",
             deadline()
         )
@@ -759,7 +759,7 @@ fn replaced_generation_requires_a_fresh_engine_and_ipv6_never_falls_back() {
     let dir = Directory::new();
     let cfg = settings(source("http://[::1]:9/api", false));
     let engine = open(&dir, &pair, &cfg);
-    let s = &engine.config.sources[0];
+    let s = &engine.config().sources[0];
     let before = pair.dns.load(Ordering::Relaxed);
     assert!(indexers::fetch(s, &s.url, "text/plain", deadline()).is_err());
     assert_eq!(pair.dns.load(Ordering::Relaxed), before);
@@ -780,8 +780,8 @@ fn replaced_generation_requires_a_fresh_engine_and_ipv6_never_falls_back() {
     assert!(engine.source_publication(Protection::Protected).is_ok());
     assert!(
         indexers::fetch(
-            &engine.config.sources[0],
-            &engine.config.sources[0].url,
+            &engine.config().sources[0],
+            &engine.config().sources[0].url,
             "text/plain",
             deadline()
         )
@@ -838,7 +838,7 @@ fn late_search_results_from_an_earlier_source_are_refused_after_owner_loss() {
     };
     let search = {
         let e = engine.clone();
-        thread::spawn(move || integrations::search_report(&e.config, &request))
+        thread::spawn(move || integrations::search_report(&e.config(), &request))
     };
     observed.recv_timeout(Duration::from_secs(10)).unwrap();
     pair.client.cancel();

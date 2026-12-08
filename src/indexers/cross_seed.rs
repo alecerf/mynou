@@ -659,9 +659,11 @@ fn unfinished_offers(
 }
 
 impl Engine {
-    fn cross_seed_sources(&self, only: Option<&str>) -> Vec<(String, &Source)> {
-        let mut sources: Vec<_> = self
-            .config
+    fn cross_seed_sources<'a>(
+        config: &'a crate::config::Config,
+        only: Option<&str>,
+    ) -> Vec<(String, &'a Source)> {
+        let mut sources: Vec<_> = config
             .sources
             .iter()
             .filter(|source| source.options.cross_seed.enabled)
@@ -734,12 +736,13 @@ impl Engine {
         if self.read_only || self.stopped.load(Ordering::Acquire) {
             return Err("Cross-seed discovery requires the running service".into());
         }
-        if !self.config.downloads_enabled || !self.config.downloads.seed {
+        let config = self.config();
+        if !config.downloads_enabled || !config.downloads.seed {
             return Err(
                 "Cross-seed discovery requires enabled downloads and downloads.seed".into(),
             );
         }
-        let sources = self.cross_seed_sources(run.indexer.as_deref());
+        let sources = Self::cross_seed_sources(&config, run.indexer.as_deref());
         if run.indexer.is_some() && sources.is_empty() {
             return Err("Cross-seed discovery is not enabled for this indexer".into());
         }
@@ -784,7 +787,7 @@ impl Engine {
     /// forced pass: their entries that no transfer holds. `None` when they
     /// are not listed in this pass.
     fn cross_seed_scan(&self, run: &Run) -> Result<Option<Vec<Scanned>>> {
-        let folders = &self.config.cross_seed_folders;
+        let folders = &self.config().cross_seed_folders;
         let Some(interval) = folders.scan_interval_secs else {
             return Ok(None);
         };
@@ -798,7 +801,7 @@ impl Engine {
         let client = self.native_client()?;
         let mut scanned = Vec::new();
         for folder in &folders.scan {
-            let base = self.config.downloads.data_dir.join(folder);
+            let base = self.config().downloads.data_dir.join(folder);
             // A missing folder, or one reached through a link, holds nothing.
             if crate::store::reject_symlinks(&base).is_err() {
                 continue;
@@ -1312,10 +1315,11 @@ impl Engine {
         // Hard links take every file from the source; a cross-seed reusing
         // the source's files in place may download small extras, unless its
         // indexer never downloads: then every file must be here already.
-        let placed = self.config.cross_seed_folders.folder.as_deref();
+        let config = self.config();
+        let placed = config.cross_seed_folders.folder.as_deref();
         let downloads = cx.source.options.downloads;
         let limit = match placed {
-            None if downloads => self.config.cross_seed_missing_bytes,
+            None if downloads => config.cross_seed_missing_bytes,
             _ => 0,
         };
         let Ok(client) = self.native_client() else {
@@ -1363,7 +1367,7 @@ impl Engine {
         }
         // In place, only a transfer in its own folder can lend its files.
         let own = |source: &&ReuseSource| {
-            placed.is_some() || source.root == self.config.downloads.data_dir.join(&source.id)
+            placed.is_some() || source.root == self.config().downloads.data_dir.join(&source.id)
         };
         let usable: Vec<&ReuseSource> = usable.into_iter().filter(own).collect();
         if usable.is_empty() {
@@ -1527,7 +1531,7 @@ impl Engine {
         if cx.nominated.contains(&layout.id) || client.contains(&layout.id).unwrap_or(false) {
             return done("skipped", "already_present", id);
         }
-        let base = self.config.downloads.data_dir.join(&entry.folder);
+        let base = self.config().downloads.data_dir.join(&entry.folder);
         if !on_disk(&base, &entry.name, &layout) {
             return done("rejected", "layout_mismatch", id);
         }
@@ -1549,8 +1553,9 @@ impl Engine {
     pub fn cross_seed_status(&self) -> Result<Value> {
         let mut store = lock(&self.cross_seed_store)?;
         let runtime = lock(&self.cross_seed_runtime)?;
+        let config = self.config();
         let mut indexers = Vec::new();
-        for (id, source) in self.cross_seed_sources(None) {
+        for (id, source) in Self::cross_seed_sources(&config, None) {
             let settings = source.options.cross_seed;
             let mut v = Value::object();
             v.insert("id", id.clone());
@@ -1591,10 +1596,10 @@ impl Engine {
         let mut report = Value::object();
         report.insert(
             "enabled",
-            !indexers.is_empty() && self.config.downloads_enabled && self.config.downloads.seed,
+            !indexers.is_empty() && config.downloads_enabled && config.downloads.seed,
         );
         report.insert("indexers", Value::Array(indexers));
-        let folders = &self.config.cross_seed_folders;
+        let folders = &config.cross_seed_folders;
         report.insert("hard_links", folders.folder.is_some());
         report.insert("scanned_folders", folders.scan.len() as u32);
         report.insert("scanned_entries", runtime.scanned.len() as u32);
@@ -1631,9 +1636,9 @@ impl Engine {
 
 pub(crate) fn start(engine: &Arc<Engine>, handles: &mut Vec<JoinHandle<()>>) {
     if engine.read_only
-        || !engine.config.downloads_enabled
-        || !engine.config.downloads.seed
-        || engine.cross_seed_sources(None).is_empty()
+        || !engine.config().downloads_enabled
+        || !engine.config().downloads.seed
+        || Engine::cross_seed_sources(&engine.config(), None).is_empty()
     {
         return;
     }
