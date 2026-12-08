@@ -399,7 +399,7 @@ pub(crate) fn placement(
             notes,
         });
     }
-    let default = folder.join(format!("Season {:02}", request.season));
+    let default = folder.join(new_season_folder_name(&folder, request.season));
     let directory = if plex_seasons.len() > 1 {
         notes.push(format!(
             "folder_fallback: Plex keeps season {} in {} folders ({}); Mynou used {}",
@@ -616,6 +616,18 @@ pub(crate) fn season_number(name: &str) -> Option<u32> {
 /// The folders directly below `series` named for `season`, read without
 /// following symbolic links. The listing is bounded.
 fn season_folders(series: &Path, season: u32) -> Vec<PathBuf> {
+    season_folder_names(series)
+        .into_iter()
+        .filter(|(_, number)| *number == season)
+        .map(|(name, _)| series.join(name))
+        .take(16)
+        .collect()
+}
+
+/// The names of the folders directly below `series` that stand for a
+/// season, with that season, read without following symbolic links. The
+/// listing is bounded.
+fn season_folder_names(series: &Path) -> Vec<(String, u32)> {
     if confined(Path::new("/"), series).is_err() {
         return Vec::new();
     }
@@ -626,10 +638,48 @@ fn season_folders(series: &Path, season: u32) -> Vec<PathBuf> {
         .take(10_000)
         .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter(|entry| entry.file_name().to_str().and_then(season_number) == Some(season))
-        .map(|entry| entry.path())
-        .take(16)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let season = season_number(&name)?;
+            Some((name, season))
+        })
         .collect()
+}
+
+/// The name of a new folder for `season` below `series`: the series' other
+/// season folders give its prefix and zero padding when they all agree, so
+/// `Season 6` joins `Season 1` to `Season 5`; `Season 06` otherwise.
+fn new_season_folder_name(series: &Path, season: u32) -> String {
+    let padded = format!("Season {season:02}");
+    let mut prefix = None;
+    let mut width = None;
+    for (name, _) in season_folder_names(series) {
+        let number = &name[name.trim_end_matches(|c: char| c.is_ascii_digit()).len()..];
+        // `Specials` has no number to follow.
+        if number.is_empty() {
+            continue;
+        }
+        let start = &name[..name.len() - number.len()];
+        if prefix.get_or_insert_with(|| start.to_owned()).as_str() != start {
+            return padded;
+        }
+        // `Season 12` fits both styles; `Season 3` and `Season 03` do not.
+        if (number.len() == 1 || number.starts_with('0'))
+            && *width.get_or_insert(number.len()) != number.len()
+        {
+            return padded;
+        }
+    }
+    let Some(prefix) = prefix else {
+        return padded;
+    };
+    let name = format!("{prefix}{season:0width$}", width = width.unwrap_or(2));
+    // A file or a link may already hold that name.
+    if fs::symlink_metadata(series.join(&name)).is_ok() {
+        padded
+    } else {
+        name
+    }
 }
 
 /// The shortest file accepted for a title, as a share of its runtime: a
@@ -1981,6 +2031,12 @@ mod tests {
             place(&library, &episode("Show", 0, 1), None).directory,
             show.join("Specials")
         );
+        // A new season follows the other folders' names, unless a file
+        // holds that name.
+        assert_eq!(
+            place(&library, &episode("Show", 5, 1), None).directory,
+            show.join("Season 5")
+        );
         assert_eq!(
             place(&library, &episode("Show", 4, 1), None).directory,
             show.join("Season 04")
@@ -2062,9 +2118,10 @@ mod tests {
         let placed = place(&library, &episode("Money Heist", 2, 5), Some(files.clone()));
         assert_eq!(placed.directory, season);
         assert_eq!(placed.stem, "Money Heist - S02E05");
-        // A season Plex does not list yet goes beside the others.
+        // A season Plex does not list yet goes beside the others, named
+        // like them.
         let placed = place(&library, &episode("Money Heist", 3, 1), Some(files));
-        assert_eq!(placed.directory, show.join("Season 03"));
+        assert_eq!(placed.directory, show.join("Season 3"));
         // One season folder: the series is its parent.
         let placed = place(
             &library,
