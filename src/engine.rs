@@ -1933,7 +1933,7 @@ impl Engine {
                                         .map(|origin| origin.torrent_id.as_str())
                                 })
                         });
-                    let policy = job
+                    let indexer = job
                         .release
                         .as_ref()
                         .or_else(|| job.pack_origin.as_ref().map(|origin| &origin.release))
@@ -1943,9 +1943,22 @@ impl Engine {
                                 .sources
                                 .iter()
                                 .find(|source| crate::indexers::feed::source_id(source) == *id)
-                        })
+                        });
+                    let policy = indexer
                         .and_then(|source| source.options.seed_policy(&config.download_policy));
-                    client.ensure_acquisition(source, paths, expected, policy)?
+                    // A link its indexer published is downloaded as the
+                    // indexer's other requests are, not by the client.
+                    match indexer
+                        .filter(|_| source.starts_with("http://") || source.starts_with("https://"))
+                    {
+                        Some(indexer) => {
+                            let metainfo =
+                                crate::indexers::request_metainfo(indexer, source, &self.stopped)?;
+                            client
+                                .ensure_acquisition_metainfo(&metainfo, paths, expected, policy)?
+                        }
+                        None => client.ensure_acquisition(source, paths, expected, policy)?,
+                    }
                 };
                 if job
                     .shared_file

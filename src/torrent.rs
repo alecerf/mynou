@@ -445,6 +445,15 @@ pub(crate) fn url_decode(s: &str) -> Result<String> {
     String::from_utf8(out).map_err(|_| "Magnet parameter is not valid UTF-8".into())
 }
 
+/// What a request's transfer is added from.
+#[derive(Clone, Copy)]
+enum Given<'a> {
+    /// A magnet, a local `.torrent` file or a link the client downloads.
+    Link(&'a str),
+    /// Metainfo already downloaded.
+    Metainfo(&'a [u8]),
+}
+
 impl Source {
     fn parse(network: &dyn transport::Network, source: &str) -> Result<Self> {
         Self::parse_with_deadline(network, source, None)
@@ -606,6 +615,30 @@ impl Source {
             return Err("Torrent metadata deadline exceeded".into());
         }
         Ok(result)
+    }
+    /// A torrent from metainfo already downloaded, kept in `state` as one
+    /// restored from its state is: named by its persisted metadata file.
+    fn from_metainfo(encoded: &[u8], state: &Path) -> Result<Self> {
+        if encoded.len() > MAX_META {
+            return Err("Torrent metadata is too large".into());
+        }
+        let meta = Meta::parse(encoded)?;
+        if meta.v1.is_some_and(|h| h == [0; 20]) || meta.v2.is_some_and(|h| h[..20] == [0; 20]) {
+            return Err("Zero torrent hash is not allowed".into());
+        }
+        let mut source = Self {
+            original: String::new(),
+            v1: meta.v1,
+            v2: meta.v2,
+            trackers: meta.trackers.clone(),
+            peers: Vec::new(),
+            meta: Some(meta),
+        };
+        source.original = state
+            .join(format!("{}.torrent", source.id()))
+            .to_string_lossy()
+            .into_owned();
+        Ok(source)
     }
     /// Resolve only when an active operation has its explicit network context.
     fn peer_addresses(
@@ -2130,12 +2163,17 @@ impl Client {
         })
     }
     pub fn ensure(&self, source: &str) -> Result<DownloadStatus> {
-        self.ensure_selection(source, FileSelection::All, None, None)
+        self.ensure_selection(Given::Link(source), FileSelection::All, None, None)
     }
 
     /// Record exact paths before metadata discovery can schedule any payload.
     pub fn ensure_files(&self, source: &str, paths: &[String]) -> Result<DownloadStatus> {
-        self.ensure_selection(source, FileSelection::paths(paths)?, None, None)
+        self.ensure_selection(
+            Given::Link(source),
+            FileSelection::paths(paths)?,
+            None,
+            None,
+        )
     }
 
     /// Reject a changed metadata URL before publishing a queue-visible transfer.
@@ -2145,7 +2183,12 @@ impl Client {
         paths: &[String],
         expected: &str,
     ) -> Result<DownloadStatus> {
-        self.ensure_selection(source, FileSelection::paths(paths)?, Some(expected), None)
+        self.ensure_selection(
+            Given::Link(source),
+            FileSelection::paths(paths)?,
+            Some(expected),
+            None,
+        )
     }
 
     /// Seed overrides use the same persisted control policy as API edits. Only
@@ -2158,7 +2201,27 @@ impl Client {
         policy: Option<TransferPolicy>,
     ) -> Result<DownloadStatus> {
         self.ensure_selection(
-            source,
+            Given::Link(source),
+            paths.map_or(Ok(FileSelection::All), FileSelection::paths)?,
+            expected,
+            policy,
+        )
+    }
+
+    /// Adds a request's torrent from its metainfo, already downloaded, as
+    /// [`Client::ensure_acquisition`] adds one from a link: through the
+    /// indexer that published the link, as that indexer's other requests
+    /// go. The transfer keeps no link: it is restored from its metainfo, as
+    /// a torrent added to a folder is.
+    pub(crate) fn ensure_acquisition_metainfo(
+        &self,
+        metainfo: &[u8],
+        paths: Option<&[String]>,
+        expected: Option<&str>,
+        policy: Option<TransferPolicy>,
+    ) -> Result<DownloadStatus> {
+        self.ensure_selection(
+            Given::Metainfo(metainfo),
             paths.map_or(Ok(FileSelection::All), FileSelection::paths)?,
             expected,
             policy,
@@ -2187,7 +2250,7 @@ impl Client {
 
     fn ensure_selection(
         &self,
-        source: &str,
+        given: Given<'_>,
         selection: FileSelection,
         expected: Option<&str>,
         initial_policy: Option<TransferPolicy>,
@@ -2199,7 +2262,10 @@ impl Client {
             return Err("Native downloads are disabled".into());
         }
         self.policy.network.publication()?;
-        let mut source = Source::parse(&*self.policy.network, source)?;
+        let mut source = match given {
+            Given::Link(source) => Source::parse(&*self.policy.network, source)?,
+            Given::Metainfo(metainfo) => Source::from_metainfo(metainfo, &self.config.state_dir)?,
+        };
         let _publication = self.policy.network.publication()?;
         if expected.is_some_and(|hash| !source.matches_identity(hash)) {
             return Err("Torrent identity differs from the accepted pack metadata".into());
@@ -2327,10 +2393,17 @@ impl Client {
                 &meta.encoded,
             )?;
         }
-        atomic_write(
-            &self.config.state_dir.join(format!("{id}.source")),
-            source.original.as_bytes(),
-        )?;
+        let link = self.config.state_dir.join(format!("{id}.source"));
+        match given {
+            Given::Link(_) => atomic_write(&link, source.original.as_bytes())?,
+            // Restored from its metainfo alone: a source left by an earlier
+            // transfer of this torrent is not kept.
+            Given::Metainfo(_) => match fs::remove_file(&link) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err("Could not reset the transfer state".into()),
+            },
+        }
         jobs.insert(
             id.clone(),
             Job {

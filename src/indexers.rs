@@ -559,7 +559,14 @@ pub(crate) fn fetch(
     accept: &str,
     deadline: Instant,
 ) -> Result<Response> {
-    fetch_scoped(source, url, accept, deadline, Scope::Source)
+    fetch_scoped(
+        source,
+        url,
+        accept,
+        deadline,
+        Scope::Source,
+        &mut Outcome::default(),
+    )
 }
 
 /// One download from a link the source published. A link on another origin,
@@ -571,7 +578,76 @@ pub(crate) fn fetch_link(
     accept: &str,
     deadline: Instant,
 ) -> Result<Response> {
-    fetch_scoped(source, url, accept, deadline, Scope::Link)
+    fetch_scoped(
+        source,
+        url,
+        accept,
+        deadline,
+        Scope::Link,
+        &mut Outcome::default(),
+    )
+}
+
+/// How long the download of a request's `.torrent` link may take once its
+/// source takes it: as long as the torrent client gave such a link.
+const REQUEST_LINK_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a request waiting for a busy source waits before it asks again.
+const TURN_STEP: Duration = Duration::from_millis(25);
+
+/// Downloads the `.torrent` link of a request's release from the source that
+/// published it, as [`fetch_link`] does: on the source's network, with its
+/// session, pacing and health, as cross-seed does. While another request
+/// holds the source or its minimum interval runs, it waits for its turn, up
+/// to that interval and [`REQUEST_LINK_TIMEOUT`] more, or until `stopped`;
+/// never through a 429 cooldown. The download then has
+/// [`REQUEST_LINK_TIMEOUT`] at most. An answer that refused it with a status
+/// other than 429 makes a [`crate::torrent::METADATA_REJECTED`] error.
+pub(crate) fn request_metainfo(
+    source: &Source,
+    url: &str,
+    stopped: &AtomicBool,
+) -> Result<Vec<u8>> {
+    let interval = Duration::from_millis(source.options.min_interval_ms);
+    let patience = Instant::now() + interval + REQUEST_LINK_TIMEOUT;
+    loop {
+        let mut outcome = Outcome::default();
+        let deadline = Instant::now() + REQUEST_LINK_TIMEOUT;
+        let error = match fetch_scoped(
+            source,
+            url,
+            ACCEPT_METAINFO,
+            deadline,
+            Scope::Link,
+            &mut outcome,
+        ) {
+            Ok(response) => return Ok(response.body),
+            Err(error) => error,
+        };
+        if let Some(status) = outcome.refused {
+            let error = format!("{} (HTTP {status})", crate::torrent::METADATA_REJECTED);
+            // The job's retries read the status back from it.
+            debug_assert_eq!(crate::torrent::rejected_status(&error), Some(status));
+            return Err(error);
+        }
+        match outcome.turn_in {
+            Some(wait) if !stopped.load(Ordering::Acquire) && Instant::now() + wait < patience => {
+                std::thread::sleep(wait);
+            }
+            _ => return Err(error),
+        }
+    }
+}
+
+const AUTHENTICATION_REJECTED: &str = "Indexer: authentication rejected";
+
+/// What a request learned besides its result.
+#[derive(Default)]
+struct Outcome {
+    /// The status an answer refused it with, but a 429.
+    refused: Option<u16>,
+    /// When the source could take it instead: it was not sent, as another
+    /// request held the source or its minimum interval ran.
+    turn_in: Option<Duration>,
 }
 
 fn fetch_scoped(
@@ -580,13 +656,17 @@ fn fetch_scoped(
     accept: &str,
     deadline: Instant,
     scope: Scope,
+    outcome: &mut Outcome,
 ) -> Result<Response> {
     source
         .options
         .protection
         .check(source.options.network.as_ref())?;
     let runtime = &source.options.runtime;
-    let mut state = runtime.try_lock().map_err(|_| "Indexer: source is busy")?;
+    let Ok(mut state) = runtime.try_lock() else {
+        outcome.turn_in = Some(TURN_STEP);
+        return Err("Indexer: source is busy".into());
+    };
     let network_generation =
         if source.options.protection == crate::source_network::Protection::Protected {
             source
@@ -608,12 +688,18 @@ fn fetch_scoped(
         return Err("Indexer: source is disabled".into());
     }
     let now = Instant::now();
-    if state.blocked_until.is_some_and(|at| at > now)
-        || state.last_start.is_some_and(|at| {
-            now.duration_since(at) < Duration::from_millis(source.options.min_interval_ms)
+    let paced = state
+        .last_start
+        .map(|at| {
+            (at + Duration::from_millis(source.options.min_interval_ms))
+                .saturating_duration_since(now)
         })
-    {
+        .filter(|wait| !wait.is_zero());
+    let cooling = state.blocked_until.is_some_and(|at| at > now);
+    if cooling || paced.is_some() {
         state.last_error = Some("rate_limited");
+        // A cooldown is not waited out: only the minimum interval.
+        outcome.turn_in = paced.filter(|_| !cooling);
         return Err("Indexer: source rate limit reached".into());
     }
     state.last_start = Some(now);
@@ -655,9 +741,23 @@ fn fetch_scoped(
             }
             let line = failure_line(error, &source.name, scope, &state);
             crate::warn!("{line}");
+            outcome.refused = refusal(error, &state);
         }
     }
     result
+}
+/// The status an answer refused a request with, read while no other request
+/// can have replaced it. None for a 429, whose cooldown says more, nor for a
+/// request that failed otherwise, even after an answer.
+fn refusal(error: &str, state: &Runtime) -> Option<u16> {
+    [
+        RESPONSE_REJECTED,
+        SOURCE_UNAVAILABLE,
+        AUTHENTICATION_REJECTED,
+    ]
+    .contains(&error)
+    .then_some(state.last_status)
+    .flatten()
 }
 /// The log line of a failed request: which request it was and, in codes and
 /// numbers only, where a network failure failed or the status a response was
@@ -855,7 +955,7 @@ fn fetch_before(
         if response.status == 401 && own {
             state.session = None;
             state.last_error = Some("authentication_rejected");
-            return Err("Indexer: authentication rejected".into());
+            return Err(AUTHENTICATION_REJECTED.into());
         }
         if response.status == 429 {
             let seconds = response
@@ -879,7 +979,7 @@ fn fetch_before(
         }
         return Ok(response);
     }
-    Err("Indexer: authentication rejected".into())
+    Err(AUTHENTICATION_REJECTED.into())
 }
 /// Whether the indexer with this stable ID may start downloads. An unknown
 /// ID may not.
@@ -1074,5 +1174,211 @@ mod tests {
             failure_line("Indexer: source is busy", "fixture", Scope::Source, &state),
             "Indexer: source is busy (fixture)"
         );
+    }
+
+    /// A loopback site that answers each connection with the next of
+    /// `replies`, and keeps the request heads it got.
+    fn site(replies: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let seen = heads.clone();
+        std::thread::spawn(move || {
+            for reply in replies {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                seen.lock().unwrap().push(head);
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (url, heads)
+    }
+
+    fn answer(status: u16, headers: &str, body: &str) -> String {
+        let length = body.len();
+        format!(
+            "HTTP/1.1 {status} Fixture\r\n{headers}Content-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+        )
+    }
+
+    fn tracker(url: &str, min_interval_ms: u64) -> Source {
+        Source {
+            options: Options {
+                min_interval_ms,
+                ..Options::default()
+            },
+            name: "fixture".into(),
+            kind: "torznab".into(),
+            url: format!("{url}/api"),
+            api_key_env: "MYNOU_ABSENT_REQUEST_LINK_KEY".into(),
+        }
+    }
+
+    /// The source's row of the indexer status.
+    fn health(source: &Source) -> Value {
+        let status = report(std::slice::from_ref(source));
+        status.get("sources").and_then(Value::as_array).unwrap()[0].clone()
+    }
+
+    fn counted(row: &Value, field: &str) -> Option<String> {
+        row.get(field).and_then(Value::as_str).map(str::to_owned)
+    }
+
+    #[test]
+    fn a_requests_link_refused_with_a_status_fails_in_its_source_health_with_that_status() {
+        let never = AtomicBool::new(false);
+        for (status, code) in [
+            (403, "response_rejected"),
+            (404, "response_rejected"),
+            (503, "source_unavailable"),
+        ] {
+            let (url, heads) = site(vec![answer(status, "", "<html>denied</html>")]);
+            let source = tracker(&url, 0);
+            let link = format!("{url}/download/7?passkey=fixture-passkey");
+            let error = request_metainfo(&source, &link, &never).unwrap_err();
+            // The status only: neither the link, with its key, nor the body.
+            assert_eq!(
+                error,
+                format!("Metadata download was rejected (HTTP {status})")
+            );
+            assert_eq!(crate::torrent::rejected_status(&error), Some(status));
+            let row = health(&source);
+            assert_eq!(counted(&row, "requests").as_deref(), Some("1"));
+            assert_eq!(counted(&row, "successes").as_deref(), Some("0"));
+            assert_eq!(counted(&row, "failures").as_deref(), Some("1"));
+            assert_eq!(
+                row.get("consecutive_failures").and_then(Value::as_u64),
+                Some(1)
+            );
+            assert_eq!(
+                row.get("last_status").and_then(Value::as_u64),
+                Some(u64::from(status))
+            );
+            assert_eq!(row.get("last_error").and_then(Value::as_str), Some(code));
+            // Asked as cross-seed asks: for metainfo, on the link itself.
+            let head = heads.lock().unwrap()[0].to_ascii_lowercase();
+            assert!(head.starts_with("get /download/7?passkey=fixture-passkey http/1.1\r\n"));
+            assert!(head.contains("\r\naccept: application/x-bittorrent"));
+        }
+        // No answer at all keeps the network failure's own error.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let source = tracker(&url, 0);
+        let error = request_metainfo(&source, &format!("{url}/download/7"), &never).unwrap_err();
+        assert_eq!(error, NETWORK_FAILED);
+        assert_eq!(crate::torrent::rejected_status(&error), None);
+        let row = health(&source);
+        assert_eq!(counted(&row, "failures").as_deref(), Some("1"));
+        assert_eq!(row.get("last_status"), Some(&Value::Null));
+        assert_ne!(row.get("last_failure"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn a_429_on_a_requests_link_sets_the_cooldown_it_does_not_wait_out() {
+        let (url, heads) = site(vec![answer(429, "Retry-After: 120\r\n", "")]);
+        let source = tracker(&url, 0);
+        let link = format!("{url}/download/7");
+        let never = AtomicBool::new(false);
+        let error = request_metainfo(&source, &link, &never).unwrap_err();
+        assert_eq!(error, "Indexer: source rate limit reached");
+        assert_eq!(crate::torrent::rejected_status(&error), None);
+        let wait = cooldown(&source).unwrap();
+        assert!(
+            wait > Duration::from_secs(110) && wait <= Duration::from_secs(120),
+            "{wait:?}"
+        );
+        let row = health(&source);
+        assert_eq!(counted(&row, "failures").as_deref(), Some("1"));
+        assert_eq!(row.get("last_status").and_then(Value::as_u64), Some(429));
+        assert_eq!(
+            row.get("last_error").and_then(Value::as_str),
+            Some("rate_limited")
+        );
+        assert_eq!(row.get("cooldown_secs").and_then(Value::as_u64), Some(120));
+        // Asked again, it is refused at once, without a request.
+        let started = Instant::now();
+        let again = request_metainfo(&source, &link, &never).unwrap_err();
+        assert_eq!(again, "Indexer: source rate limit reached");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(heads.lock().unwrap().len(), 1);
+        assert_eq!(counted(&health(&source), "requests").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn a_requests_link_waits_its_turn_on_a_paced_or_busy_source() {
+        // Not parsed here: the torrent client reads it.
+        let body = "d4:infoe";
+        let (url, heads) = site(vec![answer(200, "", body); 3]);
+        let link = format!("{url}/download/7");
+        let never = AtomicBool::new(false);
+        let paced = tracker(&url, 400);
+        let started = Instant::now();
+        assert_eq!(
+            request_metainfo(&paced, &link, &never).unwrap(),
+            body.as_bytes()
+        );
+        // Another request is refused within the minimum interval...
+        let soon = Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            fetch_link(&paced, &link, ACCEPT_METAINFO, soon).unwrap_err(),
+            "Indexer: source rate limit reached"
+        );
+        // ...while a request's link waits for it to pass, unless Mynou stops.
+        let stopping = AtomicBool::new(true);
+        assert_eq!(
+            request_metainfo(&paced, &link, &stopping).unwrap_err(),
+            "Indexer: source rate limit reached"
+        );
+        assert_eq!(
+            request_metainfo(&paced, &link, &never).unwrap(),
+            body.as_bytes()
+        );
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        let row = health(&paced);
+        assert_eq!(counted(&row, "requests").as_deref(), Some("2"));
+        assert_eq!(counted(&row, "successes").as_deref(), Some("2"));
+        assert_eq!(counted(&row, "failures").as_deref(), Some("0"));
+        // Another request holds the source a moment: the link waits for it.
+        let busy = tracker(&url, 0);
+        let held = busy.options.runtime.lock().unwrap();
+        assert_eq!(
+            fetch_link(&busy, &link, ACCEPT_METAINFO, soon).unwrap_err(),
+            "Indexer: source is busy"
+        );
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| request_metainfo(&busy, &link, &never));
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+            assert_eq!(waiting.join().unwrap().unwrap(), body.as_bytes());
+        });
+        assert_eq!(heads.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn only_an_answer_that_refused_a_request_gives_its_status() {
+        let answered = |status| Runtime {
+            last_status: Some(status),
+            ..Runtime::default()
+        };
+        assert_eq!(refusal(RESPONSE_REJECTED, &answered(404)), Some(404));
+        assert_eq!(refusal(SOURCE_UNAVAILABLE, &answered(502)), Some(502));
+        assert_eq!(refusal(AUTHENTICATION_REJECTED, &answered(401)), Some(401));
+        // A cooldown says more than its status; a request that failed
+        // otherwise was not refused by the answer it got.
+        let limited = "Indexer: source rate limit reached";
+        assert_eq!(refusal(limited, &answered(429)), None);
+        let changed = "Indexer: source policy changed during the request";
+        assert_eq!(refusal(changed, &answered(404)), None);
+        assert_eq!(refusal(NETWORK_FAILED, &Runtime::default()), None);
     }
 }

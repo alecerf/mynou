@@ -505,3 +505,79 @@ fn indexer_seed_policy_initializes_new_transfers_and_preserves_user_edits() {
     drop(client);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn metainfo_from_an_indexer_keeps_no_link_and_restores_from_itself() {
+    let root = std::env::temp_dir().join(format!(
+        "mynou-source-metainfo-{}",
+        hex(&crate::crypto::random_bytes::<8>().unwrap())
+    ));
+    let config = DownloadConfig {
+        state_dir: root.join("state"),
+        data_dir: root.join("data"),
+        listen_port: 0,
+        seed: false,
+        dht: false,
+        pex: false,
+        max_active: 1,
+        max_seeding: 0,
+        max_peers: 1,
+        min_free_bytes: 0,
+    };
+    // No reply: any download the client tried would be denied.
+    let network = Arc::new(Fake::default());
+    let announce = "https://tracker.invalid/announce/fixture-passkey";
+    let info = crate::bencode::parse(&metadata()).unwrap();
+    let Value::Dict(mut fields) = info else {
+        panic!("metadata")
+    };
+    fields.insert(b"announce".to_vec(), Value::Bytes(announce.into()));
+    let metainfo = crate::bencode::encode(&Value::Dict(fields));
+    let id = hex(&Meta::parse(&metainfo).unwrap().v1.unwrap());
+    let state = |suffix: &str| config.state_dir.join(format!("{id}.{suffix}"));
+    let open = || {
+        Client::open_with_policy_and_admission(
+            config.clone(),
+            TransferPolicy::default(),
+            Arc::new(|_| Ok(false)),
+            network.clone(),
+        )
+        .unwrap()
+    };
+    let client = open();
+    // A link left by an earlier add of the same torrent that never finished.
+    fs::write(state("source"), format!("magnet:?xt=urn:btih:{id}")).unwrap();
+    let status = client
+        .ensure_acquisition_metainfo(&metainfo, None, None, None)
+        .unwrap();
+    assert_eq!(status.id, id);
+    assert_eq!(fs::read(state("torrent")).unwrap(), metainfo);
+    assert!(!state("source").exists());
+    // Added again, as by a job that retried before it recorded the transfer.
+    let again = client
+        .ensure_acquisition_metainfo(&metainfo, None, None, None)
+        .unwrap();
+    assert_eq!(again.id, id);
+    // A page instead of metainfo adds nothing.
+    assert!(
+        client
+            .ensure_acquisition_metainfo(b"<html>Log in</html>", None, None, None)
+            .is_err()
+    );
+    drop(client);
+    let client = open();
+    let mut jobs = client.jobs.lock().unwrap();
+    client.load(&mut jobs, &id).unwrap();
+    // Restored from its metainfo, its tracker with it, not from a link.
+    assert_eq!(jobs[&id].source.trackers, [announce]);
+    assert_eq!(
+        jobs[&id].source.original,
+        state("torrent").to_string_lossy()
+    );
+    assert!(jobs[&id].meta.is_some());
+    drop(jobs);
+    assert!(!state("source").exists());
+    assert!(network.http.calls.lock().unwrap().is_empty());
+    drop(client);
+    fs::remove_dir_all(root).unwrap();
+}
