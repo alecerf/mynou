@@ -137,7 +137,16 @@ fn transfer_totals_keep_their_last_reading_while_the_index_is_held() {
     assert!(transfers.get("due_description").is_none());
     drop(held);
 
-    let status = settled(&engine);
+    // No stale figure does not yet mean the transfer queue was read again:
+    // the transfer worker may hold the index for a moment of its own.
+    let mut status = settled(&engine);
+    for _ in 0..500 {
+        if unit(&status, "transfers").get("state") != Some(&Value::from("busy")) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        status = settled(&engine);
+    }
     let transfers = unit(&status, "transfers");
     assert_eq!(
         transfers.get("unit"),
