@@ -215,6 +215,7 @@ impl Failure {
 }
 const NETWORK_FAILED: &str = "Indexer: network request failed";
 const RESPONSE_REJECTED: &str = "Indexer: response rejected";
+const SOURCE_UNAVAILABLE: &str = "Indexer: source unavailable";
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
@@ -668,7 +669,9 @@ fn failure_line(error: &str, name: &str, scope: Scope, state: &Runtime) -> Strin
     };
     let detail = match (state.last_failure, state.last_status) {
         (Some(failure), _) if error == NETWORK_FAILED => failure.describe(),
-        (_, Some(status)) if error == RESPONSE_REJECTED => format!(": HTTP {status}"),
+        (_, Some(status)) if error == RESPONSE_REJECTED || error == SOURCE_UNAVAILABLE => {
+            format!(": HTTP {status}")
+        }
         _ => String::new(),
     };
     format!("{error} ({name}{request}){detail}")
@@ -868,7 +871,7 @@ fn fetch_before(
         // A timeout or server error passes: the same request may work later.
         if response.status == 408 || (500..600).contains(&response.status) {
             state.last_error = Some("source_unavailable");
-            return Err("Indexer: source unavailable".into());
+            return Err(SOURCE_UNAVAILABLE.into());
         }
         if !(200..300).contains(&response.status) {
             state.last_error = Some("response_rejected");
@@ -1045,6 +1048,13 @@ mod tests {
         assert_eq!(
             failure_line(RESPONSE_REJECTED, "fixture", Scope::Source, &state),
             "Indexer: response rejected (fixture): HTTP 404"
+        );
+        // A timeout and each server error share one refusal: the line tells
+        // them apart.
+        state.last_status = Some(503);
+        assert_eq!(
+            failure_line(SOURCE_UNAVAILABLE, "fixture", Scope::Link, &state),
+            "Indexer: source unavailable (fixture, download link): HTTP 503"
         );
         state.last_status = None;
         state.last_failure = Some(Failure {
