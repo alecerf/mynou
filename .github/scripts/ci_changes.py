@@ -16,9 +16,11 @@ VERSION_LINE = re.compile(r'[+-]version = "[0-9]+\.[0-9]+\.[0-9]+"')
 
 def release(pull_request):
     """A release only builds and publishes a tree trunk already validated: no
-    tests and no start check. The branch rules require the CodeQL app on pull
+    tests and no start check. Its pull request builds nothing either: the
+    version tag builds, signs and publishes that tree, and the release policy
+    checks the version. The branch rules require the CodeQL app on pull
     requests, so the quick Actions scan stays there."""
-    return {"tests": False, "build": True, "tooling": False, "release": True,
+    return {"tests": False, "build": not pull_request, "tooling": False, "release": True,
             "languages": ["actions"] if pull_request else []}
 
 
