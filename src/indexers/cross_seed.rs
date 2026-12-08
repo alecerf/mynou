@@ -58,11 +58,13 @@ const MAX_ENTRY_FILES: usize = 10_000;
 const PASS_INTERVAL: Duration = Duration::from_secs(60);
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
 const FAILURE_RETRY: Duration = Duration::from_secs(300);
-/// How long a query a source refused is not sent to it again: the same
-/// request would be refused the same way.
+/// How long a query a source refused is not sent to it again, nor a link
+/// that refused a download for good fetched: the same request would be
+/// refused the same way.
 const REFUSED_RETRY: Duration = Duration::from_secs(86_400);
-/// Refused queries remembered at most, all sources together. Each one cost a
-/// request, so only an unusual run of forced passes comes near it.
+/// Refused queries remembered at most, all sources together, and as many
+/// refused links. Each one cost a request, so only an unusual run of forced
+/// passes comes near it.
 const MAX_REFUSALS: usize = 4_096;
 /// Search failures that refuse one query while the source still answers.
 const REFUSED_SEARCHES: &[&str] = &["response_rejected", "parse_rejected"];
@@ -78,6 +80,10 @@ pub(crate) struct Runtime {
     /// their text: the same request is refused the same way, whichever
     /// transfer or search asks for it.
     refusals: BTreeMap<(String, String), Instant>,
+    /// Until when each source's links that refused a download for good are
+    /// not fetched again, by their SHA-1: a link carries its key, so it is
+    /// never kept itself.
+    links: BTreeMap<(String, [u8; 20]), Instant>,
     next_scan: Option<Instant>,
     /// The scanned folders' entries that no transfer held when listed.
     scanned: Vec<Scanned>,
@@ -94,20 +100,40 @@ impl Runtime {
     /// Keeps `query`, which `indexer` refused, from it for a while. Past
     /// [`MAX_REFUSALS`], the refusal that ends first is forgotten.
     fn refuse(&mut self, indexer: &str, query: &str, now: Instant) {
-        self.refusals.retain(|_, until| *until > now);
         let key = (indexer.to_owned(), query.to_owned());
-        if !self.refusals.contains_key(&key) && self.refusals.len() >= MAX_REFUSALS {
-            let first = self
-                .refusals
-                .iter()
-                .min_by_key(|(_, until)| **until)
-                .map(|(key, _)| key.clone());
-            if let Some(first) = first {
-                self.refusals.remove(&first);
-            }
-        }
-        self.refusals.insert(key, now + REFUSED_RETRY);
+        hold(&mut self.refusals, key, now);
     }
+
+    /// Whether `indexer`'s link `url` refused a download for good too
+    /// recently to be fetched again.
+    fn refuses_link(&self, indexer: &str, url: &str, now: Instant) -> bool {
+        let key = (indexer.to_owned(), crate::crypto::sha1(url.as_bytes()));
+        self.links.get(&key).is_some_and(|until| *until > now)
+    }
+
+    /// Keeps `url`, a link of `indexer` that refused a download for good,
+    /// from being fetched for a while. Past [`MAX_REFUSALS`] such links, the
+    /// one whose wait ends first is forgotten.
+    fn refuse_link(&mut self, indexer: &str, url: &str, now: Instant) {
+        let key = (indexer.to_owned(), crate::crypto::sha1(url.as_bytes()));
+        hold(&mut self.links, key, now);
+    }
+}
+
+/// Holds `key` back for [`REFUSED_RETRY`] from `now`. Past [`MAX_REFUSALS`],
+/// the key whose wait ends first is forgotten.
+fn hold<K: Ord + Clone>(held: &mut BTreeMap<K, Instant>, key: K, now: Instant) {
+    held.retain(|_, until| *until > now);
+    if !held.contains_key(&key) && held.len() >= MAX_REFUSALS {
+        let first = held
+            .iter()
+            .min_by_key(|(_, until)| **until)
+            .map(|(key, _)| key.clone());
+        if let Some(first) = first {
+            held.remove(&first);
+        }
+    }
+    held.insert(key, now + REFUSED_RETRY);
 }
 
 /// An entry of a scanned folder: a file or a folder named like a release.
@@ -659,6 +685,14 @@ fn unfinished_offers(
 }
 
 impl Engine {
+    /// Keeps cross-seeding from fetching `url`, a link of the indexer
+    /// `indexer` that refused a request's download for good, for a while.
+    pub(crate) fn set_aside_link(&self, indexer: &str, url: &str) {
+        if let Ok(mut runtime) = lock(&self.cross_seed_runtime) {
+            runtime.refuse_link(indexer, url, Instant::now());
+        }
+    }
+
     fn cross_seed_sources<'a>(
         config: &'a crate::config::Config,
         only: Option<&str>,
@@ -1484,6 +1518,12 @@ impl Engine {
         cx: &mut Context,
         offer: &Offer,
     ) -> std::result::Result<Vec<u8>, bool> {
+        // A link that refused a download for good lately would refuse again.
+        if lock(&self.cross_seed_runtime)
+            .is_ok_and(|runtime| runtime.refuses_link(&cx.indexer, &offer.url, Instant::now()))
+        {
+            return Err(false);
+        }
         cx.fetches += 1;
         cx.last_request = Some(Instant::now());
         let deadline = Instant::now() + REQUEST_BUDGET;

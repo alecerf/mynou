@@ -74,6 +74,20 @@ use std::{
 /// The largest .torrent file a client takes.
 pub const MAX_TORRENT_BYTES: usize = MAX_META;
 
+/// How an error for a .torrent link that answered other than with success
+/// begins; the status follows as " (HTTP NNN)".
+pub(crate) const METADATA_REJECTED: &str = "Metadata download was rejected";
+
+/// The HTTP status of a [`METADATA_REJECTED`] error, if it is one.
+pub(crate) fn rejected_status(error: &str) -> Option<u16> {
+    error
+        .strip_prefix(METADATA_REJECTED)?
+        .strip_prefix(" (HTTP ")?
+        .get(..3)?
+        .parse()
+        .ok()
+}
+
 #[derive(Clone, Debug)]
 pub struct DownloadConfig {
     pub data_dir: PathBuf,
@@ -127,20 +141,6 @@ struct Source {
     // Unresolved authorities: persisted magnets are parsed without network I/O.
     peers: Vec<String>,
     meta: Option<Meta>,
-}
-
-/// How an error for a .torrent link that answered other than with success
-/// begins; the status follows as " (HTTP NNN)".
-pub(crate) const METADATA_REJECTED: &str = "Metadata download was rejected";
-
-/// The HTTP status of a [`METADATA_REJECTED`] error, if it is one.
-pub(crate) fn rejected_status(error: &str) -> Option<u16> {
-    error
-        .strip_prefix(METADATA_REJECTED)?
-        .strip_prefix(" (HTTP ")?
-        .get(..3)?
-        .parse()
-        .ok()
 }
 
 pub(crate) struct TransferCounters {
