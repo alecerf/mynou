@@ -36,6 +36,8 @@ pub(crate) use wanted::adoptable;
 
 /// Events kept per job (a per-record bound); the total is not limited.
 pub const MAX_JOB_EVENTS: usize = 1_000;
+/// Jobs one library folder move records at most (a per-transaction bound).
+pub(crate) const MAX_MOVED_JOBS: usize = 1_000;
 const MAX_EVENT_MESSAGE: usize = 4_096;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1617,6 +1619,12 @@ impl Store {
         result
     }
 
+    /// Whether a change can be saved now: the store is open for writing and
+    /// no write failed since it opened.
+    pub(crate) fn writable(&self) -> bool {
+        !self.read_only && !self.poisoned && matches!(self.backend, Backend::Ready(_))
+    }
+
     /// A maintenance error does not revoke an acknowledged, synchronized write.
     /// Writes with uncertain outcomes block further storage operations.
     pub fn maintenance_error(&self) -> Option<&str> {
@@ -2626,6 +2634,81 @@ impl Store {
             db.commit_jobs(vec![job.clone()], "earlier version deleted from disk")?;
             Ok((job, freed))
         })
+    }
+
+    /// Records that the library folder `from` was renamed `to`, beside it:
+    /// the imports and subtitles the jobs `ids` keep below `from` move below
+    /// `to`, all in one transaction, and nothing else of a job changes. The
+    /// file stays the same, so this is the one change a ready import's
+    /// provenance takes. Every job must be settled (ready, failed or
+    /// cancelled) without a lease, own no shared file, take no source from
+    /// the folder and name something in it; otherwise nothing is recorded.
+    pub(crate) fn move_library_folder(
+        &mut self,
+        ids: &[String],
+        from: &Path,
+        to: &Path,
+        message: &str,
+    ) -> Result<Vec<Job>> {
+        let ids: BTreeSet<&String> = ids.iter().collect();
+        if ids.is_empty()
+            || ids.len() > MAX_MOVED_JOBS
+            || from == to
+            || from.parent().is_none()
+            || from.parent() != to.parent()
+        {
+            return Err("a library folder move needs its jobs and a new name beside it".into());
+        }
+        self.mutate(|db| {
+            let at = now();
+            let mut jobs = Vec::with_capacity(ids.len());
+            for id in ids {
+                let mut job = db.get(id)?.ok_or_else(|| "unknown job".to_owned())?;
+                let below = |path: &str| Path::new(path).starts_with(from);
+                if !matches!(job.state.as_str(), "ready" | "failed" | "cancelled")
+                    || job.lease_id.is_some()
+                    || job.shared_file.is_some()
+                    || job.files.iter().any(|file| below(file))
+                    || job.request.source_path.as_deref().is_some_and(below)
+                {
+                    return Err(format!(
+                        "job {} is under way, shares its file or takes its source from {}",
+                        job.id,
+                        from.display()
+                    ));
+                }
+                let mut moved = false;
+                for path in job.imports.iter_mut().chain(job.subtitles.iter_mut()) {
+                    if let Some(new) = crate::organizer::moved_path(Path::new(path), from, to) {
+                        *path = new
+                            .to_str()
+                            .ok_or("a moved library path is not UTF-8")?
+                            .to_owned();
+                        moved = true;
+                    }
+                }
+                if !moved {
+                    return Err(format!(
+                        "job {} names nothing in {}",
+                        job.id,
+                        from.display()
+                    ));
+                }
+                job.updated_at = at;
+                jobs.push(job);
+            }
+            let changes = db.stage(&jobs, message)?;
+            db.0.commit(changes)?;
+            Ok(jobs)
+        })
+    }
+
+    /// Makes the next commit of the job index fail as `fault` says.
+    #[cfg(test)]
+    pub(crate) fn inject(&mut self, fault: crate::inventory::Fault) {
+        if let Backend::Ready(index) = &mut self.backend {
+            index.inject(Some(fault));
+        }
     }
 
     pub fn set_baseline(&mut self, id: &str, release: RecordedRelease) -> Result<Job> {

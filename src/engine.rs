@@ -27,7 +27,7 @@ use crate::{
 use std::{
     path::Path,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -158,6 +158,12 @@ pub struct Engine {
     /// The library title by title, kept until a store changes. Taken
     /// before the locks it reads, never while one of them is held.
     pub(crate) library_titles: Mutex<crate::library::Titles>,
+    /// Held for reading by an import from the choice of its folder until
+    /// its job records its files; a season folder is renamed only while no
+    /// import holds it. Taken before the store, never while it is held.
+    pub(crate) import_gate: RwLock<()>,
+    /// Leaf lock: when the season folders are looked through next.
+    pub(crate) season_pass: Mutex<crate::library::SeasonPass>,
     pub last_series_error: Mutex<Option<String>>,
     /// The saved settings document, so that reading it never waits for storage.
     pub(crate) saved_settings: Mutex<Option<crate::json::Value>>,
@@ -503,6 +509,8 @@ impl Engine {
             library_check: Mutex::default(),
             replacements: Mutex::default(),
             library_titles: Mutex::default(),
+            import_gate: RwLock::default(),
+            season_pass: Mutex::default(),
             last_series_error: Mutex::new(None),
             saved_settings: Mutex::new(saved_settings),
             pending_settings: Mutex::new(None),
@@ -1322,6 +1330,7 @@ impl Engine {
                     engine.refresh_stats();
                     engine.maintain_manual_torrents();
                     engine.settle_exclusions_if_needed();
+                    engine.season_folders_if_due();
                     engine.wait(60_000);
                 }
             }));
@@ -1513,7 +1522,9 @@ impl Engine {
         let lease = job.lease_id.clone().ok_or("Missing lease")?;
         let previous = job.state.clone();
         let heartbeat = Heartbeat::start(self.clone(), job.id.clone(), lease.clone());
-        let result = self.advance(&mut job, &heartbeat.active);
+        // Held by an import until its files are recorded below.
+        let mut gate = None;
+        let result = self.advance(&mut job, &heartbeat.active, &mut gate);
         // Read as the step ends: a step that failed before the stop counts.
         let interrupted = result.is_err() && self.stopped.load(Ordering::Acquire);
         heartbeat.finish();
@@ -1627,6 +1638,7 @@ impl Engine {
             store.release_lease(&job.id, &lease)?;
         }
         drop(store);
+        drop(gate);
         log_step(&previous, &job);
         if job.state == "ready"
             && job.shared_file.is_none()
@@ -1705,7 +1717,14 @@ impl Engine {
         Ok(())
     }
 
-    fn advance(&self, job: &mut Job, active: &AtomicBool) -> Result<()> {
+    /// Takes the next step of `job`. An import takes `gate`, the import
+    /// gate, for the caller to hold until the job records its files.
+    fn advance<'a>(
+        &'a self,
+        job: &mut Job,
+        active: &AtomicBool,
+        gate: &mut Option<RwLockReadGuard<'a, ()>>,
+    ) -> Result<()> {
         let config = self.configuration_for(job)?;
         if !active.load(Ordering::Acquire) {
             return Err("Processing interrupted".into());
@@ -2057,12 +2076,36 @@ impl Engine {
         if let Some(reason) = crate::disk::short(root, library, size, minimum, "in the library") {
             return Err(reason);
         }
+        // No season folder is renamed from the choice of the folder until
+        // the job records the files in it.
+        *gate = Some(self.import_gate.read().map_err(|_| POISONED.to_owned())?);
         self.import_version(&config, source, root, job, &available, active)?;
         job.progress = 1.0;
         job.state = "imported".into();
         job.next_attempt_at = 0;
         // Persist the import before requesting a scan, which resumes on the next poll.
         Ok(())
+    }
+
+    /// Whether a transfer of the native client keeps a file below `folder`.
+    pub(crate) fn transfer_files_below(&self, folder: &Path) -> Result<bool> {
+        let Some(client) = self.downloads.get() else {
+            return Ok(false);
+        };
+        let mut after = None;
+        loop {
+            let (statuses, next) = client.statuses_page(after.as_deref(), 50)?;
+            if statuses
+                .iter()
+                .any(|status| status.files.iter().any(|file| file.starts_with(folder)))
+            {
+                return Ok(true);
+            }
+            match next {
+                Some(next) => after = Some(next),
+                None => return Ok(false),
+            }
+        }
     }
 
     fn source_files_available(&self, job: &Job, status: &crate::torrent::DownloadStatus) -> bool {

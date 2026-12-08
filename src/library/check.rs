@@ -11,7 +11,7 @@ use crate::{
     media::integrity::{self, Damage},
     store,
 };
-use std::{collections::BTreeMap, time::Instant};
+use std::{collections::BTreeMap, path::Path, time::Instant};
 
 /// Damaged files one check lists at most; more are counted.
 pub(crate) const MAX_FINDINGS: usize = 10_000;
@@ -180,6 +180,36 @@ pub(super) fn file_json(file: &File) -> Value {
 }
 
 impl Check {
+    /// Whether the check is listing the files it reads, or has a file below
+    /// `folder` to read still.
+    pub(super) fn reads_below(&self, folder: &Path) -> bool {
+        match self.state {
+            LISTING => true,
+            RUNNING => {
+                self.current
+                    .as_deref()
+                    .is_some_and(|path| Path::new(path).starts_with(folder))
+                    || self
+                        .files
+                        .iter()
+                        .skip(self.next)
+                        .any(|file| file.path.starts_with(folder))
+            }
+            _ => false,
+        }
+    }
+
+    /// Names the files below `from` by their place below `to`, the folder's
+    /// new name.
+    pub(super) fn moved(&mut self, from: &Path, to: &Path) {
+        let findings = self.findings.iter_mut().map(|finding| &mut finding.file);
+        for file in self.files.iter_mut().chain(findings) {
+            if let Some(path) = crate::organizer::moved_path(&file.path, from, to) {
+                file.path = path;
+            }
+        }
+    }
+
     /// The damaged files found so far.
     pub(super) fn damaged(&self) -> impl Iterator<Item = &File> {
         self.findings.iter().map(|finding| &finding.file)

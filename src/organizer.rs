@@ -668,39 +668,171 @@ fn season_folder_names(series: &Path) -> Vec<(String, u32)> {
         .collect()
 }
 
+/// The name Mynou gives a season folder when the series' other season
+/// folders give none, and gave every new one before 0.45.1: `Season 06`.
+pub(crate) fn padded_season_name(season: u32) -> String {
+    format!("Season {season:02}")
+}
+
+/// How the season folders of a series are named.
+#[derive(Debug, PartialEq)]
+enum Naming {
+    /// No folder named for a numbered season.
+    Unknown,
+    /// Named in several ways.
+    Mixed,
+    /// One prefix and one zero padding; no width when every number fits
+    /// both styles, as `Season 12` does.
+    Shared {
+        prefix: String,
+        width: Option<usize>,
+    },
+}
+
+impl Naming {
+    /// How `names`, season folder names, are written. `Specials` has no
+    /// number to follow.
+    fn of<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut prefix: Option<&str> = None;
+        let mut width = None;
+        for name in names {
+            let number = &name[name.trim_end_matches(|c: char| c.is_ascii_digit()).len()..];
+            if number.is_empty() {
+                continue;
+            }
+            let start = &name[..name.len() - number.len()];
+            if *prefix.get_or_insert(start) != start {
+                return Self::Mixed;
+            }
+            // `Season 12` fits both styles; `Season 3` and `Season 03` do not.
+            if (number.len() == 1 || number.starts_with('0'))
+                && *width.get_or_insert(number.len()) != number.len()
+            {
+                return Self::Mixed;
+            }
+        }
+        match prefix {
+            Some(prefix) => Self::Shared {
+                prefix: prefix.to_owned(),
+                width,
+            },
+            None => Self::Unknown,
+        }
+    }
+
+    /// The name of `season`'s folder in this naming, if there is one.
+    fn name(&self, season: u32) -> Option<String> {
+        match self {
+            Self::Shared { prefix, width } => Some(format!(
+                "{prefix}{season:0width$}",
+                width = width.unwrap_or(2)
+            )),
+            Self::Unknown | Self::Mixed => None,
+        }
+    }
+}
+
 /// The name of a new folder for `season` below `series`: the series' other
 /// season folders give its prefix and zero padding when they all agree, so
 /// `Season 6` joins `Season 1` to `Season 5`; `Season 06` otherwise.
 fn new_season_folder_name(series: &Path, season: u32) -> String {
-    let padded = format!("Season {season:02}");
-    let mut prefix = None;
-    let mut width = None;
-    for (name, _) in season_folder_names(series) {
-        let number = &name[name.trim_end_matches(|c: char| c.is_ascii_digit()).len()..];
-        // `Specials` has no number to follow.
-        if number.is_empty() {
-            continue;
-        }
-        let start = &name[..name.len() - number.len()];
-        if prefix.get_or_insert_with(|| start.to_owned()).as_str() != start {
-            return padded;
-        }
-        // `Season 12` fits both styles; `Season 3` and `Season 03` do not.
-        if (number.len() == 1 || number.starts_with('0'))
-            && *width.get_or_insert(number.len()) != number.len()
-        {
-            return padded;
-        }
-    }
-    let Some(prefix) = prefix else {
-        return padded;
+    let names = season_folder_names(series);
+    let Some(name) = Naming::of(names.iter().map(|(name, _)| name.as_str())).name(season) else {
+        return padded_season_name(season);
     };
-    let name = format!("{prefix}{season:0width$}", width = width.unwrap_or(2));
     // A file or a link may already hold that name.
     if fs::symlink_metadata(series.join(&name)).is_ok() {
-        padded
+        padded_season_name(season)
     } else {
         name
+    }
+}
+
+/// The name the season folder `folder` takes to be named like the other
+/// season folders of its series: `Season 6` for a `Season 06` beside
+/// `Season 1` to `Season 5`. Only a name Mynou gives, `Season NN` for a
+/// numbered season, is ever changed. `Ok(None)` when the folder is named
+/// like the others, or is no such folder; `Err` says why a folder named
+/// unlike the others keeps its name.
+pub(crate) fn season_folder_rename(folder: &Path) -> std::result::Result<Option<String>, String> {
+    let (Some(series), Some(name)) = (
+        folder.parent(),
+        folder.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return Ok(None);
+    };
+    // Specials keep their folder, whatever its name.
+    let Some(season) = season_number(name).filter(|season| *season > 0) else {
+        return Ok(None);
+    };
+    if name != padded_season_name(season) {
+        return Ok(None);
+    }
+    let names = season_folder_names(series);
+    if !names.iter().any(|(found, _)| found == name) {
+        return Ok(None);
+    }
+    let others = || {
+        names
+            .iter()
+            .map(|(found, _)| found.as_str())
+            .filter(|found| *found != name)
+    };
+    if matches!(
+        Naming::of(others().chain([name])),
+        Naming::Shared { .. } | Naming::Unknown
+    ) {
+        return Ok(None);
+    }
+    match Naming::of(others()).name(season) {
+        Some(target) if target != name => Ok(Some(target)),
+        Some(_) => Ok(None),
+        None => Err("the other season folders of the series are not named one way".into()),
+    }
+}
+
+/// Where `path` is once the folder `from` is named `to`: `None` when it is
+/// not below `from`.
+pub(crate) fn moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    Some(if rest.as_os_str().is_empty() {
+        to.to_path_buf()
+    } else {
+        to.join(rest)
+    })
+}
+
+/// Renames the folder `from` to `to`, a free name beside it, then calls
+/// `record`, which keeps what names the folder in line with its new name.
+/// When the rename cannot be made durable or `record` fails, the folder
+/// takes its name back. One `rename` in one folder: the volume is the same,
+/// nothing is copied and no file is touched.
+pub(crate) fn rename_folder(
+    from: &Path,
+    to: &Path,
+    record: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let parent = from
+        .parent()
+        .filter(|parent| to.parent() == Some(*parent) && from != to)
+        .ok_or("a folder is only renamed within its own folder")?;
+    // `rename` would replace an empty folder of that name; nothing is.
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(format!("{} already exists", to.display()));
+    }
+    fs::rename(from, to).map_err(|error| format!("cannot rename the folder: {error}"))?;
+    let Err(error) = sync_directory(parent).and_then(|()| record()) else {
+        return Ok(());
+    };
+    match fs::rename(to, from)
+        .map_err(|error| error.to_string())
+        .and_then(|()| sync_directory(parent))
+    {
+        Ok(()) => Err(format!("{error}; the folder took its name back")),
+        Err(back) => Err(format!(
+            "{error}; the folder could not take its name back ({back}) and is now {}",
+            to.display()
+        )),
     }
 }
 
@@ -1134,6 +1266,46 @@ fn wait_for_import_lock(lock: &File, active: &AtomicBool) -> Result<()> {
     }
 }
 
+/// The import lock file of a library folder, opened: imports and the
+/// renames of its season folders take turns on it.
+fn import_lock(library: &Path) -> Result<File> {
+    let lock_path = library.join(".organizer.lock");
+    validate_path(&lock_path)?;
+    if let Ok(metadata) = fs::symlink_metadata(&lock_path)
+        && !metadata.is_file()
+    {
+        return Err("import lock must be a regular file".to_owned());
+    }
+    let lock = private_options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| error.to_string())?;
+    if !lock
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .is_file()
+    {
+        return Err("import lock must be a regular file".to_owned());
+    }
+    Ok(lock)
+}
+
+/// Takes the import lock of the library folder `library` without waiting:
+/// `None` while an import holds it. The lock lasts as long as the file.
+pub(crate) fn try_import_lock(library: &Path) -> Result<Option<File>> {
+    let lock = storage::during(Root::Library, || import_lock(library))?;
+    match try_lock_file(&lock) {
+        Ok(()) => Ok(Some(lock)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => {
+            Err(format!("cannot lock the library folder: {error}"))
+        }
+    }
+}
+
 fn active_import(active: &AtomicBool) -> Result<()> {
     if active.load(Ordering::Acquire) {
         Ok(())
@@ -1462,27 +1634,7 @@ fn import_destination(
         }
         let library_call = storage::enter(Root::Library);
         create_directory(library)?;
-        let lock_path = library.join(".organizer.lock");
-        validate_path(&lock_path)?;
-        if let Ok(metadata) = fs::symlink_metadata(&lock_path)
-            && !metadata.is_file()
-        {
-            return Err("import lock must be a regular file".to_owned());
-        }
-        let lock = private_options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|error| error.to_string())?;
-        if !lock
-            .metadata()
-            .map_err(|error| error.to_string())?
-            .is_file()
-        {
-            return Err("import lock must be a regular file".to_owned());
-        }
+        let lock = import_lock(library)?;
         drop(library_call);
         wait_for_import_lock(&lock, active)?;
         let directory = destination
@@ -2162,6 +2314,86 @@ mod tests {
         );
         assert_eq!(placed.directory, library.join("Money Heist/Season 01"));
         assert!(placed.notes[0].contains("2 folders"));
+    }
+
+    #[test]
+    fn a_season_folder_mynou_named_takes_the_naming_its_siblings_share() {
+        let directory = Directory::new();
+        let rename = |siblings: &[&str], name: &str| {
+            let show = directory
+                .0
+                .join(format!("Show {}+{name}", siblings.join("+")));
+            for folder in siblings.iter().chain([&name]) {
+                fs::create_dir_all(show.join(folder)).unwrap();
+            }
+            season_folder_rename(&show.join(name))
+        };
+        let six = |siblings: &[&str]| rename(siblings, "Season 06");
+        assert_eq!(
+            six(&["Season 1", "Season 2", "Specials"]),
+            Ok(Some("Season 6".into()))
+        );
+        assert_eq!(six(&["Saison 1", "Saison 2"]), Ok(Some("Saison 6".into())));
+        // Named like the others, or nothing to follow: kept, silently.
+        assert_eq!(six(&["Season 01", "Season 02"]), Ok(None));
+        assert_eq!(six(&["Season 10", "Season 11"]), Ok(None));
+        assert_eq!(six(&["Specials"]), Ok(None));
+        assert_eq!(six(&[]), Ok(None));
+        // Only `Season NN` for a numbered season, the name Mynou gave.
+        assert_eq!(rename(&["Season 1"], "Season 7"), Ok(None));
+        assert_eq!(rename(&["Season 1"], "S07"), Ok(None));
+        assert_eq!(rename(&["Season 1"], "Season 00"), Ok(None));
+        assert_eq!(rename(&["Season 1"], "Season 100"), Ok(None));
+        // Siblings named in several ways give no naming to take.
+        assert!(six(&["Season 1", "Season 02"]).is_err());
+        assert!(six(&["Season 1", "Saison 2"]).is_err());
+        assert!(six(&["Season 1", "Season 07"]).is_err());
+        // A file is no season folder.
+        let show = directory.0.join("Files");
+        fs::create_dir_all(show.join("Season 1")).unwrap();
+        fs::write(show.join("Season 06"), b"").unwrap();
+        assert_eq!(season_folder_rename(&show.join("Season 06")), Ok(None));
+    }
+
+    #[test]
+    fn a_renamed_folder_takes_its_name_back_when_its_record_fails() {
+        let directory = Directory::new();
+        let from = directory.0.join("Season 06");
+        let to = directory.0.join("Season 6");
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("e1.mkv"), b"video").unwrap();
+        let error = rename_folder(&from, &to, || {
+            assert_eq!(fs::read(to.join("e1.mkv")).unwrap(), b"video");
+            Err("not recorded".into())
+        })
+        .unwrap_err();
+        assert_eq!(error, "not recorded; the folder took its name back");
+        assert_eq!(fs::read(from.join("e1.mkv")).unwrap(), b"video");
+        assert!(!to.exists());
+        // An existing name is never replaced, even by an empty folder.
+        fs::create_dir(&to).unwrap();
+        let called = std::cell::Cell::new(false);
+        let refused = rename_folder(&from, &to, || {
+            called.set(true);
+            Ok(())
+        });
+        assert!(refused.is_err());
+        assert!(!called.get() && from.join("e1.mkv").is_file());
+        fs::remove_dir(&to).unwrap();
+        // Only beside itself.
+        let elsewhere = directory.0.join("Other/Season 6");
+        assert!(rename_folder(&from, &elsewhere, || Ok(())).is_err());
+        rename_folder(&from, &to, || Ok(())).unwrap();
+        assert_eq!(fs::read(to.join("e1.mkv")).unwrap(), b"video");
+        assert!(!from.exists());
+        assert_eq!(
+            moved_path(&to.join("e1.mkv"), &to, &from),
+            Some(from.join("e1.mkv"))
+        );
+        assert_eq!(
+            moved_path(&directory.0.join("Season 60/e1.mkv"), &from, &to),
+            None
+        );
     }
 
     #[test]
