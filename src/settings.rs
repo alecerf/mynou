@@ -1,9 +1,13 @@
 //! Settings and secrets saved in the job store and managed through the API.
 //!
 //! A saved settings document is validated with the same rules before anything is written. The
-//! supervised service applies it by replacing the engine generation, and keeps
-//! it only once the new generation opened; other engines save it for the next
-//! start. Secret values are write-only: reports carry names and sources.
+//! supervised service applies it while it runs when every change can apply
+//! live (see `changes`), and keeps it once applied. Any other change replaces
+//! the engine generation, and is kept only once the new generation opened;
+//! other engines save it for the next start. Secret values are write-only:
+//! reports carry names and sources.
+mod changes;
+
 use crate::{
     Result,
     config::{self, Config},
@@ -12,7 +16,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
 
 fn document(body: &Value) -> Result<&Value> {
     body.get("settings")
@@ -111,10 +115,13 @@ impl Engine {
     }
 
     /// Validates and saves a whole settings document (`{"settings": {...}}`).
+    /// The supervised service applies it at once: `applied` when every change
+    /// applied while Mynou runs, or `applying` with the `restart_reasons`
+    /// that make it replace its engine. Nothing changes when it is refused.
     pub fn update_settings(&self, body: &Value) -> Result<Value> {
         let data_dir = self.config().data_dir.clone();
         let document = &full_folders(document(body)?.clone(), &data_dir)?;
-        let config = config::from_json(document, &data_dir)?;
+        let mut config = config::from_json(document, &data_dir)?;
         crate::access::require(
             &config.listen,
             lock(&self.store)?.access()?.is_some(),
@@ -122,15 +129,156 @@ impl Engine {
         )?;
         *lock(&self.settings_error)? = None;
         let mut value = Value::object();
-        if self.supervised.load(Ordering::Acquire) {
-            *lock(&self.pending_settings)? = Some(config);
-            value.insert("state", "applying");
-        } else {
+        if !self.supervised.load(Ordering::Acquire) {
             self.save_settings(document)?;
             value.insert("state", "saved");
             value.insert("restart_required", true);
+            return Ok(value);
         }
+        // One change applies at a time; the lock guards no data.
+        let _apply = self
+            .settings_apply
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(
+                "Mynou is stopping or restarting its engine: save again in a moment".into(),
+            );
+        }
+        let running = self.config();
+        keep_listen(&mut config, &running);
+        // Live changes need an engine that started: one still starting, or
+        // that could not, opens again with the new settings.
+        let mut reasons = if lock(&self.pending_settings)?.is_some() {
+            vec!["A change saved just before is still being applied".to_owned()]
+        } else {
+            match self.startup_state()? {
+                "ready" => {
+                    let before = shown_folders(running.document.clone(), &running.data_dir);
+                    changes::restart_reasons(&before, document)
+                }
+                "failed" => vec!["Mynou could not start".to_owned()],
+                _ => vec!["Mynou is still starting".to_owned()],
+            }
+        };
+        if reasons.is_empty() {
+            match self.apply_live(config, &running, document)? {
+                None => {
+                    value.insert("state", "applied");
+                    return Ok(value);
+                }
+                Some(reason) => {
+                    reasons.push(reason);
+                    // The new engine takes the document as it was validated.
+                    config = config::from_json(document, &data_dir)?;
+                    keep_listen(&mut config, &running);
+                }
+            }
+        }
+        for reason in &reasons {
+            crate::info!("Settings: Mynou restarts its engine for {reason}");
+        }
+        *lock(&self.pending_settings)? = Some(config);
+        value.insert("state", "applying");
+        value.insert(
+            "restart_reasons",
+            Value::Array(reasons.into_iter().map(Value::String).collect()),
+        );
         Ok(value)
+    }
+
+    /// Applies `config`, whose changes [`changes`] found live, while Mynou
+    /// runs, then saves `document`. `None` once applied and saved; an error
+    /// leaves the running and saved settings as they were. `Some` names why
+    /// it still needs a new engine; then the document may already be saved,
+    /// and the new engine applies it whole.
+    fn apply_live(
+        &self,
+        mut config: Config,
+        running: &Arc<Config>,
+        document: &Value,
+    ) -> Result<Option<String>> {
+        // The same indexers and IRC sources, in place, take over what the
+        // running ones hold; anything else needs a new engine.
+        let mut irc = config.irc.clone();
+        for (new, old) in irc.sources.iter_mut().zip(&running.irc.sources) {
+            new.protection = old.protection;
+        }
+        let same = config.sources.len() == running.sources.len()
+            && config
+                .sources
+                .iter()
+                .zip(&running.sources)
+                .all(|(new, old)| crate::indexers::same_source(new, old))
+            && irc == running.irc;
+        if !same {
+            return Ok(Some("Indexers or IRC sources (indexers, irc)".into()));
+        }
+        crate::torrent::check_settings(&config.download_policy, &config.client_identities)?;
+        for (new, old) in config.sources.iter_mut().zip(&running.sources) {
+            new.options.keep_runtime(&old.options);
+        }
+        config.irc.clone_from(&running.irc);
+        config.catalog.network.clone_from(&running.catalog.network);
+        // Plex's own origins are no settings; only tests replace them.
+        config
+            .plex
+            .token_override
+            .clone_from(&running.plex.token_override);
+        config
+            .plex
+            .identity_url
+            .clone_from(&running.plex.identity_url);
+        config
+            .plex
+            .community_url
+            .clone_from(&running.plex.community_url);
+        config
+            .plex
+            .metadata_url
+            .clone_from(&running.plex.metadata_url);
+        let enabled_changed = config
+            .sources
+            .iter()
+            .zip(&running.sources)
+            .any(|(new, old)| new.options.enabled != old.options.enabled);
+        let previous = self.replace_config(config);
+        let applied = self
+            .retune_client()
+            .and_then(|()| self.save_settings(document));
+        if let Err(error) = applied {
+            // Back to the settings that ran: the client takes them again.
+            self.replace_config(Config::clone(&previous));
+            if let Err(again) = self.retune_client() {
+                crate::error!("Settings: the native client kept the new limits: {again}");
+            }
+            return Err(format!("Settings were not applied: {error}"));
+        }
+        // What derives from the settings is read again.
+        *lock(&self.library_titles)? = Default::default();
+        if enabled_changed && let Err(error) = self.settle_indexer_policies() {
+            // A start settles them from the saved document.
+            return Ok(Some(format!(
+                "Indexers turned on or off could not apply while Mynou runs: {error}"
+            )));
+        }
+        let before = shown_folders(previous.document.clone(), &previous.data_dir);
+        let changed = changes::changed_settings(&before, document).join(", ");
+        crate::info!("Settings applied while Mynou runs: {changed}");
+        Ok(None)
+    }
+
+    /// Applies each indexer's `enabled` setting to its policy, as a start
+    /// does: a paused indexer stops its feed as the pause control does.
+    fn settle_indexer_policies(&self) -> Result<()> {
+        let config = self.config();
+        let mut policies = lock(&self.indexer_store)?;
+        for source in &config.sources {
+            if policies.settle_configured(source)? == Some(false) {
+                lock(&self.feed_store)?.suspend(&crate::indexers::feed::source_id(source))?;
+            }
+        }
+        Ok(())
     }
 
     /// Saves the document for the next start of this data directory.
@@ -146,6 +294,20 @@ impl Engine {
 
     pub(crate) fn take_pending_settings(&self) -> Option<Config> {
         lock(&self.pending_settings).ok()?.take()
+    }
+}
+
+/// What a new settings document keeps of the running engine's: the listen
+/// address until the next start, with what `--host` and `--port` set for
+/// this run.
+pub(crate) fn keep_listen(config: &mut Config, running: &Config) {
+    config.listen.clone_from(&running.listen);
+    config.listen_override = running.listen_override;
+    if running
+        .listen_override
+        .is_some_and(|value| value.opens_local_network)
+    {
+        config.local_network_open = true;
     }
 }
 

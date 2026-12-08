@@ -347,19 +347,24 @@ impl Api {
                 let holding = Holding::start(&self.listener, self.gate(listener));
                 let deadline = Instant::now() + stopping::STOP_WITHIN;
                 let mut unfinished = stop_by(&mut threads, workers.take(), deadline);
+                // The API requests stopped, so no change is applying while
+                // Mynou runs, unless one did not stop: then nothing reopens.
+                // It guards no data: a change that panicked holds nothing.
+                let applying = match self.engine.settings_apply.try_lock() {
+                    Ok(guard) => Some(guard),
+                    Err(std::sync::TryLockError::Poisoned(held)) => Some(held.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                };
+                if applying.is_none() && !unfinished.contains(&"API requests") {
+                    unfinished.push("API requests");
+                }
                 let previous = crate::config::Config::clone(&self.engine.config());
                 let settings = self.engine.take_pending_settings().map(|mut config| {
                     // The listener stays bound until the next start.
-                    config.listen = previous.listen.clone();
-                    config.listen_override = previous.listen_override;
-                    if previous
-                        .listen_override
-                        .is_some_and(|value| value.opens_local_network)
-                    {
-                        config.local_network_open = true;
-                    }
+                    crate::settings::keep_listen(&mut config, &previous);
                     config
                 });
+                drop(applying);
                 let operator = self.engine.vpn.as_ref().filter(|v| !v.changed()).cloned();
                 // Destroy the old Arc before reopening storage and its
                 // exclusive process lock.
@@ -988,14 +993,9 @@ pub(crate) fn route(
             let text = std::str::from_utf8(body).map_err(|_| "Invalid settings encoding")?;
             let value = json::parse(text)?;
             let reply = engine.update_settings(&value)?;
-            Ok((
-                if engine.supervised.load(Ordering::Acquire) {
-                    202
-                } else {
-                    200
-                },
-                reply,
-            ))
+            // Accepted: a new engine applies it.
+            let applying = reply.get("state").and_then(Value::as_str) == Some("applying");
+            Ok((if applying { 202 } else { 200 }, reply))
         }
         ("POST", "/api/plex/pin") => Ok((200, engine.plex_pin()?)),
         ("GET", path) if path.starts_with("/api/plex/pin/") => {
