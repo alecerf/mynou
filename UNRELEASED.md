@@ -1,0 +1,5 @@
+## Changed: Saving settings no longer restarts Mynou
+
+Saving the settings used to stop and restart all of Mynou, so a changed speed limit or a paused indexer interrupted downloads, searches and the web interface for a moment. Most changes now apply while Mynou runs: download and upload limits, the number of active downloads, seeds and peers, seeding goals, free-space and check limits, turning an indexer on or off and its priority or seeders, library monitoring, wanted titles, quality profiles, season packs and automatic updates. Transfers stay open and announce nothing extra. A lowered number of active downloads queues the last ones in the queue, as a full queue does.
+
+A few changes still restart Mynou's engine: folders, the BitTorrent port, seeding, DHT and peer exchange, client identities, request workers, what goes through the VPN, Plex, TMDB, requesters, IRC announces, and adding, removing or changing the address, feed or login of an indexer. Settings now says which setting made it restart. The listen address still applies at the next start.

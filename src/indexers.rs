@@ -320,6 +320,16 @@ fn cross_seed(v: &Value) -> Result<CrossSeedDiscovery> {
     }
     Ok(discovery)
 }
+/// Whether two configured sources are the same one, with the same identity,
+/// binding, feed and cross-seed settings: one may take over the other's
+/// runtime without anything that depends on them being opened again.
+pub(crate) fn same_source(a: &Source, b: &Source) -> bool {
+    a.options.identity(a) == b.options.identity(b)
+        && a.options.binding(a) == b.options.binding(b)
+        && a.options.downloads == b.options.downloads
+        && a.options.watch == b.options.watch
+        && a.options.cross_seed == b.options.cross_seed
+}
 impl Options {
     pub(crate) fn seed_policy(
         &self,
@@ -342,6 +352,17 @@ impl Options {
     /// A watched source is opted in, not paused, and downloads from its feed.
     pub(crate) fn watched(&self) -> bool {
         self.watch.enabled && self.acquires()
+    }
+    /// Keeps what the running `previous`, the same source, holds while it
+    /// runs: its policy, session, request pacing and network.
+    pub(crate) fn keep_runtime(&mut self, previous: &Self) {
+        self.network.clone_from(&previous.network);
+        self.protection = previous.protection;
+        self.policy_initialized = previous.policy_initialized.clone();
+        self.policy_enabled = previous.policy_enabled.clone();
+        self.generation = previous.generation.clone();
+        self.reset_pending = previous.reset_pending.clone();
+        self.runtime = previous.runtime.clone();
     }
     pub(crate) fn from_json(v: &Value, url: &str) -> Result<Self> {
         let enabled = match v.get("enabled") {

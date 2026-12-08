@@ -165,8 +165,11 @@ pub struct Engine {
     pub(crate) pending_settings: Mutex<Option<Config>>,
     /// Why the last saved settings could not be applied.
     pub(crate) settings_error: Mutex<Option<String>>,
-    /// A supervised service replaces generations to apply settings.
+    /// A supervised service applies saved settings at once: while it runs
+    /// when they allow it, else with a new engine generation.
     pub(crate) supervised: AtomicBool,
+    /// One settings change applies at a time.
+    pub(crate) settings_apply: Mutex<()>,
 }
 
 /// The error of a poisoned engine lock.
@@ -291,6 +294,12 @@ impl Engine {
     /// takes them once and keeps them for the task.
     pub fn config(&self) -> Arc<Config> {
         self.running.get()
+    }
+
+    /// Runs with `config` from now on, without a new engine; returns the
+    /// settings it replaces. Only `update_settings` changes them.
+    pub(crate) fn replace_config(&self, config: Config) -> Arc<Config> {
+        self.running.replace(config)
     }
 
     pub fn open(config: Config) -> Result<Arc<Self>> {
@@ -499,6 +508,7 @@ impl Engine {
             pending_settings: Mutex::new(None),
             settings_error: Mutex::new(None),
             supervised: AtomicBool::new(false),
+            settings_apply: Mutex::new(()),
         });
         if !defer {
             engine.finish_startup()?;
@@ -1331,11 +1341,16 @@ impl Engine {
         name(&mut handles, "wanted titles");
         crate::library::start_damage_work(self, &mut handles);
         name(&mut handles, "library repair");
-        if self.config().updates_automatic && crate::update::executable().is_ok() {
+        // Settings may turn automatic updates on or off while Mynou runs.
+        if crate::update::executable().is_ok() {
             let engine = self.clone();
             handles.push(thread::spawn(move || {
                 let mut deferred = false;
                 while !engine.stopped.load(Ordering::Acquire) {
+                    if !engine.config().updates_automatic {
+                        engine.wait(60_000);
+                        continue;
+                    }
                     if crate::update::due() {
                         crate::update::check_in_background();
                     }
@@ -1403,14 +1418,21 @@ impl Engine {
             name(&mut handles, "watchlist sync");
         }
         // Looking for better versions searches indexers: not while downloads
-        // are off, and not at all when only feeds and IRC bring them.
-        if self.config().monitoring.enabled
-            && self.config().monitoring.search
-            && self.config().downloads_enabled
+        // are off, and not at all when only feeds and IRC bring them. The
+        // settings may turn it on or off while Mynou runs: a pass that started
+        // finishes, and the next one follows the settings.
         {
             let engine = self.clone();
             handles.push(thread::spawn(move || {
                 while !engine.stopped.load(Ordering::Acquire) {
+                    if library_upgrades_off(&engine.config()).is_some() {
+                        // Off, as at a start: no earlier failure stays shown.
+                        if let Ok(mut error) = engine.last_upgrade_error.lock() {
+                            *error = None;
+                        }
+                        engine.wait(1_000);
+                        continue;
+                    }
                     let error = engine.check_due_upgrades().err();
                     note_error(&engine.last_upgrade_error, "Upgrade check", error);
                     engine.wait(60_000);
@@ -2203,7 +2225,6 @@ impl Heartbeat {
         let a = active.clone();
         let d = done.clone();
         let handle = thread::spawn(move || {
-            let period = Duration::from_secs((engine.config().lease_duration_secs / 3).max(1));
             let mut last = std::time::Instant::now();
             while !d.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(100));
@@ -2221,13 +2242,10 @@ impl Heartbeat {
                     {
                         return Err("Lease or admitted demand lost".into());
                     }
-                    if last.elapsed() >= period {
-                        s.renew(
-                            &id,
-                            &lease,
-                            store::now(),
-                            engine.config().lease_duration_secs,
-                        )?;
+                    // The lease duration may change while the job runs.
+                    let duration = engine.config().lease_duration_secs;
+                    if last.elapsed() >= Duration::from_secs((duration / 3).max(1)) {
+                        s.renew(&id, &lease, store::now(), duration)?;
                         last = std::time::Instant::now();
                     }
                     Ok(())

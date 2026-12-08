@@ -1170,11 +1170,17 @@ function paintNavStates() {
       || `${count} ${count === 1 ? 'indexer' : 'indexers'}`);
 }
 
+// Why a saved change restarts Mynou's engine; most changes apply as it runs.
+const restartReason = (reply) => {
+  const reasons = itemsOf(reply.restart_reasons);
+  return reasons.length ? `Mynou restarts its engine for ${reasons.join(', ')}` : 'Mynou restarts its engine';
+};
+
 /** Waits until the service applied a settings change. */
 async function applied(reply) {
   if (reply.state === 'applying') {
-    settingsState('Applying the new settings…');
-    if ($('#save-bar').dataset.state === 'saving') barSays('Applying…', 'Mynou restarts its engine');
+    settingsState(`Applying the new settings: ${restartReason(reply)}.`);
+    if ($('#save-bar').dataset.state === 'saving') barSays('Applying…', restartReason(reply));
     // The service restarts its engine; wait until the change has landed.
     for (let i = 0; i < 60; i++) {
       await sleep(1000);
@@ -1193,7 +1199,9 @@ async function saveSettings(document) {
   // Profile pickers elsewhere read the saved profiles again.
   forgetProfiles();
   await loadSettings();
-  toast(reply.restart_required ? 'Settings saved; restart Mynou to apply them' : 'Settings applied');
+  toast(reply.restart_required ? 'Settings saved; restart Mynou to apply them'
+    : reply.state === 'applying' ? `Settings applied; ${restartReason(reply).replace('restarts', 'restarted')}`
+      : 'Settings applied while Mynou runs');
 }
 
 // VPN: its controls apply at once, outside the settings document and Save.

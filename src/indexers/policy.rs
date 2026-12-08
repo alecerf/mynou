@@ -257,6 +257,25 @@ impl SourceStore {
         }
         Ok(())
     }
+    /// Applies a changed `enabled` setting of a running source as a start
+    /// would: the setting wins only when it changed since the policy last
+    /// applied it. The new state when the policy changed.
+    pub(crate) fn settle_configured(&mut self, source: &Source) -> Result<Option<bool>> {
+        if self.read_only {
+            return Ok(None);
+        }
+        let id = source.options.identity(source);
+        let stored = self.storage.row(&id)?;
+        let Some(row) = settled(stored.as_ref(), source, store::now())? else {
+            return Ok(None);
+        };
+        let changed = stored
+            .as_ref()
+            .is_none_or(|stored| stored.enabled != row.enabled);
+        self.storage.commit(row.clone())?;
+        source.options.publish(&row);
+        Ok(changed.then_some(row.enabled))
+    }
     fn guard(&mut self, row: &Record, action: &str) -> Result<String> {
         let (identity, sequence) = self.storage.guard()?;
         let mut scope = row.to_json();

@@ -159,7 +159,10 @@ Mac.
   several, such as several servers of your provider, and Mynou moves to the
   next one by itself when a server stops answering.
 - **Saving** validates the settings and applies them at once; an invalid change
-  is refused and leaves the saved settings untouched.
+  is refused and leaves the saved settings untouched. Most changes apply while
+  Mynou runs. A few, such as folders, the BitTorrent port or the list of
+  indexers, restart its engine, and Mynou says which setting did. The listen
+  address applies at the next start.
 - **Tokens** are kept in Mynou's storage and never shown again.
 - **Every setting**, including those the view does not show, such as IRC
   sources, is also available through `GET` and `POST /api/settings`, and
