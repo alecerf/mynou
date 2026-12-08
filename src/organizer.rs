@@ -321,7 +321,8 @@ fn is_episode(request: &Request) -> bool {
 /// 4. An episode goes into the folder that holds its season: the one Plex
 ///    lists the season's episodes in, else the only folder of the series
 ///    named for the season (`Season 2`, `Season 02`, `Specials`), else
-///    `Season NN`.
+///    `Season NN`. A season folder Plex still lists once it left the disk,
+///    as one Mynou renamed before Plex scanned it again, counts for none.
 pub(crate) fn placement(
     library: &Path,
     request: &Request,
@@ -400,6 +401,19 @@ pub(crate) fn placement(
         });
     }
     let default = folder.join(new_season_folder_name(&folder, request.season));
+    // Plex lists a season folder that left the disk, such as one Mynou
+    // renamed, until it scans the series again: the disk decides then.
+    let gone: Vec<PathBuf> = plex_seasons
+        .iter()
+        .filter(|season| {
+            fs::symlink_metadata(season)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+        .cloned()
+        .collect();
+    for season in &gone {
+        plex_seasons.remove(season);
+    }
     let directory = if plex_seasons.len() > 1 {
         notes.push(format!(
             "folder_fallback: Plex keeps season {} in {} folders ({}); Mynou used {}",
@@ -433,7 +447,15 @@ pub(crate) fn placement(
             ));
             default
         } else {
-            found.pop().unwrap_or(default)
+            let chosen = found.pop().unwrap_or(default);
+            if let Some(listed) = gone.first() {
+                notes.push(format!(
+                    "folder_fallback: the season folder Plex lists, {}, is missing from the disk; Mynou used {}",
+                    listed.display(),
+                    chosen.display()
+                ));
+            }
+            chosen
         }
     };
     Ok(Placement {
@@ -2140,6 +2162,50 @@ mod tests {
         );
         assert_eq!(placed.directory, library.join("Money Heist/Season 01"));
         assert!(placed.notes[0].contains("2 folders"));
+    }
+
+    #[test]
+    fn a_season_folder_plex_lists_after_it_left_the_disk_counts_for_none() {
+        let directory = Directory::new();
+        let library = directory.0.join("library");
+        let show = library.join("Show");
+        for season in 1..=6 {
+            fs::create_dir_all(show.join(format!("Season {season}"))).unwrap();
+        }
+        // Plex still lists season 6 in the folder renamed `Season 6`.
+        let stale = |episodes: &[u32]| {
+            let mut files = vec![listed(0, Some(1), &show.join("Season 1/e1.mkv"))];
+            files.extend(
+                episodes
+                    .iter()
+                    .map(|e| listed(0, Some(6), &show.join(format!("Season 06/e{e}.mkv")))),
+            );
+            files
+        };
+        let placed = place(&library, &episode("Show", 6, 3), Some(stale(&[1, 2])));
+        assert_eq!(placed.directory, show.join("Season 6"));
+        assert!(
+            placed.notes[1].starts_with("folder_fallback: the season folder Plex lists, ")
+                && placed.notes[1].contains("is missing from the disk"),
+            "{:?}",
+            placed.notes
+        );
+        assert!(!show.join("Season 06").exists());
+        // Half scanned, Plex lists both folders: the one on the disk wins.
+        let mut both = stale(&[1]);
+        both.push(listed(0, Some(6), &show.join("Season 6/e2.mkv")));
+        let placed = place(&library, &episode("Show", 6, 3), Some(both));
+        assert_eq!(placed.directory, show.join("Season 6"));
+        // No folder of the season on the disk: a new one, as before.
+        let placed = place(&library, &episode("Show", 7, 1), Some(stale(&[1])));
+        assert_eq!(placed.directory, show.join("Season 7"));
+        let mut gone = vec![listed(0, Some(1), &show.join("Season 1/e1.mkv"))];
+        gone.push(listed(0, Some(7), &show.join("Season 07/e1.mkv")));
+        let placed = place(&library, &episode("Show", 7, 2), Some(gone));
+        assert_eq!(placed.directory, show.join("Season 7"));
+        assert!(
+            placed.notes[1].ends_with(&format!("Mynou used {}", show.join("Season 7").display()))
+        );
     }
 
     #[test]
