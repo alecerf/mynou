@@ -132,6 +132,25 @@ class SelectionTests(unittest.TestCase):
             for line in ("tests=false", "build=true", "tooling=false", "release=true", 'languages=[]'):
                 self.assertIn(line, output)
 
+    def test_a_release_pull_request_builds_nothing(self):
+        # The version tag builds, signs and publishes the tree; its pull
+        # request needs no macOS runner, only the Actions scan the rules require.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            event = {"pull_request": {"base": {"sha": "base"}, "head": {"sha": "head"}}}
+            (root / "event").write_text(json.dumps(event))
+            env = dict(GITHUB_EVENT_NAME="pull_request", GITHUB_REF_TYPE="branch",
+                       GITHUB_EVENT_PATH=str(root / "event"), GITHUB_OUTPUT=str(root / "output"),
+                       GITHUB_STEP_SUMMARY=str(root / "summary"))
+            paths = ["Cargo.toml", "Cargo.lock", "UNRELEASED.md"]
+            with patch.dict(os.environ, env), patch.object(ci, "changed_paths", return_value=paths), \
+                    patch.object(ci, "version_only", return_value=True) as released:
+                ci.main()
+            released.assert_called_once_with("base", "head", paths)
+            output = (root / "output").read_text()
+            for line in ("tests=false", "build=false", "tooling=false", "release=true", 'languages=["actions"]'):
+                self.assertIn(line, output)
+
     def test_only_a_version_bump_is_a_release(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
