@@ -68,6 +68,28 @@ def name(number):
     return ".".join(str(part) for part in number)
 
 
+def lock_version(lock):
+    """The version Cargo.lock records for the `mynou` package.
+
+    A bounded line parser, like `version_line`; anything unexpected fails closed."""
+    package, found = None, None
+    for line in lock.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            package = {} if stripped == "[[package]]" else None
+            continue
+        match = package is not None and re.fullmatch(r'(name|version)\s*=\s*"([^"\\]*)"', stripped)
+        if match:
+            package[match[1]] = match[2]
+            if package.get("name") == "mynou" and "version" in package:
+                if found is not None and found != package["version"]:
+                    raise ValueError("Cargo.lock records the mynou package twice")
+                found = package["version"]
+    if found is None:
+        raise ValueError("Cargo.lock records no mynou package version")
+    return found
+
+
 def unversioned(manifest):
     """Cargo.toml without its package version, to compare everything else."""
     lines = manifest.splitlines()
@@ -149,11 +171,11 @@ def due(latest, shipped_change, now, policy):
     return latest is None or now >= latest["published_at"] + timedelta(days=policy["minimum_interval_days"])
 
 
-def check(*, base, head, files, labels, latest, shipped_change, tag_exists, now, policy, commits=1):
+def check(*, base, head, files, labels, latest, shipped_change, tag_exists, now, policy, commits=1, lock=None):
     """Release-policy violations of one pull request; empty when compliant.
 
     `files` maps every path the PR touches (including a rename's old path) to
-    its status."""
+    its status; `lock` is the head's Cargo.lock, for a release."""
     old, new = version(base), version(head)
     requested = "release" in labels
     if old == new:
@@ -172,6 +194,17 @@ def check(*, base, head, files, labels, latest, shipped_change, tag_exists, now,
         errors.append("A release PR changes nothing in Cargo.toml but the package version.")
     if files.get(UNRELEASED) != "removed":
         errors.append(f"A release PR deletes {UNRELEASED}: its notes ship in the release.")
+    # The pull request builds nothing: the tag build, which runs --locked, must
+    # find the version Cargo.toml names.
+    if lock is not None:
+        try:
+            locked = lock_version(lock)
+        except ValueError as error:
+            errors.append(str(error) + ".")
+        else:
+            if locked != name(new):
+                errors.append(f"Cargo.lock records mynou {locked}; a release PR raises it to {name(new)}, "
+                              "as Cargo.toml.")
     if commits != 1:
         errors.append("A release PR is a single commit: the tag sits on it and the notes are read from its parent.")
     if tag_exists:
@@ -289,13 +322,15 @@ def check_pr(api, number, now):
         if item.get("previous_filename"):
             files[item["previous_filename"]] = "removed"
     base, head = manifest(api, pull["base"]["sha"]), manifest(api, pull["head"]["sha"])
-    latest, change, exists = None, False, False
+    latest, change, exists, lock = None, False, False, None
     if "release" in names and version(base) != version(head):
         latest = latest_release(api)
         change = shipped_since(api, latest, pull["head"]["sha"])
         exists = tag_exists(api, "v" + name(version(head)))
+        lock = file_text(api, "Cargo.lock", pull["head"]["sha"])
     errors = check(base=base, head=head, files=files, labels=names, latest=latest, shipped_change=change,
-                   tag_exists=exists, now=now, policy=api.cfg["release_policy"], commits=pull["commits"])
+                   tag_exists=exists, now=now, policy=api.cfg["release_policy"], commits=pull["commits"],
+                   lock=lock)
     # A malformed note must fail in the PR that writes it, not when the release publishes.
     if files.get(UNRELEASED) not in (None, "removed"):
         errors += notes_problems(api, pull["head"]["sha"])

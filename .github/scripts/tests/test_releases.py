@@ -31,6 +31,10 @@ def toml(version="0.22.34", lto="thin"):
     return {"encoding": "base64", "content": base64.b64encode(manifest(version, lto).encode()).decode()}
 
 
+def lock(version="0.22.34"):
+    return f'version = 4\n\n[[package]]\nname = "mynou"\nversion = "{version}"\n'
+
+
 def release_files(version="0.23.0"):
     return {"Cargo.toml": "modified", "Cargo.lock": "modified", "UNRELEASED.md": "removed"}
 
@@ -47,6 +51,18 @@ class ReleasePullRequests(unittest.TestCase):
 
     def test_a_weekly_release_with_shipped_changes_passes(self):
         self.assertEqual(self.check(), [])
+        self.assertEqual(self.check(lock=lock("0.23.0")), [])
+
+    def test_the_locked_version_follows_the_manifest(self):
+        self.assertIn("Cargo.lock records mynou 0.22.34; a release PR raises it to 0.23.0",
+                      " ".join(self.check(lock=lock())))
+        self.assertIn("no mynou package version", " ".join(self.check(lock="version = 4\n")))
+        other = '[[package]]\nname = "other"\nversion = "0.23.0"\n\n[[package]]\nname = "mynou"\nversion = "0.23.0"\n'
+        self.assertEqual(releases.lock_version(other), "0.23.0")
+        self.assertEqual(releases.lock_version('[[package]]\nversion = "0.23.0"\nname = "mynou"\n'), "0.23.0")
+        twice = lock("0.23.0") + '\n[[package]]\nname = "mynou"\nversion = "0.24.0"\n'
+        with self.assertRaisesRegex(ValueError, "twice"):
+            releases.lock_version(twice)
 
     def test_only_a_release_pr_changes_the_version(self):
         errors = self.check(labels=set(), files={"src/lib.rs": "modified", "Cargo.toml": "modified"})
@@ -127,9 +143,10 @@ class Cadence(unittest.TestCase):
 
 
 class FakeAPI:
-    def __init__(self, files, labels=("release",), head_version="0.23.0", notes=NOTES):
+    def __init__(self, files, labels=("release",), head_version="0.23.0", notes=NOTES, lock_version=None):
         self.cfg = {"release_policy": POLICY, "default_branch": "trunk", "repository": "alecerf/mynou"}
         self.files, self.labels, self.head_version, self.notes = files, labels, head_version, notes
+        self.lock_version = lock_version or head_version
         self.paths = []
 
     def rest(self, method, path, value=None):
@@ -143,6 +160,8 @@ class FakeAPI:
             return toml()
         if path == "contents/Cargo.toml?ref=" + HEAD:
             return toml(self.head_version)
+        if path == "contents/Cargo.lock?ref=" + HEAD:
+            return text_file(lock(self.lock_version))
         if path in ("contents/UNRELEASED.md?ref=" + BASE, "contents/UNRELEASED.md?ref=" + HEAD):
             return text_file(self.notes)
         if path == "releases/latest":
@@ -167,6 +186,16 @@ class ReleasePolicyCheck(unittest.TestCase):
         self.assertEqual(releases.check_pr(api, 5, AT), [])
         self.assertIn("git/ref/tags/v0.23.0", api.paths)
 
+    def test_a_release_must_raise_the_locked_version_too(self):
+        # A release PR builds nothing, so the tag build's --locked must not be
+        # the first to find a stale Cargo.lock.
+        files = [{"filename": "Cargo.toml", "status": "modified"},
+                 {"filename": "Cargo.lock", "status": "modified"},
+                 {"filename": "UNRELEASED.md", "status": "removed"}]
+        stale = FakeAPI(files, lock_version="0.22.34")
+        self.assertIn("Cargo.lock records mynou 0.22.34", " ".join(releases.check_pr(stale, 5, AT)))
+        self.assertIn("contents/Cargo.lock?ref=" + HEAD, stale.paths)
+
     def test_renamed_product_code_is_caught_and_work_prs_skip_release_lookups(self):
         api = FakeAPI([{"filename": "Cargo.toml", "status": "modified"},
                        {"filename": "UNRELEASED.md", "status": "renamed",
@@ -175,6 +204,7 @@ class ReleasePolicyCheck(unittest.TestCase):
         work = FakeAPI([{"filename": "src/par2.rs", "status": "modified"}], labels=(), head_version="0.22.34")
         self.assertEqual(releases.check_pr(work, 5, AT), [])
         self.assertNotIn("releases/latest", work.paths)
+        self.assertNotIn("contents/Cargo.lock?ref=" + HEAD, work.paths)
 
     def test_malformed_notes_fail_in_the_work_pr_that_writes_them_and_in_the_release_that_ships_them(self):
         notes = [{"filename": "UNRELEASED.md", "status": "modified"}]
