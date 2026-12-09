@@ -308,11 +308,12 @@ function paintAgenda(body, month, days, now) {
   const titles = earlier.reduce((n, day) => n + groupsOf(days.get(day)).length, 0);
   // A list drawn again keeps the focus on the title that had it.
   const focused = body.contains(document.activeElement) ? document.activeElement.getAttribute('href') : null;
-  body.replaceChildren(
+  body.replaceChildren(...[
     earlier.length ? h('details', { class: 'cal-earlier', open: earlierOpen, ontoggle: (event) => { earlierOpen = event.target.open; } },
       h('summary', {}, icon('chevron'), `Earlier in ${monthOnly.format(dateOf(`${month}-01`))}`, h('span', { class: 'cal-earlier-count' }, plural(titles, 'title'))),
       list(earlier)) : null,
-    list(ahead));
+    list(ahead),
+  ].filter(Boolean));
   if (focused) body.querySelector(`a[href="${CSS.escape(focused)}"]`)?.focus();
 }
 
