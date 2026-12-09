@@ -1432,6 +1432,13 @@ pub(crate) fn route(
                 )?;
                 return Ok((200, engine.episode_calendar(&query)?));
             }
+            if method == "GET"
+                && (path == "/api/calendar/days" || path.starts_with("/api/calendar/days?"))
+            {
+                let query = path.split_once('?').map_or("", |(_, query)| query);
+                let window = crate::calendar::Window::parse(query)?;
+                return Ok((200, engine.release_calendar(&window)?));
+            }
             if let Some(tail) = path.strip_prefix("/api/series/") {
                 let parts: Vec<_> = tail.split('/').collect();
                 if parts[0].len() != 32 || !parts[0].bytes().all(|byte| byte.is_ascii_hexdigit()) {

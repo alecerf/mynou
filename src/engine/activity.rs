@@ -5,13 +5,14 @@ use super::{Engine, lock};
 use crate::{
     Result,
     activity::{self, Digest, Names, Query, Row, Subject, Told, Upcoming},
+    calendar::{self, Undated, Window},
     json::Value,
     series::CalendarQuery,
-    store::{Job, RecordedRelease},
+    store::{self, Job, RecordedRelease},
 };
 use std::{
     cmp::Reverse,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::MutexGuard,
     time::{Duration, Instant},
 };
@@ -30,6 +31,8 @@ const SERIES_JOBS: usize = 60;
 /// episodes it reads at most to find them.
 const UPCOMING_ITEMS: usize = 200;
 const UPCOMING_PAGES: usize = 5;
+/// Calendar pages of 200 episodes `GET /api/calendar/days` reads at most.
+const CALENDAR_PAGES: usize = calendar::MAX_ITEMS.div_ceil(200);
 
 #[derive(Default)]
 pub(crate) struct Cache {
@@ -112,6 +115,92 @@ impl Engine {
         value.insert("truncated", truncated);
         value.insert("films_later", crate::integrations::report_integer(later));
         Ok(value)
+    }
+
+    /// `GET /api/calendar/days`: the release calendar of a window of days
+    /// (see `crate::calendar`). Episodes come from the series calendar index
+    /// and their states from the job index, a few pages of each; films and
+    /// the library's series from the lists' digest; the tracked series from
+    /// their summaries. No catalog is asked and no file looked at.
+    pub fn release_calendar(&self, window: &Window) -> Result<Value> {
+        let today = crate::date::today();
+        let mut items = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut cut = None;
+        let mut query = CalendarQuery::new(Some(&window.from), Some(&window.to))?;
+        query.limit = 200;
+        for page in 1.. {
+            let read = lock(&self.series_store)?.calendar(&query)?;
+            let keys: Vec<String> = read
+                .rows
+                .iter()
+                .map(|row| row.series.episode_request(&row.episode).media_key())
+                .collect();
+            let wanted = keys.iter().cloned().collect();
+            let states = lock(&self.store)?.states_for(&wanted)?;
+            for (row, key) in read.rows.iter().zip(&keys) {
+                // Two scopes of one series list an episode once.
+                if seen.insert(key.clone())
+                    && let Some(entry) =
+                        calendar::episode(&row.series, &row.episode, states.get(key), &today)
+                {
+                    let day = row.episode.air_date.clone().unwrap_or_default();
+                    items.push((day, entry));
+                }
+            }
+            match read.next {
+                None => break,
+                Some(_) if page == CALENDAR_PAGES => {
+                    cut = read
+                        .rows
+                        .last()
+                        .and_then(|row| row.episode.air_date.clone());
+                    break;
+                }
+                Some(next) => query.after = Some(next),
+            }
+        }
+        let mut undated = Undated::default();
+        let held = {
+            let cache = self.activity_rows()?;
+            let rows = &cache.digest.rows;
+            let (films, films_undated) = calendar::films(rows, window, store::now())?;
+            items.extend(films);
+            undated.films = films_undated;
+            calendar::library_series(rows)
+        };
+        // The series of the library Mynou tracks, and their undated episodes.
+        let mut tracked = BTreeSet::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = lock(&self.series_store)?.page(after.as_deref(), 200)?;
+            for summary in &page.series {
+                let request = summary.get("request");
+                let field = |name| request.and_then(|request| request.get(name));
+                // A request's identity is a decimal string in its JSON.
+                let tmdb_id = field("tmdb_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| id.parse().ok());
+                tracked.insert(calendar::series_key(
+                    tmdb_id,
+                    field("title").and_then(Value::as_str).unwrap_or_default(),
+                    field("year")
+                        .and_then(Value::as_u64)
+                        .and_then(|year| u32::try_from(year).ok())
+                        .unwrap_or(0),
+                ));
+                undated.episodes += summary
+                    .get("undated_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+            }
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        undated.series = held.difference(&tracked).count() as u64;
+        calendar::answer(window, items, cut, undated)
     }
 
     /// `GET /api/activity/timeline`: the story of each version of a film or

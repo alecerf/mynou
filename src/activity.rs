@@ -680,6 +680,8 @@ pub struct Row {
     /// When a film that is not out yet can be found; 0 when nothing holds
     /// it back.
     pub available_at: u64,
+    /// A film's dates as TMDB told them, out or not.
+    pub availability: Option<crate::wanted::Availability>,
     pub attempts: u32,
     pub progress: f64,
     pub last_error: Option<String>,
@@ -728,6 +730,7 @@ impl Row {
                 .availability
                 .as_ref()
                 .map_or(0, |a| if a.at > now { a.at } else { 0 }),
+            availability: job.availability.clone(),
             attempts: job.attempts,
             progress: job.progress,
             last_error: job.last_error.as_deref().map(|e| bounded(e, MAX_NOTE)),
