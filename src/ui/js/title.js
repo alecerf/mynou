@@ -565,14 +565,16 @@ function episodeMore(d, episode, version, into) {
   const tmdb = tmdbOf(d);
   const subject = tmdb != null ? { kind: 'episode', tmdb_id: tmdb, season: episode.season, episode: episode.episode } : version ? { job: version.id } : null;
   const share = titleHref('series', d.id, episode.season, episode.episode);
-  into.replaceChildren(
+  // What an episode without a file lacks is left out, not written as "null".
+  into.replaceChildren(...[
     version ? versionFacts(version) : null,
     ...(version?.imports ?? []).map((path) => h('div', { class: 'file-path' }, h('code', {}, path), copyButton(path))),
     version?.release_title ? h('p', { class: 'release-title' }, version.release_title) : null,
     version?.present ? (() => { const tracks = h('div', { class: 'tracks' }); readTracks(version.id, tracks); return tracks; })() : null,
     h('h3', { class: 'episode-history-title' }, 'History'),
     titleHistory(subject, { empty: 'Mynou has not looked for this episode yet.' }),
-    share ? h('a', { class: 'text-link', href: share }, 'Link to this episode') : null);
+    share ? h('a', { class: 'text-link', href: share }, 'Link to this episode') : null,
+  ].filter(Boolean));
 }
 
 /** Looks for a pack of the whole season and, once the owner agrees, downloads it. */
