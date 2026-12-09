@@ -358,7 +358,11 @@
   .health-value[data-tone="bad"] { color: var(--bad); }
   .health-value[data-tone="warn"] { color: var(--warn); }
   .health-note { grid-column: 2 / -1; font-size: 0.8125rem; line-height: 1.5; color: var(--subtle); text-wrap: pretty; overflow-wrap: anywhere; }
-  /* A wide card of background work lists its queues in two columns, each
+  /* Times in words change in place as they come closer: their figures keep
+     one width, so the row does not shift when they do. */
+  .health-note time { font-variant-numeric: tabular-nums; }
+  .health-keep { white-space: nowrap; }
+  /* A wide card of background work lists its tasks in two columns, each
      row under a rule; the rules at the top of the columns are cut off. */
   .health-work { container: work / inline-size; }
   @container work (min-width: 46rem) {
@@ -1692,6 +1696,8 @@
     .log-line.fresh { animation: fresh-line 1.6s var(--ease); }
     .log-line.lit { animation: lit-line 2s var(--ease); }
     .log-live[data-state="live"] .dot { animation: pulse 2.4s ease-out infinite; }
+    /* A background task that runs now. */
+    .health-dot[data-live] { animation: pulse 2.4s ease-out infinite; }
     /* The first page of a visit builds itself, block by block, once. Later
        pages arrive through a view transition, so nothing replays when a
        list or a tile is drawn again. */

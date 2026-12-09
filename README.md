@@ -318,14 +318,19 @@ that wait for you. **Services** shows the VPN, the BitTorrent client, Plex,
 free space and updates. **Transfers** counts them by state, with their speeds,
 the transfers whose tracker reports an error and the stalled downloads, and a
 small chart of what was fetched over 12 weeks. **Sources** shows how each
-indexer and IRC channel answers. **Background work** shows each queue Mynou
-works through on its own (requests, watchlists, followed series, library
-upgrades, feeds, IRC announces and transfers): whether it runs, how much
-waits and when it last went through, or why it is off or stalled. Each line
-opens the page where you act on it, such as the transfers whose tracker
-reports an error. While something fails, such as a stalled queue or an
-indexer that does not answer, a dot beside **Status** in the navigation says
-so on every page.
+indexer and IRC channel answers, and when one that failed is tried again.
+**Background work** lists what Mynou does on its own: requests and transfers,
+which never stop, then the indexer feeds, the cross-seed feeds, the wanted
+titles, followed series, watchlists, library upgrades, IRC announces, the
+cross-seed folder scan, season folders and the update check. Each says when
+it runs next (**Next in 12 min**, **Running now**, or **Overdue** once it is
+five minutes late), how often it runs, when it last did and how much waits;
+or why it does not run: it is off, has nothing to do, waits for the VPN, or
+tries again after a failure. Hover a line for the times on the clock. The
+times move on by themselves while the page is open. Each line opens the page
+where you act on it, such as the transfers whose tracker reports an error.
+While something fails, such as a stalled queue or an indexer that does not
+answer, a dot beside **Status** in the navigation says so on every page.
 </details>
 
 <details>
