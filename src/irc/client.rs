@@ -6,7 +6,11 @@ use super::{
 };
 use crate::{
     Result,
-    engine::{Engine, lock},
+    config::Config,
+    engine::{
+        Engine, lock,
+        schedule::{State as ScheduleState, Task},
+    },
     json::Value,
     net::DeadlineStream,
 };
@@ -35,6 +39,9 @@ pub(crate) struct Health {
     /// sanitised, until the next failure or join.
     server_reply: Option<String>,
     retry_in_secs: u64,
+    /// When a source that backs off connects again, in Unix seconds; 0
+    /// while it does not back off.
+    retry_at: u64,
     sasl_authenticated: bool,
     nickserv_authenticated: bool,
     /// The last prefix that used the sender's nickname from another user or
@@ -69,6 +76,7 @@ impl Health {
             ("ignored", self.ignored),
             ("last_received", self.last_received),
             ("retry_in_secs", self.retry_in_secs),
+            ("retry_at", self.retry_at),
         ] {
             v.insert(k, n.to_string());
         }
@@ -124,6 +132,7 @@ impl Runtime {
                             reason: None,
                             server_reply: None,
                             retry_in_secs: 0,
+                            retry_at: 0,
                             sasl_authenticated: false,
                             nickserv_authenticated: false,
                             unexpected_sender: None,
@@ -144,6 +153,11 @@ fn health(engine: &Engine, id: &str, phase: &str, error: Option<&str>, delay: u6
         h.phase = phase.into();
         h.last_error = error.map(str::to_owned);
         h.retry_in_secs = delay;
+        h.retry_at = if delay > 0 {
+            crate::store::now().saturating_add(delay)
+        } else {
+            0
+        };
         if matches!(phase, "connecting" | "backoff" | "stopped") {
             h.sasl_authenticated = false;
             h.nickserv_authenticated = false;
@@ -328,6 +342,47 @@ impl Attempt {
         }
     }
 }
+impl Engine {
+    /// Each enabled IRC source for the schedule: always on while connected,
+    /// running while it connects, and backing off until it tries again.
+    pub(crate) fn irc_schedule(&self, config: &Config) -> Vec<Task> {
+        let Ok(runtime) = lock(&self.irc_runtime) else {
+            return Vec::new();
+        };
+        let mut tasks = Vec::new();
+        for source in config.irc.sources.iter().filter(|s| s.enabled) {
+            let task = Task::new(source.id.clone(), source.id.clone()).continuous();
+            let Some(health) = runtime.health.get(&source.id) else {
+                tasks.push(task.hold(ScheduleState::Waiting, "Not connected yet"));
+                continue;
+            };
+            let task = match health.phase.as_str() {
+                "connected" => task,
+                "backoff" => {
+                    let reason = health.reason.clone().or_else(|| health.last_error.clone());
+                    let mut task = task.hold(
+                        ScheduleState::Backoff,
+                        reason.unwrap_or_else(|| "The connection ended".to_owned()),
+                    );
+                    task.next_run_at = (health.retry_at > 0).then_some(health.retry_at);
+                    task
+                }
+                "stopped" => task.hold(ScheduleState::Off, "Stopped"),
+                "disconnected" | "disabled" => {
+                    task.hold(ScheduleState::Waiting, "Not connected yet")
+                }
+                _ => {
+                    let mut task = task;
+                    task.state = ScheduleState::Running;
+                    task
+                }
+            };
+            tasks.push(task);
+        }
+        tasks
+    }
+}
+
 pub(crate) fn start(engine: &Arc<Engine>, handles: &mut Vec<JoinHandle<()>>) {
     let sources = if let Ok(mut runtime) = engine.irc_runtime.lock() {
         engine

@@ -21,6 +21,14 @@ pub(crate) fn adoptable(job: &Job) -> bool {
 }
 
 impl Store {
+    /// When the wanted request searched first is due: the first key of the
+    /// wanted schedule, from one range summary. `None` when none is wanted.
+    pub(crate) fn wanted_next(&mut self) -> Result<Option<u64>> {
+        self.read(None, |db| {
+            crate::inventory::backlog::first_due(db.0, layout::T_WANTED, 0, None)
+        })
+    }
+
     /// Puts back in the queue the wanted request whose next search comes
     /// first, once that time is `at` or earlier, for a worker to search it.
     pub(crate) fn requeue_wanted(&mut self, at: u64) -> Result<Option<Job>> {

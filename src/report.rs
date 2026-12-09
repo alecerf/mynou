@@ -14,8 +14,9 @@ use std::{
 
 /// Routes whose answers describe Mynou's state, as the interface shows it.
 /// Secrets (`/api/secrets`) never go in.
-const STATE: [(&str, &str); 14] = [
+const STATE: [(&str, &str); 15] = [
     ("status", "/api/status"),
+    ("schedule", "/api/schedule"),
     ("settings", "/api/settings"),
     ("profiles", "/api/profiles"),
     ("vpn", "/api/vpn"),
@@ -199,8 +200,8 @@ pub fn members(engine: &Arc<Engine>) -> Vec<Member> {
          \n\
          What is inside\n\
          \n\
-         state/        what Mynou showed when the report was made: status, settings,\n\
-         \x20             jobs, transfers, library, series, sources (JSON)\n\
+         state/        what Mynou showed when the report was made: status, schedule,\n\
+         \x20             settings, jobs, transfers, library, series, sources (JSON)\n\
          logs/         the log: mynou*.log.gz holds the newest records, archive/ one\n\
          \x20             file per day (UTC). Read them with gunzip, or open them on a Mac.\n\
          \n\

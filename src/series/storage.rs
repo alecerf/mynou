@@ -1237,6 +1237,24 @@ impl SeriesStore {
         Ok(value)
     }
 
+    /// When the refresh has work: how many series are due by `now`, when the
+    /// first one after it falls due, and when the last pass completed. At
+    /// most three range summaries and one metadata lookup.
+    pub(crate) fn schedule(&mut self, now: u64) -> Result<(u64, Option<u64>, Option<u64>)> {
+        let Some(index) = self.reader()? else {
+            return Ok((0, None, None));
+        };
+        let due = backlog::due(index, T_DUE, Some(now))?;
+        let first = match now.checked_add(1) {
+            Some(after) => backlog::first_due(index, T_DUE, after, None)?,
+            None => None,
+        };
+        let last = index
+            .get(&LAST_PASS_KEY)?
+            .and_then(|bytes| bytes.as_slice().try_into().ok().map(u64::from_be_bytes));
+        Ok((due.count, first, last))
+    }
+
     /// The same order continued after an earlier entry (`after` is exclusive).
     pub(crate) fn due_after(
         &mut self,

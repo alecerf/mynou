@@ -191,6 +191,7 @@ fn the_debug_report_holds_the_log_the_archive_and_the_state() {
     assert_eq!(names[0], "README.txt");
     for expected in [
         "state/status.json",
+        "state/schedule.json",
         "state/settings.json",
         "state/jobs.json",
         "logs/archive/mynou-2026-11-10.log.gz",

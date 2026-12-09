@@ -263,6 +263,43 @@ impl Store {
         })
     }
 
+    /// When the upgrade scan has work, as [`Store::library_backlog`] counts
+    /// it: whether a title is due at `at`, when the first one falls due
+    /// otherwise, and when the last automatic pass completed. At most four
+    /// range summaries and one metadata lookup; no job is read.
+    pub(crate) fn library_schedule(
+        &mut self,
+        at: u64,
+        interval: u64,
+    ) -> Result<(bool, Option<u64>, Option<u64>)> {
+        use crate::inventory::backlog::first_due;
+        self.read((false, None, None), |db| {
+            let last =
+                db.0.get(&LIBRARY_LAST_PASS_KEY)?
+                    .map(|bytes| ops::array(&bytes).map(u64::from_be_bytes))
+                    .transpose()?;
+            // Never checked tips are due at once, as are check times ahead of
+            // the clock; the oldest check is due an interval after it.
+            let unchecked = first_due(db.0, T_MONITOR_UNCHECKED, 0, None)?.is_some();
+            let ahead = match at.checked_add(1) {
+                Some(after) => first_due(db.0, T_MONITOR_DUE, after, None)?.is_some(),
+                None => false,
+            };
+            let first = first_due(db.0, T_MONITOR_DUE, 0, None)?;
+            let late = first.is_some_and(|checked| {
+                at.checked_sub(interval)
+                    .is_some_and(|cutoff| checked <= cutoff)
+            });
+            let due = unchecked || ahead || late;
+            let next = first.filter(|_| !due);
+            Ok((
+                due,
+                next.map(|checked| checked.saturating_add(interval)),
+                last,
+            ))
+        })
+    }
+
     /// Called only after a successful bounded automatic pass. A preview,
     /// manual check, cancellation or failed search must preserve the timestamp.
     pub(crate) fn finish_library_pass(&mut self, at: u64) -> Result<()> {

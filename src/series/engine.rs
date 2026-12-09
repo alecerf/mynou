@@ -13,7 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const INTERVAL: u64 = 3600;
+/// How often each followed series has its episode list read again.
+pub(crate) const INTERVAL: u64 = 3600;
 const RETRY: u64 = 300;
 const MAX_CHECKS: usize = 4;
 const MAX_SUBMISSIONS: usize = 64;

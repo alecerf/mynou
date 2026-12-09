@@ -68,6 +68,7 @@ mod requester_policies;
 mod requester_retry_transfers;
 mod requester_sweeps;
 mod retained_imports;
+mod schedule_api;
 mod selection_api;
 mod selection_config;
 mod selection_search;

@@ -162,6 +162,8 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
 static STARTED: OnceLock<Instant> = OnceLock::new();
 static RESTART: AtomicBool = AtomicBool::new(false);
 static CHECKING: Mutex<()> = Mutex::new(());
+/// A check is under way.
+static RUNNING: AtomicBool = AtomicBool::new(false);
 
 fn status() -> std::sync::MutexGuard<'static, Status> {
     STATUS.lock().unwrap_or_else(|e| e.into_inner())
@@ -227,6 +229,30 @@ pub fn due() -> bool {
     }
 }
 
+/// When the daily check runs, for the schedule.
+pub struct Schedule {
+    /// When the next check is due: a day after the last one started, or a
+    /// few minutes after the first start of the engine.
+    pub next: Option<Instant>,
+    /// When the last check ended, in Unix seconds.
+    pub checked_at: Option<u64>,
+    pub failed: bool,
+    pub running: bool,
+}
+
+pub fn schedule() -> Schedule {
+    let status = status();
+    Schedule {
+        next: match status.checked {
+            None => STARTED.get().map(|started| *started + FIRST_CHECK),
+            Some(at) => Some(at + CHECK_INTERVAL),
+        },
+        checked_at: status.checked_at,
+        failed: status.error.is_some(),
+        running: RUNNING.load(Ordering::Acquire),
+    }
+}
+
 /// Starts the due check without holding up the caller, which may be asked
 /// to stop meanwhile.
 pub fn check_in_background() {
@@ -238,7 +264,9 @@ pub fn check_in_background() {
 pub fn check_now() -> Value {
     let _one_at_a_time = CHECKING.lock().unwrap_or_else(|e| e.into_inner());
     status().checked = Some(Instant::now());
+    RUNNING.store(true, Ordering::Release);
     let result = check();
+    RUNNING.store(false, Ordering::Release);
     {
         let mut status = status();
         status.checked_at = Some(crate::store::now());
