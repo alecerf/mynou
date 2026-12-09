@@ -185,7 +185,7 @@ Mac.
 | **Series** | TMDB episode plans, read from Plex's catalog in a few requests when Plex is connected, automatic requests for newly aired episodes, an episode calendar, explicit numbering, season packs and multi-episode files. |
 | **Library** | Imports that never overwrite, into the folders Plex already uses, with subtitles and a length check, Plex confirmation, monitored quality upgrades, a check that finds damaged files and replaces them with a new copy, and a Storage view to free up space. |
 | **Media analysis** | Metadata of MP4/MOV, Matroska/WebM, AVI, WAV/RF64, FLAC and MP3 files. |
-| **Web interface** | Overview, Library, Transfers, Activity and Settings, updated live. The Overview is one screen of what runs, what is stuck, what needs you, what airs or comes out in the next two weeks and what just arrived, each linked to the page where you act on it. Find a film or a series on TMDB and add it, as in Radarr and Sonarr. **Choose a release**, from a job or any episode of a followed series, lists what the indexers offer and why each release was kept or rejected. Plain HTML, CSS and JavaScript built into the executable, with no build step. |
+| **Web interface** | Library, Transfers, Activity, Status and Settings, updated live, the Library first. Status says what runs, what is stuck and what needs you, each linked to the page where you act on it, and holds the log. Find a film or a series on TMDB and add it, as in Radarr and Sonarr. **Choose a release**, from a job or any episode of a followed series, lists what the indexers offer and why each release was kept or rejected. Plain HTML, CSS and JavaScript built into the executable, with no build step. |
 | **API** | Everything over HTTP under `/api`, with `/healthz` and `/readyz` for health checks. |
 
 ## Good to know
@@ -309,21 +309,30 @@ tells each version of a title from its request to the library.
 </details>
 
 <details>
-<summary><strong>What does the Overview show?</strong></summary>
+<summary><strong>What does the Status page show?</strong></summary>
 
-One screen, without tabs, that says whether everything runs and what needs
-you. **Services** shows the VPN, the indexers that work, failing feeds, IRC,
-Plex, free space and updates. **Transfers** counts them by state, with their
-speeds, the transfers whose tracker reports an error and the stalled
-downloads. **Attention** lists the groups of titles that wait for you, and
-what stops Mynou itself, such as a full disk. **Upcoming** lists, day by day
-for the next 14 days, the episodes of followed series that will air and the
-wanted films that will come out. **Recent activity** shows what is being
-fetched now, then the latest imports, failures and cross-seeded transfers, with
-a small chart of what was fetched over 12 weeks. Each line opens the page where
-you act on it, such as the transfers whose tracker reports an error.
+Whether everything runs, on its **Health** tab, and the log, on its **Logs**
+tab (see where the logs are, below). **Attention** lists what stops Mynou
+itself, such as a full disk or downloads turned off, then the groups of titles
+that wait for you. **Services** shows the VPN, the BitTorrent client, Plex,
+free space and updates. **Transfers** counts them by state, with their speeds,
+the transfers whose tracker reports an error and the stalled downloads, and a
+small chart of what was fetched over 12 weeks. **Sources** shows how each
+indexer and IRC channel answers. **Background work** shows each queue Mynou
+works through on its own (requests, watchlists, followed series, library
+upgrades, feeds, IRC announces and transfers): whether it runs, how much
+waits and when it last went through, or why it is off or stalled. Each line
+opens the page where you act on it, such as the transfers whose tracker
+reports an error. While something fails, such as a stalled queue or an
+indexer that does not answer, a dot beside **Status** in the navigation says
+so on every page.
+</details>
 
-Scripts read the same calendar with `GET /api/upcoming`, which takes `from`
+<details>
+<summary><strong>Which films and episodes come out soon?</strong></summary>
+
+`GET /api/upcoming` lists them day by day: the episodes of followed series
+that will air and the wanted films that will come out. It takes `from`
 (a day, `YYYY-MM-DD`, today by default) and `days` (1 to 62, 14 by default). It
 answers `from`, `to`, the monitored episodes that air and the wanted films
 that come out in that window as `items`, sorted by day (each with `kind`,
@@ -864,11 +873,11 @@ friend who left it stops being read, and what was already requested stays.
 <details>
 <summary><strong>Where are the logs?</strong></summary>
 
-In the interface: **Logs**, in the navigation. The
+In the interface: **Status**, in the navigation, then its **Logs** tab. The
 newest records come first, and new ones appear at the top as Mynou writes
 them. Choose **Errors**, **Warnings**, **Activity** or **Everything** (each
 says how many records it holds; the address keeps your choice, as
-`#logs/warn`), find a word with the search field (press `/` to go there,
+`#status/logs/warn`), find a word with the search field (press `/` to go there,
 Escape to empty it), and pick a source, or click the one on a record. The
 timeline above the records shows when they were written, by level; point at a
 bar to see what it holds, click it to go to its records. A record repeated
@@ -936,7 +945,7 @@ downloads on.
 <details>
 <summary><strong>Something is wrong: what do I send?</strong></summary>
 
-A report: **Download a report** at the top of the Logs page, or
+A report: **Download a report** at the top of the Status page, or
 `GET /api/report`. It is one `.tar` file, `mynou-report-YYYY-MM-DD.tar`, that
 holds every log file, the 30 days of archive included; the Mynou version and
 build, and the system it runs on; and what Mynou showed of its state when the

@@ -24,7 +24,6 @@
   <link rel="modulepreload" href="/js/sources.js">
   <link rel="modulepreload" href="/js/router.js">
   <link rel="modulepreload" href="/js/session.js">
-  <link rel="modulepreload" href="/js/dashboard.js">
   <link rel="modulepreload" href="/js/titles.js">
   <link rel="modulepreload" href="/js/history.js">
   <link rel="modulepreload" href="/js/title.js">
@@ -38,16 +37,17 @@
   <link rel="modulepreload" href="/js/exclusions.js">
   <link rel="modulepreload" href="/js/damaged.js">
   <link rel="modulepreload" href="/js/logs.js">
+  <link rel="modulepreload" href="/js/status.js">
   <link rel="modulepreload" href="/js/releases.js">
   <link rel="modulepreload" href="/js/quality.js">
 </head>
 <body>
   <svg class="sprite" aria-hidden="true"><defs>
-    <symbol id="i-dashboard" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v10H3Z"/><path d="M9 20v-7h6v7"/></symbol>
     <symbol id="i-library" viewBox="0 0 24 24"><rect x="3" y="4" width="7" height="16" rx="1.5"/><path d="M14 4h6v16h-6zM6 8h1M16 8h2"/></symbol>
     <symbol id="i-series" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="14" rx="3"/><path d="m8 2 4 4 4-4M10 11v5l4-2.5Z"/></symbol>
     <symbol id="i-requests" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-jobs" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></symbol>
+    <symbol id="i-status" viewBox="0 0 24 24"><path d="M5.6 19.4a9 9 0 1 1 12.8 0"/><path d="m12 13.5 3.5-4"/></symbol>
     <symbol id="i-logs" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></symbol>
     <symbol id="i-storage" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></symbol>
     <symbol id="i-transfers" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4"/></symbol>
@@ -87,18 +87,18 @@
   <a class="skip" href="#main">Skip to content</a>
 
   <aside class="sidebar">
-    <a class="brand" href="#dashboard" aria-label="Mynou home"><svg class="logo" aria-hidden="true"></svg><span>mynou<span class="brand-dot">.</span></span></a>
+    <a class="brand" href="#library" aria-label="Mynou home"><svg class="logo" aria-hidden="true"></svg><span>mynou<span class="brand-dot">.</span></span></a>
     <a class="request-button rail-add primary" href="#requests" data-view="requests"><svg class="icon" aria-hidden="true"><use href="#i-requests"></use></svg><span>New request</span></a>
     <nav id="nav" aria-label="Views"><span id="nav-indicator" class="nav-indicator" aria-hidden="true"></span></nav>
     <div class="sidebar-bottom">
-      <a class="nav-link" href="#logs" data-view="logs"><svg class="icon" aria-hidden="true"><use href="#i-logs"></use></svg><span>Logs</span></a>
+      <a class="nav-link" href="#status" data-view="status"><svg class="icon" aria-hidden="true"><use href="#i-status"></use></svg><span>Status</span><small class="nav-alert" hidden></small></a>
       <a class="nav-link" href="#settings" data-view="settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"></use></svg><span>Settings</span></a>
     </div>
   </aside>
 
   <div class="workspace">
     <header class="topbar">
-      <a class="mobile-brand" href="#dashboard" aria-label="Mynou home"><svg class="logo" aria-hidden="true"></svg><span>mynou<span class="brand-dot">.</span></span></a>
+      <a class="mobile-brand" href="#library" aria-label="Mynou home"><svg class="logo" aria-hidden="true"></svg><span>mynou<span class="brand-dot">.</span></span></a>
       <div class="tools">
         <output id="link-mobile" class="link-dot" data-state="connecting" aria-hidden="true"></output>
         <a class="request-button primary" href="#requests" data-view="requests"><svg class="icon" aria-hidden="true"><use href="#i-requests"></use></svg><span>New request</span></a>
@@ -106,35 +106,6 @@
     </header>
 
     <main id="main" tabindex="-1">
-      <section id="view-dashboard" class="view overview" aria-labelledby="t-dashboard" hidden>
-        <header class="page-heading">
-          <h1 id="t-dashboard">Overview</h1>
-        </header>
-        <div class="ov-grid">
-          <section class="ov-card ov-services" aria-labelledby="t-ov-services">
-            <header class="ov-head"><h2 id="t-ov-services">Services</h2><a class="ov-more" href="#settings">Settings<svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></a></header>
-            <ul id="ov-services" class="ov-list"></ul>
-          </section>
-          <section class="ov-card ov-transfers" aria-labelledby="t-ov-transfers">
-            <header class="ov-head"><h2 id="t-ov-transfers">Transfers</h2><a class="ov-more" href="#transfers">Transfers<svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></a></header>
-            <div id="ov-transfers" class="ov-transfer-body"></div>
-          </section>
-          <section class="ov-card ov-attention" aria-labelledby="t-ov-attention">
-            <header class="ov-head"><h2 id="t-ov-attention">Attention</h2><a class="ov-more" href="#jobs">Activity<svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></a></header>
-            <ul id="ov-attention" class="ov-list"></ul>
-          </section>
-          <section class="ov-card ov-upcoming" aria-labelledby="t-ov-upcoming">
-            <header class="ov-head"><h2 id="t-ov-upcoming">Upcoming</h2><span class="ov-meta">Next 14 days</span></header>
-            <ol id="ov-upcoming" class="ov-days"></ol>
-          </section>
-          <section class="ov-card ov-recent" aria-labelledby="t-ov-recent">
-            <header class="ov-head"><h2 id="t-ov-recent">Recent activity</h2><a class="ov-more" href="#jobs/arrived">Arrived<svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></a></header>
-            <ol id="ov-recent" class="ov-feed"></ol>
-            <a id="ov-fetched" class="ov-fetched" href="#library" hidden></a>
-          </section>
-        </div>
-      </section>
-
       <section id="view-library" class="view" aria-labelledby="t-library" hidden>
         <div id="library-list">
           <header class="page-heading">
@@ -378,47 +349,77 @@
         <ol id="damaged-replacements" class="activity-list" aria-labelledby="t-replacements"></ol>
       </section>
 
-      <section id="view-logs" class="view compact" aria-labelledby="t-logs" hidden>
-        <header class="page-heading slim log-heading">
-          <div>
-            <h1 id="t-logs">Logs</h1>
+      <section id="view-status" class="view compact" aria-labelledby="t-status" hidden>
+        <header class="page-heading slim status-heading">
+          <div class="status-title">
+            <h1 id="t-status">Status</h1>
+            <div id="status-tabs" class="tabs" role="group" aria-label="Status pages">
+              <button type="button" data-tab="health" aria-pressed="true">Health</button>
+              <button type="button" data-tab="logs" aria-pressed="false">Logs</button>
+            </div>
           </div>
           <div class="log-report">
-            <p id="logs-report-hint">Something wrong? Send this one file with your message: 30 days of log, the versions and each service’s state, secrets hidden.</p>
-            <a class="secondary small button-link report-button" href="/api/report" download aria-describedby="logs-report-hint"><svg class="icon" aria-hidden="true"><use href="#i-down"></use></svg><span>Download a report</span></a>
+            <p id="status-report-hint">Something wrong? Send this one file with your message: 30 days of log, the versions and each service’s state, secrets hidden.</p>
+            <a class="secondary small button-link report-button" href="/api/report" download title="Download a report" aria-describedby="status-report-hint"><svg class="icon" aria-hidden="true"><use href="#i-down"></use></svg><span>Download a report</span></a>
           </div>
         </header>
-        <div class="log-console">
-          <div class="log-toolbar">
-            <div id="logs-level" class="segmented log-levels" role="group" aria-label="Show">
-              <button type="button" data-level="error" aria-pressed="false"><span>Errors</span><small></small></button>
-              <button type="button" data-level="warn" aria-pressed="false"><span>Warnings</span><small></small></button>
-              <button type="button" data-level="info" aria-pressed="true"><span>Activity</span><small></small></button>
-              <button type="button" data-level="debug" aria-pressed="false"><span>Everything</span><small></small></button>
+        <div id="status-health" class="health">
+          <section class="health-card health-attention" aria-labelledby="t-health-attention">
+            <header class="health-head"><h2 id="t-health-attention">Attention</h2><a class="health-more" href="#jobs">Activity<svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></a></header>
+            <ul id="health-attention" class="health-list"></ul>
+          </section>
+          <section class="health-card health-services" aria-labelledby="t-health-services">
+            <header class="health-head"><h2 id="t-health-services">Services</h2><a class="health-more" href="#settings">Settings<svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></a></header>
+            <ul id="health-services" class="health-list"></ul>
+          </section>
+          <section class="health-card health-transfers" aria-labelledby="t-health-transfers">
+            <header class="health-head"><h2 id="t-health-transfers">Transfers</h2><a class="health-more" href="#transfers">Transfers<svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></a></header>
+            <div id="health-transfers"></div>
+            <a id="health-fetched" class="health-fetched" href="#library/?sort=imported" hidden></a>
+          </section>
+          <section class="health-card health-sources" aria-labelledby="t-health-sources">
+            <header class="health-head"><h2 id="t-health-sources">Sources</h2><span id="health-sources-meta" class="health-meta"></span><a class="health-more" href="#settings/indexers">Indexers<svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></a></header>
+            <ul id="health-sources" class="health-list"></ul>
+          </section>
+          <section class="health-card health-work" aria-labelledby="t-health-work">
+            <header class="health-head"><h2 id="t-health-work">Background work</h2></header>
+            <ul id="health-work" class="health-list"></ul>
+          </section>
+        </div>
+        <div id="status-logs" hidden>
+          <h2 id="t-status-logs" class="visually-hidden">Logs</h2>
+          <div class="log-console">
+            <div class="log-toolbar">
+              <div id="logs-level" class="segmented log-levels" role="group" aria-label="Show">
+                <button type="button" data-level="error" aria-pressed="false"><span>Errors</span><small></small></button>
+                <button type="button" data-level="warn" aria-pressed="false"><span>Warnings</span><small></small></button>
+                <button type="button" data-level="info" aria-pressed="true"><span>Activity</span><small></small></button>
+                <button type="button" data-level="debug" aria-pressed="false"><span>Everything</span><small></small></button>
+              </div>
+              <div class="log-tools">
+                <label class="filter-search log-search"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><input id="logs-search" type="search" placeholder="Find in the log" aria-label="Find in the log" maxlength="200" spellcheck="false" autocomplete="off"><kbd aria-hidden="true">/</kbd></label>
+                <select id="logs-source" aria-label="Source"><option value="">All sources</option></select>
+              </div>
             </div>
-            <div class="log-tools">
-              <label class="filter-search log-search"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><input id="logs-search" type="search" placeholder="Find in the log" aria-label="Find in the log" maxlength="200" spellcheck="false" autocomplete="off"><kbd aria-hidden="true">/</kbd></label>
-              <select id="logs-source" aria-label="Source"><option value="">All sources</option></select>
+            <div class="log-overview">
+              <div class="log-status">
+                <button type="button" id="logs-pause" class="log-live" aria-pressed="false" aria-label="Pause the list"></button>
+                <p id="logs-meta" aria-live="off"></p>
+              </div>
+              <div id="logs-chart" class="log-chart" hidden>
+                <div id="logs-bars" class="log-bars"></div>
+                <div id="logs-axis" class="log-axis" aria-hidden="true"></div>
+                <div id="logs-tip" class="chart-tip log-tip" hidden></div>
+              </div>
             </div>
+            <p id="logs-dropped" class="log-alert" role="alert" hidden></p>
+            <div class="log-news"><button type="button" id="logs-news" hidden></button></div>
+            <ol id="logs-items" class="log-list" aria-labelledby="t-status-logs"></ol>
+            <footer id="logs-foot" class="log-foot" hidden>
+              <p id="logs-shown"></p>
+              <button type="button" id="logs-more" class="secondary small" hidden><svg class="icon" aria-hidden="true"><use href="#i-down"></use></svg><span>Show older records</span></button>
+            </footer>
           </div>
-          <div class="log-overview">
-            <div class="log-status">
-              <button type="button" id="logs-pause" class="log-live" aria-pressed="false" aria-label="Pause the list"></button>
-              <p id="logs-meta" aria-live="off"></p>
-            </div>
-            <div id="logs-chart" class="log-chart" hidden>
-              <div id="logs-bars" class="log-bars"></div>
-              <div id="logs-axis" class="log-axis" aria-hidden="true"></div>
-              <div id="logs-tip" class="chart-tip log-tip" hidden></div>
-            </div>
-          </div>
-          <p id="logs-dropped" class="log-alert" role="alert" hidden></p>
-          <div class="log-news"><button type="button" id="logs-news" hidden></button></div>
-          <ol id="logs-items" class="log-list" aria-labelledby="t-logs"></ol>
-          <footer id="logs-foot" class="log-foot" hidden>
-            <p id="logs-shown"></p>
-            <button type="button" id="logs-more" class="secondary small" hidden><svg class="icon" aria-hidden="true"><use href="#i-down"></use></svg><span>Show older records</span></button>
-          </footer>
         </div>
       </section>
 

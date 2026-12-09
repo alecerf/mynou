@@ -970,7 +970,7 @@ views.transfers = {
       requestAnimationFrame(fit);
     }
     let param = currentParam();
-    // An address such as #transfers/tracker=!error, from the overview, shows
+    // An address such as #transfers/tracker=!error, from the status page, shows
     // what that one filter keeps; the address then names the page alone.
     const filter = /^(state|category|tracker)=(.{0,255})$/.exec(param);
     if (filter) {

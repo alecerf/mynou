@@ -2,7 +2,7 @@ import { sentence } from './format.js';
 import { data, itemsOf } from './store.js';
 import { link } from './link.js';
 
-// Indexer and Plex problems, shared by the overview and the settings.
+// Indexer and Plex problems, shared by the status page and the settings.
 
 // Codes of an indexer's last error, and of a feed's last poll.
 export const INDEXER_ERRORS = {

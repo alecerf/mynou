@@ -7,7 +7,6 @@ import { libraryFilter } from './library.js';
 
 // [id, label], in navigation order. Settings sits apart at the foot of the sidebar.
 export const VIEWS = [
-  ['dashboard', 'Overview'],
   ['library', 'Library'],
   ['transfers', 'Transfers'],
   ['jobs', 'Activity'],
@@ -21,8 +20,9 @@ export const STORAGE_VIEW = ['storage', 'Storage'];
 const EXCLUSIONS_VIEW = ['exclusions', 'Exclusions'];
 // Damaged files and their replacements are reached from the library.
 const DAMAGED_VIEW = ['damaged', 'Damaged files'];
-// The service's log sits at the foot of the sidebar, above the settings, and in the phone's bottom bar.
-export const LOGS_VIEW = ['logs', 'Logs'];
+// The service's health and its log sit at the foot of the sidebar, above the
+// settings, and in the phone's bottom bar.
+export const STATUS_VIEW = ['status', 'Status'];
 
 function show(hash) {
   const [base, ...rest] = hash.split('/');
@@ -33,7 +33,16 @@ function show(hash) {
   if (name === 'series') { libraryFilter.kind = 'series'; replaceAddress('#library'); name = 'library'; }
   // Source states now live beside their settings.
   if (name === 'sources') { replaceAddress('#settings'); name = 'settings'; }
-  if (!views[name]) name = 'dashboard';
+  // The overview gave way to the library, the home page.
+  if (name === 'dashboard') { replaceAddress('#library'); name = 'library'; param = ''; }
+  // The log now sits on the status page, at the level the old link named.
+  if (name === 'logs') {
+    replaceAddress(param ? `#status/logs/${encodeURIComponent(param)}` : '#status/logs');
+    name = 'status';
+    param = param ? `logs/${param}` : 'logs';
+  }
+  // The library is the home page, and what an unknown address opens.
+  if (!views[name]) { name = 'library'; param = ''; }
   const from = currentView();
   const moved = from !== name;
   const changed = moved || currentParam() !== param;
@@ -57,7 +66,7 @@ function show(hash) {
   Motion.enter(moved ? $(`#view-${name}`) : views[name].page?.() ?? $(`#view-${name}`), moved && index(name) < index(from));
 }
 // Every view in the order it is reached, for titles and the direction of a move.
-const ORDER = [...VIEWS.slice(0, -1), REQUEST_VIEW, STORAGE_VIEW, EXCLUSIONS_VIEW, DAMAGED_VIEW, LOGS_VIEW, VIEWS.at(-1)];
+const ORDER = [...VIEWS.slice(0, -1), REQUEST_VIEW, STORAGE_VIEW, EXCLUSIONS_VIEW, DAMAGED_VIEW, STATUS_VIEW, VIEWS.at(-1)];
 
 // Safari keeps a plain-HTTP page of another machine in an Enhanced Security
 // process, and loads the whole page again in a new process for every fragment
@@ -85,7 +94,7 @@ export function replaceAddress(hash) {
 
 /** A view, or what an old link to one now opens; anything else may be an
     element of the page, such as the target of the skip link. */
-const isView = (id) => { const base = id.split('/')[0]; return !base || Boolean(views[base]) || base === 'series' || base === 'sources'; };
+const isView = (id) => { const base = id.split('/')[0]; return !base || Boolean(views[base]) || ['series', 'sources', 'dashboard', 'logs'].includes(base); };
 
 export function followAddress() {
   // A browser without the Navigation API, and an address the browser changed
