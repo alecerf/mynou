@@ -1,7 +1,7 @@
-//! Overview statistics, computed by a background worker so the overview never
-//! waits for them: a pass over the jobs and followed series every minute, and
-//! Plex's library and watchlist every ten minutes. Requests are counted once
-//! per film or episode, by the most advanced of their jobs.
+//! Statistics for the status page, computed by a background worker so the
+//! page never waits for them: a pass over the jobs and followed series every
+//! minute, and Plex's library and watchlist every ten minutes. Requests are
+//! counted once per film or episode, by the most advanced of their jobs.
 use super::{Engine, lock};
 use crate::{Result, date, integrations, json::Value, store::Request};
 use std::{

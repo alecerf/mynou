@@ -10,9 +10,8 @@ import { setupCats, linkMood } from './js/cat.js';
 import { link } from './js/link.js';
 import { data, views, currentView, jobsTail, transfersTail, libraryTail, resetTail, refreshTail, pageMembership, sampleTransfers, itemsOf } from './js/store.js';
 import { refreshJobSearch } from './js/jobs.js';
-import { VIEWS, LOGS_VIEW, route, followAddress } from './js/router.js';
+import { VIEWS, STATUS_VIEW, route, followAddress } from './js/router.js';
 import { setupSession, connect } from './js/session.js';
-import './js/dashboard.js';
 import './js/transfers.js';
 import './js/library.js';
 import './js/settings.js';
@@ -20,15 +19,16 @@ import './js/requests.js';
 import './js/storage.js';
 import './js/exclusions.js';
 import './js/damaged.js';
-import './js/logs.js';
+import './js/status.js';
 
 function setup() {
   const navLink = ([id, name]) => h('a', { class: 'nav-link', href: `#${id}`, dataset: { view: id } }, icon(id), h('span', {}, name),
-    id === 'transfers' ? h('small', { class: 'nav-count', hidden: true }) : null);
+    id === 'transfers' ? h('small', { class: 'nav-count', hidden: true }) : null,
+    id === 'status' ? h('small', { class: 'nav-alert', hidden: true }) : null);
   $('#nav').append(...VIEWS.filter(([id]) => id !== 'settings').map(navLink));
-  // On a phone every view sits in the bottom bar, the logs before the settings
-  // as in the sidebar; a request starts from the + in the top bar.
-  $('#mobile-nav').replaceChildren(...[...VIEWS.slice(0, -1), LOGS_VIEW, VIEWS.at(-1)].map(navLink));
+  // On a phone every view sits in the bottom bar, the status before the
+  // settings as in the sidebar; a request starts from the + in the top bar.
+  $('#mobile-nav').replaceChildren(...[...VIEWS.slice(0, -1), STATUS_VIEW, VIEWS.at(-1)].map(navLink));
   addEventListener('resize', () => Motion.nav());
   // The links take their final width once the typeface has arrived.
   document.fonts?.ready.then(() => Motion.nav());

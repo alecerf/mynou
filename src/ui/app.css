@@ -81,7 +81,7 @@
     --sidebar-width: 13.5rem;
     --gutter: clamp(1.75rem, 3.2vw, 3.4rem);
     /* How wide a page grows: lists and forms stop at a reading width, grids
-       and consoles (the library, a search, the logs) use a large screen.
+       and consoles (the library, a search, the status page) use a large screen.
        Widths answer three steps: a phone below 40rem, a tablet with the
        icon rail below 56rem, a laptop below 75rem. A part whose room depends
        on the rail asks its own width (a container query), and a touch
@@ -198,6 +198,8 @@
   .nav-link:hover { background: var(--tint); color: var(--text); }
   .nav-link[aria-current="page"] { background: var(--accent-soft); color: var(--accent); font-weight: 550; }
   .nav-count { margin-inline-start: auto; padding: 0.05rem 0.35rem; border-radius: 4px; background: var(--raised); font-size: 0.75rem; font-weight: 500; color: var(--muted); }
+  /* Something fails: a dot beside Status, whatever the page. */
+  .nav-alert { flex: none; width: 0.45rem; height: 0.45rem; margin-inline-start: auto; border-radius: 50%; background: var(--bad); box-shadow: 0 0 0 3px color-mix(in oklab, var(--bad) 18%, transparent); }
   .rail-add { margin: 0 0.25rem 1.75rem; min-height: 2.75rem; }
   .sidebar-bottom { margin-top: auto; padding-top: 1.5rem; display: grid; gap: 0.3rem; }
   .link-state { display: flex; align-items: center; gap: 0.4rem; font-size: 0.875rem; color: var(--muted); }
@@ -229,7 +231,7 @@
      reading width, a grid or a console takes what the window gives. */
   main { max-width: var(--page-wide); margin: auto; padding: 1.25rem var(--gutter) 3rem; min-height: 100dvh; outline: none; }
   .view { max-width: var(--page-max); }
-  :is(#view-library, #view-requests, #view-logs, #view-transfers) { max-width: none; }
+  :is(#view-library, #view-requests, #view-status, #view-transfers) { max-width: none; }
   .title-page { max-width: var(--page-max); }
   .mobile-nav { display: none; }
 }
@@ -306,121 +308,83 @@
   .segmented > button[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 4px var(--shadow); }
   .segmented small { margin-inline-start: 0.45rem; font-size: 0.75rem; color: var(--subtle); }
 
-  /* ---------------------------------------------------- the overview -- */
-  /* An operational dashboard: tiles of dense rows, each row a link to where
-     it is acted on. The tiles follow the page's width, not the window's. */
-  .overview { container: overview / inline-size; }
-  .ov-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
-  @container overview (min-width: 44rem) {
-    .ov-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .ov-attention { grid-column: 1 / -1; }
+  /* ------------------------------------------------------ the status -- */
+  /* The health: cards of dense rows, each row a link to where it is acted
+     on. The cards follow the page's width, not the window's. */
+  #view-status { container: status / inline-size; }
+  .health { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 1rem; }
+  @container status (min-width: 44rem) {
+    .health { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .health-attention { grid-column: 1 / -1; }
   }
-  @container overview (min-width: 64rem) {
-    .ov-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    .ov-attention { grid-column: auto; }
-    .ov-upcoming { grid-column: span 2; }
+  @container status (min-width: 70rem) {
+    .health { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .health-attention { grid-column: auto; }
+    .health-work { grid-column: span 2; }
   }
-  /* Lists of uneven length keep their own height. */
-  .ov-grid > :is(.ov-upcoming, .ov-recent) { align-self: start; }
-  .ov-card {
-    container-type: inline-size; display: flex; flex-direction: column; min-width: 0; padding: 1rem 1.2rem 1.1rem;
+  .health-card {
+    display: flex; flex-direction: column; min-width: 0; padding: 1rem 1.2rem 1.1rem;
     border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); box-shadow: var(--lift);
   }
-  .ov-head { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; margin-bottom: 0.45rem; }
-  .ov-head h2 { font-size: 1rem; letter-spacing: -0.02em; }
-  .ov-more { display: inline-flex; align-items: center; gap: 0.15rem; border-radius: 6px; font-size: 0.8125rem; color: var(--muted); white-space: nowrap; }
-  .ov-more .icon { width: 0.8rem; height: 0.8rem; }
-  .ov-more:hover { color: var(--text); }
-  .ov-meta { font-size: 0.8125rem; color: var(--subtle); white-space: nowrap; }
-  .ov-card .bone.line { height: 0.8rem; margin: 0.6rem 0; }
-  .ov-empty { padding: 0.45rem 0; font-size: 0.875rem; color: var(--muted); }
-  .ov-calm { display: flex; align-items: center; gap: 0.5rem; }
-  .ov-calm .icon { color: var(--ok); }
+  .health-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.25rem 0.75rem; margin-bottom: 0.45rem; }
+  .health-head h2 { font-size: 1rem; letter-spacing: -0.02em; }
+  .health-meta { font-size: 0.8125rem; color: var(--subtle); }
+  .health-more { display: inline-flex; align-items: center; gap: 0.15rem; margin-inline-start: auto; border-radius: 6px; font-size: 0.8125rem; color: var(--muted); white-space: nowrap; }
+  .health-more .icon { width: 0.8rem; height: 0.8rem; }
+  .health-more:hover { color: var(--text); }
+  .health-card .bone.line { height: 0.8rem; margin: 0.6rem 0; }
+  .health-empty { padding: 0.45rem 0; font-size: 0.875rem; color: var(--muted); }
+  .health-empty a { color: var(--text); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
+  .health-calm { display: flex; align-items: center; gap: 0.5rem; }
+  .health-calm .icon { color: var(--ok); }
 
-  /* Rows: a state dot, a name, a value. */
-  .ov-list { display: grid; grid-template-columns: minmax(0, 1fr); }
-  .ov-row { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
-  .ov-row + .ov-row { border-top: 1px solid var(--line); }
-  .ov-row-main {
-    display: grid; grid-template-columns: auto max-content minmax(0, 1fr); align-items: center; gap: 0.6rem; flex: 1; min-width: 0;
-    min-height: 2.4rem; padding: 0.4rem 0.4rem; margin-inline: -0.4rem; border-radius: 8px; font-size: 0.875rem;
+  /* Rows: a state dot, a name, a value, and what it means under them. */
+  .health-list { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .health-row { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
+  .health-row + .health-row { border-top: 1px solid var(--line); }
+  .health-row-main {
+    display: grid; grid-template-columns: auto max-content minmax(0, 1fr); align-items: center; gap: 0.15rem 0.6rem; flex: 1; min-width: 0;
+    min-height: 2.4rem; padding: 0.4rem; margin-inline: -0.4rem; border-radius: 8px; font-size: 0.875rem;
   }
-  a.ov-row-main:hover { background: var(--tint); }
-  .ov-dot { width: 0.5rem; height: 0.5rem; border-radius: 50%; background: var(--line-strong); }
-  :is(.ov-dot, .ov-event)[data-tone="ok"] { --tone: var(--ok); }
-  :is(.ov-dot, .ov-event)[data-tone="warn"] { --tone: var(--warn); }
-  :is(.ov-dot, .ov-event)[data-tone="bad"] { --tone: var(--bad); }
-  :is(.ov-dot, .ov-event)[data-tone="accent"] { --tone: var(--accent); }
-  .ov-dot[data-tone]:not([data-tone=""]) { background: var(--tone); }
-  .ov-name { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .ov-value { text-align: end; text-wrap: balance; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-  .ov-value:is([data-tone="bad"], [data-tone="warn"]) { color: var(--tone); }
-  .ov-value[data-tone="bad"] { --tone: var(--bad); }
-  .ov-value[data-tone="warn"] { --tone: var(--warn); }
+  a.health-row-main:hover { background: var(--tint); }
+  .health-dot { width: 0.5rem; height: 0.5rem; border-radius: 50%; background: var(--line-strong); }
+  .health-dot[data-tone="ok"] { --tone: var(--ok); }
+  .health-dot[data-tone="warn"] { --tone: var(--warn); }
+  .health-dot[data-tone="bad"] { --tone: var(--bad); }
+  .health-dot[data-tone="accent"] { --tone: var(--accent); }
+  .health-dot[data-tone]:not([data-tone=""]) { background: var(--tone); }
+  .health-name { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .health-value { text-align: end; text-wrap: balance; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .health-value[data-tone="bad"] { color: var(--bad); }
+  .health-value[data-tone="warn"] { color: var(--warn); }
+  .health-note { grid-column: 2 / -1; font-size: 0.8125rem; line-height: 1.5; color: var(--subtle); text-wrap: pretty; overflow-wrap: anywhere; }
+  /* A wide card of background work lists its queues in two columns, each
+     row under a rule; the rules at the top of the columns are cut off. */
+  .health-work { container: work / inline-size; }
+  @container work (min-width: 46rem) {
+    .health-work .health-list { display: block; columns: 2; column-gap: 2.5rem; margin-top: -1px; clip-path: inset(1px -1rem 0); }
+    .health-work .health-row { break-inside: avoid; border-top: 1px solid var(--line); }
+  }
   /* What needs the owner is the text itself; its count stands on the right. */
-  .ov-attention .ov-row-main { grid-template-columns: auto minmax(0, 1fr) max-content; }
-  .ov-attention .ov-name { color: var(--text); white-space: normal; overflow-wrap: anywhere; }
-  .ov-action { flex: none; min-height: 1.9rem; padding: 0.2rem 0.75rem; border-color: var(--line-strong); border-radius: var(--pill); font-size: 0.8125rem; font-weight: 550; }
+  .health-attention .health-row-main { grid-template-columns: auto minmax(0, 1fr) max-content; }
+  .health-attention .health-name { color: var(--text); white-space: normal; overflow-wrap: anywhere; }
+  .health-action { flex: none; min-height: 1.9rem; padding: 0.2rem 0.75rem; border-color: var(--line-strong); border-radius: var(--pill); font-size: 0.8125rem; font-weight: 550; }
 
   /* Transfers: the total and the speeds, then what goes wrong. */
-  .ov-figures { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.35rem 1.1rem; padding: 0.15rem 0 0.1rem; }
-  .ov-total { display: inline-flex; align-items: baseline; gap: 0.4rem; border-radius: 6px; font-size: 0.875rem; color: var(--muted); }
-  .ov-figure { display: inline-block; font-family: var(--display); font-size: 2.25rem; font-weight: 700; letter-spacing: -0.045em; line-height: 1; color: var(--text); }
-  .ov-rate { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.875rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .ov-rate .icon { width: 0.9rem; height: 0.9rem; }
-  .ov-states { margin: 0.45rem 0 0.35rem; font-size: 0.8125rem; line-height: 1.6; }
-  .ov-states a { border-radius: 4px; color: var(--muted); }
-  .ov-states a:hover { color: var(--text); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
-
-  /* Upcoming: the days that have something, today always. */
-  .ov-days { display: grid; grid-template-columns: minmax(0, 1fr); }
-  .ov-day { display: grid; grid-template-columns: 5.75rem minmax(0, 1fr); gap: 0.75rem; padding: 0.35rem 0.5rem; margin-inline: -0.5rem; border-radius: 8px; break-inside: avoid; }
-  .ov-day[data-today="yes"] { background: var(--accent-soft); }
-  .ov-date { padding-top: 0.1rem; font-size: 0.8125rem; color: var(--muted); white-space: nowrap; }
-  .ov-day[data-today="yes"] .ov-date { color: var(--accent); font-weight: 600; }
-  .ov-releases { display: grid; grid-template-columns: minmax(0, 1fr); }
-  .ov-release a { display: flex; align-items: center; gap: 0.5rem; min-width: 0; min-height: 1.75rem; border-radius: 4px; font-size: 0.875rem; }
-  .ov-release a:hover .ov-release-title { text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
-  .ov-kind { flex: none; width: 0.5rem; height: 0.5rem; border-radius: 2px; background: var(--gold); }
-  .ov-release[data-kind="film"] .ov-kind { background: var(--accent); }
-  .ov-release-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .ov-release-code { flex: none; font-family: var(--mono); font-size: 0.75rem; color: var(--muted); }
-  .ov-release[data-state="ready"] .ov-release-title { color: var(--muted); }
-  .ov-release-done { display: inline-flex; color: var(--ok); }
-  .ov-release-done .icon { width: 0.85rem; height: 0.85rem; }
-  .ov-none { padding-top: 0.1rem; font-size: 0.8125rem; color: var(--subtle); }
-  .ov-later { padding-top: 0.6rem; font-size: 0.8125rem; color: var(--muted); }
-  .ov-later a:hover { color: var(--text); }
-  @container (min-width: 48rem) {
-    .ov-upcoming .ov-days { display: block; columns: 2; column-gap: 2.5rem; }
-    .ov-upcoming :is(.ov-later, .ov-empty) { column-span: all; }
-  }
-
-  /* Recent activity: one line an event, the newest first. */
-  .ov-feed { display: grid; grid-template-columns: minmax(0, 1fr); }
-  .ov-event a {
-    display: grid; grid-template-columns: 3.25rem 1rem max-content minmax(0, 1fr); align-items: center; gap: 0.55rem;
-    min-height: 2.2rem; padding: 0.25rem 0.4rem; margin-inline: -0.4rem; border-radius: 8px; font-size: 0.875rem;
-  }
-  .ov-event a:hover { background: var(--tint); }
-  .ov-event + .ov-event { border-top: 1px solid var(--line); }
-  .ov-when { font-family: var(--mono); font-size: 0.75rem; color: var(--subtle); white-space: nowrap; }
-  .ov-now { color: var(--accent); }
-  .ov-event-icon { display: inline-flex; color: var(--tone, var(--muted)); }
-  .ov-event-icon .icon { width: 0.95rem; height: 0.95rem; }
-  .ov-event-what { color: var(--muted); white-space: nowrap; }
-  .ov-event-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  /* A narrow tile keeps the icon; the words stay for screen readers. */
-  @container (max-width: 24rem) {
-    .ov-event a { grid-template-columns: 3.25rem 1rem minmax(0, 1fr); }
-    .ov-event-what { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  }
+  .health-figures { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.35rem 1.1rem; padding: 0.15rem 0 0.1rem; }
+  .health-total { display: inline-flex; align-items: baseline; gap: 0.4rem; border-radius: 6px; font-size: 0.875rem; color: var(--muted); }
+  .health-figure { display: inline-block; font-family: var(--display); font-size: 2.25rem; font-weight: 700; letter-spacing: -0.045em; line-height: 1; color: var(--text); }
+  .health-rate { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.875rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .health-rate .icon { width: 0.9rem; height: 0.9rem; }
+  .health-states { margin: 0.45rem 0 0.35rem; font-size: 0.8125rem; line-height: 1.6; }
+  .health-states a { border-radius: 4px; color: var(--muted); }
+  .health-states a:hover { color: var(--text); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
   /* What Mynou fetched over twelve weeks: a quiet line at the foot. */
-  .ov-fetched { display: flex; align-items: center; gap: 0.6rem; margin-top: auto; padding-top: 0.85rem; font-size: 0.75rem; color: var(--subtle); }
-  .ov-fetched:hover { color: var(--muted); }
-  .ov-spark { flex: none; width: 4.5rem; height: 1rem; }
-  .ov-spark .on { fill: var(--accent); }
-  .ov-spark .off { fill: var(--line-strong); }
+  .health-fetched { display: flex; align-items: center; gap: 0.6rem; margin-top: auto; padding-top: 0.85rem; font-size: 0.75rem; color: var(--subtle); }
+  .health-fetched:hover { color: var(--muted); }
+  .health-spark { flex: none; width: 4.5rem; height: 1rem; }
+  .health-spark .on { fill: var(--accent); }
+  .health-spark .off { fill: var(--line-strong); }
 
   /* ------------------------------------------------- typographic covers -- */
   /* No artwork yet: a cover is the title on a quiet tone chosen from it. */
@@ -872,6 +836,7 @@
     .brand { padding: 0; margin-bottom: 2.25rem; }
     .brand > span, .nav-link > span, .nav-count, .rail-add > span { display: none; }
     .nav-link, .rail-add { justify-content: center; width: 2.9rem; padding: 0.7rem 0; }
+    .nav-alert { position: absolute; top: 0.55rem; right: 0.55rem; }
     .rail-add { margin: 0 0 1.25rem; }
   }
   @media (max-width: 40rem) {
@@ -948,6 +913,8 @@
     }
     .mobile-nav .nav-link > span { display: inline; }
     .mobile-nav .nav-count { display: none; }
+    .mobile-nav a { position: relative; }
+    .mobile-nav .nav-alert { position: absolute; top: 0.4rem; left: calc(50% + 0.45rem); }
     .mobile-nav .icon { width: 1.25rem; height: 1.25rem; }
     .mobile-nav [aria-current="page"] { color: var(--accent); background: none; font-weight: 500; }
     #toasts { left: 50%; inset-block-end: 5.5rem; }
@@ -1103,12 +1070,12 @@
      every page whether it has actions or not. */
   .page-heading { align-items: center; min-height: 5.75rem; padding: 1.25rem 0 1.75rem; }
   .page-heading h1 { margin: 0; font-size: clamp(1.75rem, 2.3vw, 2.25rem); font-weight: 650; letter-spacing: -0.035em; line-height: 1.1; }
-  /* A console page (the logs, the transfers) keeps its header to one slim
-     row, near the top of the window: the list under it gets the height. */
-  main:has(> :is(#view-logs, #view-transfers):not([hidden])) { padding-top: 0.75rem; }
+  /* A console page (the status and its log, the transfers) keeps its header
+     to one slim row, near the top of the window: the list under it gets the height. */
+  main:has(> :is(#view-status, #view-transfers):not([hidden])) { padding-top: 0.75rem; }
   .page-heading.slim { min-height: 0; gap: 0.75rem 1.25rem; padding: 0 0 0.75rem; }
   .page-heading.slim h1 { font-size: clamp(1.5rem, 1.9vw, 1.875rem); }
-  @media (max-width: 40rem) { main:has(> :is(#view-logs, #view-transfers):not([hidden])) { padding-top: 0.5rem; } }
+  @media (max-width: 40rem) { main:has(> :is(#view-status, #view-transfers):not([hidden])) { padding-top: 0.5rem; } }
   /* A state the page reports under its name, such as settings being applied. */
   .page-status { margin-top: 0.5rem; max-width: 40rem; font-size: 0.9375rem; }
   h1, h2, h3 { text-wrap: balance; }
@@ -1134,7 +1101,7 @@
   }
 
   /* The current page wears a pill that slides from one link to the next, down
-     to the logs and settings at the foot: the fixed sidebar is its frame. */
+     to the status and settings at the foot: the fixed sidebar is its frame. */
   .nav-indicator {
     display: block; position: absolute; top: 0; left: 0; z-index: 0; pointer-events: none;
     border-radius: 14px; background: var(--selected);
@@ -1169,21 +1136,36 @@
   .summary-strip.transfer-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 1.5rem; }
   .summary-strip.storage-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: 44rem; }
 
-  /* --------------------------------------------------------- logs -- */
+  /* ---------------------------------------------------- status: logs -- */
   .segmented small[data-tone="bad"] { color: var(--bad); }
   /* The tint of each level: the dot of its filter, its bars, its rows. */
-  #view-logs [data-level] { --level: light-dark(#b5a6a8, #7c6d6f); }
-  #view-logs [data-level="error"] { --level: var(--bad); }
-  #view-logs [data-level="warn"] { --level: light-dark(#dd9f22, #f0c264); }
-  #view-logs [data-level="debug"] { --level: light-dark(#e2d8d5, #3d3335); }
+  #status-logs [data-level] { --level: light-dark(#b5a6a8, #7c6d6f); }
+  #status-logs [data-level="error"] { --level: var(--bad); }
+  #status-logs [data-level="warn"] { --level: light-dark(#dd9f22, #f0c264); }
+  #status-logs [data-level="debug"] { --level: light-dark(#e2d8d5, #3d3335); }
 
-  /* The report: one button, and what the file holds beside it. */
+  /* The status page's header, the same over both tabs: its name and the
+     tabs, then the report, one button with what the file holds beside it. */
+  .status-title { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem 1.25rem; min-width: 0; }
+  :where(.status-title) .tabs > button { min-height: 2.1rem; padding-block: 0.3rem; }
   .log-report { flex: 0 1 auto; display: flex; align-items: center; gap: 1rem; min-width: 0; }
   .log-report p { max-width: 25rem; font-size: 0.75rem; line-height: 1.45; color: var(--subtle); text-align: end; text-wrap: pretty; }
   .log-report .secondary { flex: none; }
+  /* Narrower, the button keeps its icon, its name stays for assistive
+     technology; narrower still, what the report holds goes under the row. */
+  @container status (max-width: 56rem) {
+    .report-button { width: 2.35rem; padding: 0; }
+    .report-button > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  }
+  @container status (max-width: 38rem) {
+    .page-heading.status-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; row-gap: 0.35rem; }
+    .status-heading .log-report { display: contents; }
+    .status-heading .log-report p { grid-column: 1 / -1; grid-row: 2; max-width: none; text-align: start; }
+    .status-title { flex: 0 1 auto; column-gap: 0.75rem; }
+  }
 
   /* One console: the tools, the timeline, the records, then what is left. */
-  #view-logs { --log-x: 1.25rem; }
+  #status-logs { --log-x: 1.25rem; }
   .log-console {
     container: log / inline-size;
     position: relative; border: 1px solid var(--line); border-radius: var(--radius);
@@ -1368,7 +1350,7 @@
   #logs-more { display: inline-flex; align-items: center; gap: 0.45rem; }
   #logs-more .icon { width: 0.85rem; height: 0.85rem; }
   /* New records come in at the top, in view: the browser must not scroll them away. */
-  :root:has(#view-logs:not([hidden])) { overflow-anchor: none; }
+  :root:has(#view-status:not([hidden]) > #status-logs:not([hidden])) { overflow-anchor: none; }
   /* A narrow console: the tools take a row each, a record's message goes
      under its time, level and source. */
   @container log (max-width: 54rem) {
@@ -1396,11 +1378,7 @@
     .log-news { top: 0.6rem; }
   }
   @media (max-width: 40rem) {
-    #view-logs { --log-x: 0.95rem; }
-    /* The name and the button on one row, what the report holds under them. */
-    .page-heading.log-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; row-gap: 0.35rem; }
-    .log-report { display: contents; }
-    .log-report p { grid-column: 1 / -1; grid-row: 2; max-width: none; text-align: start; }
+    #status-logs { --log-x: 0.95rem; }
     /* Four levels with their counts side by side, the count under the name. */
     .log-levels { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; border-radius: 16px; }
     .log-levels > button { flex-direction: column; gap: 0.1rem; min-height: 2.9rem; padding: 0.3rem 0.2rem; border-radius: 12px; font-size: 0.8125rem; }
@@ -1721,12 +1699,12 @@
     :root[data-boot] .view:not([hidden]) > :nth-child(2) { animation-delay: 70ms; }
     :root[data-boot] .view:not([hidden]) > :nth-child(3) { animation-delay: 140ms; }
     :root[data-boot] .view:not([hidden]) > :nth-child(n + 4) { animation-delay: 210ms; }
-    :root[data-boot] :is(.summary-strip, .ov-grid) > * { animation: rise 0.7s var(--ease) backwards; }
-    :root[data-boot] :is(.summary-strip, .ov-grid) > :nth-child(2) { animation-delay: 160ms; }
-    :root[data-boot] :is(.summary-strip, .ov-grid) > :nth-child(3) { animation-delay: 200ms; }
-    :root[data-boot] :is(.summary-strip, .ov-grid) > :nth-child(4) { animation-delay: 240ms; }
-    :root[data-boot] :is(.summary-strip, .ov-grid) > :nth-child(5) { animation-delay: 280ms; }
-    :root[data-boot] :is(.summary-strip, .ov-grid) > :nth-child(n + 6) { animation-delay: 320ms; }
+    :root[data-boot] :is(.summary-strip, .health) > * { animation: rise 0.7s var(--ease) backwards; }
+    :root[data-boot] :is(.summary-strip, .health) > :nth-child(2) { animation-delay: 160ms; }
+    :root[data-boot] :is(.summary-strip, .health) > :nth-child(3) { animation-delay: 200ms; }
+    :root[data-boot] :is(.summary-strip, .health) > :nth-child(4) { animation-delay: 240ms; }
+    :root[data-boot] :is(.summary-strip, .health) > :nth-child(5) { animation-delay: 280ms; }
+    :root[data-boot] :is(.summary-strip, .health) > :nth-child(n + 6) { animation-delay: 320ms; }
 
     /* ------------------------------------------------ view transitions -- */
     /* Only a new theme uses one: it spreads from the button that chose it
@@ -2524,6 +2502,9 @@
     :is(.primary, .secondary).small, .text-link.back, .settings-nav a { min-height: 2.75rem; }
     .tabs > button, .chips > button, .segmented > button { min-height: 2.5rem; }
     select { min-height: 2.75rem; }
+    /* The status page's small links reach further than they show. */
+    .health-more { padding-block: 0.65rem; margin-block: -0.65rem; }
+    .health-states a { padding-block: 0.55rem; }
     input[type="checkbox"]:not(.switch) { width: 1.25rem; height: 1.25rem; }
     .switch { --switch-w: 2.75rem; --switch-h: 1.6rem; }
   }

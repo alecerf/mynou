@@ -2,11 +2,12 @@ import { formatBytes, timeOf } from './format.js';
 import { $, h, icon, reconcile } from './dom.js';
 import { act, copyText, skeleton, toast } from './components.js';
 import { link } from './link.js';
-import { views, currentView, currentParam, setCurrentView } from './store.js';
+import { currentView, currentParam, setCurrentView } from './store.js';
 import { replaceAddress } from './router.js';
 
-// Logs: what the service writes to its own log, newest first. While the page
-// is open it follows the log: the socket sends every new record, and the page
+// Logs: what the service writes to its own log, newest first, on the status
+// page (#status/logs, and #status/logs/warn for a level). While they are shown
+// the page follows the log: the socket sends every new record, and the page
 // counts and filters them as the service does. The service hides secrets
 // before anything is written.
 
@@ -88,16 +89,19 @@ const ask = () => [['level', state.level], ['limit', state.limit], ['q', state.t
   .map(([key, value]) => `${key}=${encodeURIComponent(value)}`)
   .join('&');
 
-/** Follows the log while the page is open. The socket subscribes before the
+/** Whether the log is on screen: the status page, at its logs. */
+const onScreen = () => currentView() === 'status' && currentParam().split('/')[0] === 'logs';
+
+/** Follows the log while it is shown. The socket subscribes before the
     page reads the log, so no record falls between. */
 function follow() {
-  const on = currentView() === 'logs';
+  const on = onScreen();
   if (on === state.following) return;
   state.following = on;
   clearInterval(ticking);
   if (on) {
     link.watch('logs');
-    ticking = setInterval(() => views.logs.render(), 30_000);
+    ticking = setInterval(() => logs.render(), 30_000);
   } else {
     link.unwatch('logs');
   }
@@ -248,7 +252,7 @@ async function load() {
   if (state.loading) return;
   Object.assign(state, { loading: true, error: null, pending: [], again: false });
   const asked = ask();
-  views.logs.render();
+  logs.render();
   try {
     const reply = await link.call('GET', `/api/logs?${asked}`);
     // A page left meanwhile, or asked something else, reads the log again.
@@ -276,7 +280,7 @@ async function load() {
     if (state.following) {
       if (!state.error && (asked !== ask() || state.again)) load();
       else if (state.reply && !state.error && pending.length) take(pending, {});
-      else views.logs.render();
+      else logs.render();
     }
   }
 }
@@ -354,7 +358,7 @@ function take(entries, size) {
     state.limit = Math.min(MOST, Math.max(state.limit, next.entries.length));
   }
   state.reply = next;
-  views.logs.render();
+  logs.render();
 }
 
 /** Shows the records set aside. */
@@ -365,7 +369,7 @@ function release() {
   state.held = [];
   state.limit = Math.min(MOST, Math.max(state.limit, entries.length));
   state.reply = { ...state.reply, entries };
-  views.logs.render();
+  logs.render();
 }
 
 // Rows --------------------------------------------------------------------
@@ -532,10 +536,10 @@ function setLevel(level) {
   state.level = level;
   state.limit = STEP;
   // The level stays in the address, for a reload or a link.
-  const param = level === 'info' ? '' : level;
-  const hash = param ? `#logs/${param}` : '#logs';
+  const param = level === 'info' ? 'logs' : `logs/${level}`;
+  const hash = `#status/${param}`;
   if (location.hash !== hash) replaceAddress(hash);
-  setCurrentView('logs', param);
+  setCurrentView('status', param);
 }
 
 function setSource(source) {
@@ -684,7 +688,8 @@ function paintFoot(reply) {
   more.hidden = !older || reply.truncated || state.limit >= MOST;
 }
 
-views.logs = {
+/** The log on the status page, which shows it, renders it and leaves it. */
+export const logs = {
   init() {
     $('#logs-level').addEventListener('click', (event) => {
       const button = event.target.closest('button[data-level]');
@@ -715,7 +720,7 @@ views.logs = {
         const { key } = line.item.group;
         if (!state.open.delete(key)) state.open.add(key);
         state.shown = null;
-        views.logs.render();
+        logs.render();
         return;
       }
       if (!event.target.closest('.log-copy')) return;
@@ -728,14 +733,13 @@ views.logs = {
     $('#logs-pause').addEventListener('click', () => {
       state.paused = !state.paused;
       if (!state.paused && !reading()) release();
-      views.logs.render();
+      logs.render();
     });
     $('#logs-news').addEventListener('click', () => {
       state.paused = false;
       release();
       scrollTo({ top: 0, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
     });
-    $('#view-logs a[href="/api/report"]').addEventListener('click', () => toast('Preparing the report. Your browser downloads it in a moment.'));
     // The timeline: a tip for the bar under the pointer, a click goes there.
     const plot = $('#logs-bars');
     const barAt = (event) => {
@@ -755,7 +759,7 @@ views.logs = {
     plot.addEventListener('click', (event) => jump(barAt(event)));
     // Rows and the new-records pill stay under the tools held at the top.
     new ResizeObserver(([entry]) => {
-      $('#view-logs').style.setProperty('--log-bar', `${Math.round(entry.borderBoxSize?.[0]?.blockSize ?? entry.target.offsetHeight)}px`);
+      $('#status-logs').style.setProperty('--log-bar', `${Math.round(entry.borderBoxSize?.[0]?.blockSize ?? entry.target.offsetHeight)}px`);
     }).observe($('.log-toolbar'));
     // The names of the days under the timeline are placed for its width.
     new ResizeObserver(() => { if (state.reply && !state.error) paintChart(state.reply); }).observe($('#logs-chart'));
@@ -782,7 +786,7 @@ views.logs = {
   },
   render() {
     if (!state.following) {
-      const level = currentParam();
+      const level = currentParam().split('/')[1];
       if (RANK[level] !== undefined) state.level = level;
     }
     follow();

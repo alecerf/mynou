@@ -627,7 +627,7 @@ impl Engine {
             // Plex marks the file unavailable until it scans the folder again.
             let _ = integrations::refresh(&self.configuration_for(&job)?, &job.request);
         }
-        // The overview stops telling about a kept file once it is gone.
+        // The status page stops telling about a kept file once it is gone.
         if let Ok(mut kept) = self.earlier_kept.lock()
             && kept.as_ref().is_some_and(|(kept, _)| kept == id)
         {

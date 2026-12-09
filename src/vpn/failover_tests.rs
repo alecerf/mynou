@@ -270,7 +270,7 @@ fn a_dead_server_hands_over_to_the_next_profile_and_forwarding_follows() {
     assert_eq!(text(&switches[0], "reason").as_deref(), Some("GaveUp"));
     let at = switches[0].get("at").and_then(Value::as_u64).unwrap();
     assert!(at.abs_diff(crate::store::now()) < 60);
-    // The statistics carry the same, for the overview.
+    // The statistics carry the same, for the status page.
     let stats = engine.vpn_failover();
     assert_eq!(stats.get("active_profile"), status.get("active_profile"));
     assert_eq!(stats.get("switches"), status.get("switches"));
