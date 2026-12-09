@@ -185,7 +185,7 @@ Mac.
 | **Series** | TMDB episode plans, read from Plex's catalog in a few requests when Plex is connected, automatic requests for newly aired episodes, an episode calendar, explicit numbering, season packs and multi-episode files. |
 | **Library** | Imports that never overwrite, into the folders Plex already uses, with subtitles and a length check, Plex confirmation, monitored quality upgrades, a check that finds damaged files and replaces them with a new copy, and a Storage view to free up space. |
 | **Media analysis** | Metadata of MP4/MOV, Matroska/WebM, AVI, WAV/RF64, FLAC and MP3 files. |
-| **Web interface** | Library, Transfers, Activity, Status and Settings, updated live, the Library first. Status says what runs, what is stuck and what needs you, each linked to the page where you act on it, and holds the log. Find a film or a series on TMDB and add it, as in Radarr and Sonarr. **Choose a release**, from a job or any episode of a followed series, lists what the indexers offer and why each release was kept or rejected. Plain HTML, CSS and JavaScript built into the executable, with no build step. |
+| **Web interface** | Library, Calendar, Transfers, Activity, Status and Settings, updated live, the Library first. Calendar shows month by month, or as an agenda on a phone, the episodes of followed series and the films of the library or of your requests on the day they come out, each with its state. Status says what runs, what is stuck and what needs you, each linked to the page where you act on it, and holds the log. Find a film or a series on TMDB and add it, as in Radarr and Sonarr. **Choose a release**, from a job or any episode of a followed series, lists what the indexers offer and why each release was kept or rejected. Plain HTML, CSS and JavaScript built into the executable, with no build step. |
 | **API** | Everything over HTTP under `/api`, with `/healthz` and `/readyz` for health checks. |
 
 ## Good to know
@@ -330,6 +330,12 @@ so on every page.
 
 <details>
 <summary><strong>Which films and episodes come out soon?</strong></summary>
+
+The **Calendar** page shows them month by month. `GET /api/calendar/days`
+takes `from` and `to` (days, `YYYY-MM-DD`, at most 42 days apart) and answers
+what the page shows: each episode and film of the window with its `date` and
+`state` (`library`, `downloading`, `wanted`, `missing` or `upcoming`), and
+`undated`, how many titles it has no date for.
 
 `GET /api/upcoming` lists them day by day: the episodes of followed series
 that will air and the wanted films that will come out. It takes `from`
