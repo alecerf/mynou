@@ -185,7 +185,7 @@ Mac.
 | **Series** | TMDB episode plans, read from Plex's catalog in a few requests when Plex is connected, automatic requests for newly aired episodes, an episode calendar, explicit numbering, season packs and multi-episode files. |
 | **Library** | Imports that never overwrite, into the folders Plex already uses, with subtitles and a length check, Plex confirmation, monitored quality upgrades, a check that finds damaged files and replaces them with a new copy, and a Storage view to free up space. |
 | **Media analysis** | Metadata of MP4/MOV, Matroska/WebM, AVI, WAV/RF64, FLAC and MP3 files. |
-| **Web interface** | Library, Calendar, Transfers, Activity, Status and Settings, updated live, the Library first. Calendar shows month by month, or as an agenda on a phone, the episodes of followed series and the films of the library or of your requests on the day they come out, each with its state. Status says what runs, what is stuck and what needs you, each linked to the page where you act on it, and holds the log. Find a film or a series on TMDB and add it, as in Radarr and Sonarr. **Choose a release**, from a job or any episode of a followed series, lists what the indexers offer and why each release was kept or rejected. Plain HTML, CSS and JavaScript built into the executable, with no build step. |
+| **Web interface** | Library, Calendar, Transfers, Activity, Status and Settings, updated live, the Library first. A page shows no title, only what it holds: the navigation marks where you are. The library's **⋯** menu opens Storage, Exclusions and Damaged files and checks for upgrades. Calendar shows month by month, or as an agenda on a phone, the episodes of followed series and the films of the library or of your requests on the day they come out, each with its state. Status says what runs, what is stuck and what needs you, each linked to the page where you act on it, and holds the log. Find a film or a series on TMDB and add it, as in Radarr and Sonarr. **Choose a release**, from a job or any episode of a followed series, lists what the indexers offer and why each release was kept or rejected. Plain HTML, CSS and JavaScript built into the executable, with no build step. |
 | **API** | Everything over HTTP under `/api`, with `/healthz` and `/readyz` for health checks. |
 
 ## Good to know
@@ -584,7 +584,7 @@ of its attempts, and tries again 5 seconds later.
 Yes: exclude it. Open a film or a series in **Library** or **New request** and
 choose **Exclude this film** or **Exclude this series**; a series page also
 excludes the selected season, and each episode has its own button. The same
-button lifts the exclusion. **Library → Exclusions** lists everything excluded
+button lifts the exclusion. **Library → ⋯ → Exclusions** lists everything excluded
 and how many of your friends' requests each exclusion holds back.
 
 An exclusion wins over every way a title arrives: your requests and your
@@ -666,7 +666,7 @@ Yes. A file that lost part of its content, in a copy that failed for
 instance, often keeps its size, but whole blocks of it read as zero bytes and
 players stop or show nothing.
 
-**Find them.** **Library → Damaged files → Check the library** reads every
+**Find them.** **Library → ⋯ → Damaged files → Check the library** reads every
 video file in the movies and series folders, imported by Mynou or not; a
 series page checks only that series with **Check for damaged files**. Mynou
 reads the first 64 KiB block of each file and 64 more spread evenly up to its

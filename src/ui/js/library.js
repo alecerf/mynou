@@ -603,10 +603,41 @@ function upgradeReport(report) {
       h('span', {}, [label('upgrade', entry.action), entry.candidate_title].filter(Boolean).join(' · '))))) : null);
 }
 
+/** Closes the menu of the library's other tools. */
+function closeTools() {
+  const menu = $('#library-tools');
+  if (menu.matches(':popover-open')) menu.hidePopover();
+}
+
+/** The library's other tools open in a menu under their button. It closes
+    when a page is chosen, when the page scrolls or the window changes size,
+    and when the library is left. */
+function toolsMenu() {
+  const menu = $('#library-tools');
+  const button = $('#library-tools-button');
+
+  menu.addEventListener('toggle', (event) => {
+    const open = event.newState === 'open';
+    button.dataset.open = String(open);
+    if (open) {
+      const box = button.getBoundingClientRect();
+      menu.style.top = `${Math.round(box.bottom + 6)}px`;
+      menu.style.right = `${Math.max(8, Math.round(document.documentElement.clientWidth - box.right))}px`;
+      addEventListener('scroll', closeTools, { passive: true });
+      addEventListener('resize', closeTools);
+    } else {
+      removeEventListener('scroll', closeTools);
+      removeEventListener('resize', closeTools);
+    }
+  });
+  menu.addEventListener('click', (event) => { if (event.target.closest('a')) closeTools(); });
+}
+
 views.library = {
   init() {
+    toolsMenu();
     $('#check-upgrades').addEventListener('click', (e) =>
-      act(e.currentTarget, async () => { upgradeReport(await link.call('POST', '/api/upgrades', {})); load(); }));
+      act(e.currentTarget, async () => { const report = await link.call('POST', '/api/upgrades', {}); closeTools(); upgradeReport(report); load(); }));
     $('#library-tabs').addEventListener('click', (event) => {
       const button = event.target.closest('button');
       if (button) setFilter('kind', button.dataset.kind);
@@ -684,6 +715,7 @@ views.library = {
     fillProfiles();
   },
   leave() {
+    closeTools();
     if (mode === 'list') list.scroll = scrollY;
     if (mode === 'title') leaveTitle();
     left = mode;
