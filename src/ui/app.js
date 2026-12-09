@@ -14,6 +14,7 @@ import { VIEWS, STATUS_VIEW, route, followAddress } from './js/router.js';
 import { setupSession, connect } from './js/session.js';
 import './js/transfers.js';
 import './js/library.js';
+import './js/calendar.js';
 import './js/settings.js';
 import './js/requests.js';
 import './js/storage.js';

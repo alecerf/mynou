@@ -8,6 +8,7 @@ import { libraryFilter } from './library.js';
 // [id, label], in navigation order. Settings sits apart at the foot of the sidebar.
 export const VIEWS = [
   ['library', 'Library'],
+  ['calendar', 'Calendar'],
   ['transfers', 'Transfers'],
   ['jobs', 'Activity'],
   ['settings', 'Settings'],

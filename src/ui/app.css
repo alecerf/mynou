@@ -2509,3 +2509,153 @@
     .switch { --switch-w: 2.75rem; --switch-h: 1.6rem; }
   }
 }
+
+/* ------------------------------------------------------------ calendar -- */
+@layer components {
+  #view-calendar { max-width: none; container: calendar / inline-size; }
+  /* The month takes what the window gives; the agenda is a list, at a reading width. */
+  #view-calendar[data-layout="agenda"] { max-width: var(--page-max); }
+  .calendar-bar { display: flex; justify-content: space-between; align-items: center; gap: 1rem 1.5rem; flex-wrap: wrap; margin-bottom: 1.4rem; }
+  .calendar-bar .tool-right { flex-wrap: wrap; }
+  .calendar-month { display: flex; align-items: center; gap: 0.5rem 1.25rem; flex-wrap: wrap; }
+  .calendar-month h2 { min-width: 11ch; margin: 0; font: 600 1.625rem/1.15 var(--display); letter-spacing: -0.01em; }
+  .calendar-steps { display: flex; align-items: center; gap: 0.25rem; }
+  .calendar-steps .icon-button { color: var(--muted); }
+  .calendar-steps .flip { rotate: 180deg; }
+  .calendar-steps .secondary { margin-inline-start: 0.4rem; }
+
+  /* The month: seven columns from Monday, a square per day. */
+  .cal-grid { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; }
+  .cal-grid th { padding: 0 0.7rem 0.55rem; text-align: start; font-size: 0.75rem; font-weight: 550; letter-spacing: 0.06em; text-transform: uppercase; color: var(--subtle); }
+  .cal-grid td {
+    position: relative; height: 8.25rem; padding: 0.45rem 0.45rem 0.5rem; vertical-align: top;
+    border-block-start: 1px solid var(--line); border-inline-start: 1px solid var(--line);
+    background: var(--surface);
+  }
+  .cal-grid td:last-child { border-inline-end: 1px solid var(--line); }
+  .cal-grid tbody tr:last-child td { border-block-end: 1px solid var(--line); }
+  .cal-grid td[data-outside="true"] { background: var(--tint); }
+  .cal-grid td[data-outside="true"] :is(.cal-num, .cal-items) { opacity: 0.55; }
+  .cal-grid td:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; z-index: 1; }
+  .cal-num { display: inline-grid; place-items: center; min-width: 1.75rem; height: 1.75rem; margin: 0 0 0.3rem 0.15rem; padding-inline: 0.3rem; border-radius: var(--pill); font: 500 0.875rem/1 var(--sans); font-variant-numeric: tabular-nums; color: var(--muted); }
+  .cal-grid td[data-today="true"] { background: color-mix(in oklab, var(--accent-soft) 55%, var(--surface)); }
+  .cal-grid td[data-today="true"] .cal-num { background: var(--accent-fill); color: var(--accent-ink); font-weight: 650; }
+  .cal-items { display: grid; gap: 1px; margin: 0; padding: 0; list-style: none; }
+  .cal-item {
+    display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 0.4rem;
+    padding: 0.2rem 0.35rem; border-radius: 6px; font-size: 0.8125rem; line-height: 1.3; color: var(--text);
+  }
+  .cal-item:hover { background: var(--raised); }
+  /* The titles of a day are reached with the arrows, outside the tab order, and still show the focus. */
+  .cal-item:focus-visible { outline: 2px solid var(--focus); outline-offset: -1px; background: var(--raised); }
+  .cal-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cal-code { font: 0.6875rem var(--mono); color: var(--subtle); white-space: nowrap; }
+  .cal-item[data-kind="movie"] .cal-code { font-family: var(--sans); font-size: 0.6875rem; }
+  .cal-item:is([data-secondary="true"], [data-followed="false"]) .cal-name { color: var(--muted); }
+  .cal-more { display: block; min-height: 0; margin: 0.1rem 0 0; padding: 0.15rem 0.35rem; border: 0; border-radius: 6px; background: none; font-size: 0.75rem; font-weight: 550; color: var(--muted); }
+  .cal-more:hover { color: var(--text); background: var(--raised); }
+  .cal-more:focus-visible { outline: 2px solid var(--focus); outline-offset: -1px; }
+
+  /* A mark says where a title stands: a dot filled with its state, a ring
+     when it is only waited for, dashed for a cinema release. */
+  .cal-mark { flex: none; width: 0.5rem; height: 0.5rem; border-radius: 50%; background: var(--subtle); }
+  [data-tone="ok"] > .cal-mark { background: var(--ok); }
+  [data-tone="accent"] > .cal-mark { background: var(--accent); }
+  [data-tone="warn"] > .cal-mark { background: var(--warn); }
+  [data-tone="bad"] > .cal-mark { background: var(--bad); }
+  [data-tone=""] > .cal-mark { background: none; box-shadow: inset 0 0 0 1.5px var(--subtle); }
+  [data-secondary="true"] > .cal-mark { background: none; box-shadow: none; outline: 1.5px dashed var(--subtle); outline-offset: -1.5px; }
+
+  /* The agenda: the days that have something, one under the other. */
+  .cal-days { display: grid; margin: 0; padding: 0; list-style: none; }
+  .cal-day { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr); gap: 1.25rem; padding: 1.1rem 0; border-block-start: 1px solid var(--line); }
+  .cal-days > .cal-day:first-child { border-block-start: 0; }
+  .cal-day { scroll-margin-top: 1rem; }
+  .cal-day-head { display: flex; align-items: baseline; gap: 0.6rem; margin: 0; padding-block-start: 0.35rem; font-weight: 500; }
+  .cal-day-num { font: 600 1.75rem/1 var(--display); font-variant-numeric: tabular-nums; }
+  .cal-day-week { font-size: 0.875rem; color: var(--muted); }
+  .cal-day[data-today="true"] :is(.cal-day-num, .cal-day-week) { color: var(--accent); }
+  .cal-day[data-past="true"] .cal-day-num { color: var(--muted); }
+  .cal-none { margin: 0; padding-block-start: 0.55rem; font-size: 0.875rem; color: var(--muted); }
+  .cal-rows { display: grid; gap: 0.15rem; margin: 0; padding: 0; list-style: none; }
+  .cal-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 0.9rem; padding: 0.45rem 0.6rem; margin-inline: -0.6rem; border-radius: var(--radius-small); }
+  .cal-row:hover { background: var(--raised); }
+  .cal-thumb { width: 2.4rem; }
+  .cal-row-text { display: grid; gap: 0.15rem; min-width: 0; }
+  .cal-row-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
+  .cal-row-line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.8125rem; color: var(--muted); }
+  .cal-row-state { padding: 0.15rem 0.6rem; border-radius: var(--pill); white-space: nowrap; font-size: 0.75rem; font-weight: 500; color: var(--muted); background: var(--raised); }
+  .cal-row-state[data-tone="ok"] { color: var(--ok); background: color-mix(in oklab, var(--ok) 13%, transparent); }
+  .cal-row-state[data-tone="warn"] { color: var(--warn); background: color-mix(in oklab, var(--warn) 13%, transparent); }
+  .cal-row-state[data-tone="accent"] { color: var(--text); background: color-mix(in oklab, var(--accent) 18%, transparent); }
+  .cal-row-state[data-tone="bad"] { color: var(--bad); background: color-mix(in oklab, var(--bad) 13%, transparent); }
+  .cal-row:is([data-secondary="true"], [data-followed="false"]) .cal-row-title { color: var(--muted); }
+  .cal-sheet { margin-top: 0.25rem; }
+  .cal-earlier { margin-bottom: 0.5rem; padding-bottom: 0.4rem; border-block-end: 1px solid var(--line); }
+  .cal-earlier > summary { display: flex; align-items: center; gap: 0.5rem; width: fit-content; padding: 0.5rem 0; list-style: none; }
+  .cal-earlier > summary::-webkit-details-marker { display: none; }
+  .cal-earlier > summary .icon { width: 0.95rem; height: 0.95rem; transition: rotate 0.2s var(--ease); }
+  .cal-earlier[open] > summary .icon { rotate: 90deg; }
+  .cal-earlier-count { font-size: 0.75rem; color: var(--subtle); }
+  .cal-empty { padding: 2.5rem 0; }
+
+  /* What the marks say, and what the calendar cannot show. */
+  .calendar-foot { display: grid; gap: 0.6rem; margin-top: 1.2rem; font-size: 0.8125rem; color: var(--muted); }
+  .calendar-foot p { max-width: 75ch; margin: 0; line-height: 1.6; }
+  .cal-legend { display: flex; flex-wrap: wrap; gap: 0.4rem 1.1rem; margin: 0; padding: 0; list-style: none; }
+  .cal-legend li { display: inline-flex; align-items: center; gap: 0.45rem; }
+}
+
+@layer responsive {
+  /* A narrow grid keeps its squares and gives the titles less room. */
+  /* Below a wide screen, what comes out goes under the name. */
+  @container calendar (max-width: 80rem) {
+    .cal-grid td { height: 7.5rem; padding: 0.35rem; }
+    .cal-item { grid-template-columns: auto minmax(0, 1fr); align-items: baseline; column-gap: 0.4rem; padding-inline: 0.3rem; }
+    .cal-item .cal-mark { align-self: start; margin-top: 0.4em; }
+    .cal-code { grid-column: 2; overflow: hidden; text-overflow: ellipsis; }
+  }
+  @container calendar (max-width: 44rem) {
+    .cal-grid th { padding-inline: 0.3rem; }
+    .cal-grid td { height: 6.5rem; padding: 0.25rem; }
+    .cal-item { column-gap: 0.3rem; padding-inline: 0.2rem; font-size: 0.75rem; }
+    .cal-num { min-width: 1.5rem; height: 1.5rem; font-size: 0.8125rem; }
+  }
+  @media (max-width: 40rem) {
+    .calendar-bar { gap: 0.9rem; }
+    .calendar-month { width: 100%; justify-content: space-between; }
+    .calendar-month h2 { min-width: 0; font-size: 1.375rem; }
+    .calendar-bar .tool-right > .tabs { display: flex; width: 100%; }
+    .calendar-bar .tool-right > .tabs > button { flex: 1 0 auto; padding-inline: 0.75rem; }
+    /* A phone shows the agenda only. */
+    #view-calendar .view-toggle { display: none; }
+    .cal-day { grid-template-columns: minmax(0, 1fr); gap: 0.55rem; padding: 0.9rem 0; scroll-margin-top: 4.75rem; }
+    .cal-day-head { padding: 0; }
+    .cal-day-num { font-size: 1.375rem; }
+    .cal-row { gap: 0.75rem; }
+    .cal-row-state { padding-inline: 0.5rem; }
+    /* Seven places in the bottom bar: smaller words, so each keeps its own. */
+    .mobile-nav:has(> a:nth-child(7)) a { padding-inline: 0; font-size: 0.6875rem; }
+    .mobile-nav .nav-link > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  }
+}
+
+@layer modern {
+  .cal-grid tbody tr:first-child td:first-child { border-start-start-radius: var(--radius); }
+  .cal-grid tbody tr:first-child td:last-child { border-start-end-radius: var(--radius); }
+  .cal-grid tbody tr:last-child td:first-child { border-end-start-radius: var(--radius); }
+  .cal-grid tbody tr:last-child td:last-child { border-end-end-radius: var(--radius); }
+  @media (pointer: coarse) {
+    .cal-more { min-height: 2rem; }
+    .cal-row { min-height: 3.25rem; }
+  }
+}
+
+@layer motion {
+  @media (prefers-reduced-motion: no-preference) {
+    .cal-item, .cal-row, .cal-more { transition: background-color 0.2s, color 0.2s; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .cal-earlier > summary .icon { transition: none; }
+  }
+}

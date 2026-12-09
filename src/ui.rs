@@ -40,6 +40,7 @@ macro_rules! modules {
 
 /// The native modules `app.js` imports, served by name only.
 const MODULES: &[(&str, &str)] = modules![
+    "calendar",
     "cat",
     "components",
     "damaged",
