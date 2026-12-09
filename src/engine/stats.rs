@@ -390,6 +390,7 @@ mod tests {
             at: now + 1,
             checked_at: now,
             basis: "digital".into(),
+            theatrical_at: None,
         });
         assert_eq!(CATEGORIES[category(&job, now)], "not_yet_available");
         assert_eq!(CATEGORIES[category(&job, now + 1)], "wanted");

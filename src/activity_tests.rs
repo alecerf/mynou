@@ -305,6 +305,7 @@ fn stuck_requests_are_grouped_by_what_holds_them_back() {
         at: NOW + 30 * DAY,
         checked_at: NOW,
         basis: "digital".into(),
+        theatrical_at: None,
     });
     assert_eq!(classify(&later, NOW), ("attention", "not_released"));
     let mut failed = job("episode", 12);
@@ -588,6 +589,7 @@ fn upcoming_films_are_wanted_films_by_their_release_day() {
             at: NOW + days * DAY,
             checked_at: NOW,
             basis: "digital".into(),
+            theatrical_at: None,
         });
         film
     };

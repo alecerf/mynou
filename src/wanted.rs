@@ -54,6 +54,9 @@ pub struct Availability {
     pub checked_at: u64,
     /// Which date `at` comes from.
     pub basis: String,
+    /// The start of the day of the first cinema release, when TMDB knows
+    /// one; absent from what was read before it was kept.
+    pub theatrical_at: Option<u64>,
 }
 
 /// Where an availability date comes from: the earliest digital, physical or
@@ -75,6 +78,9 @@ impl Availability {
         value.insert("at", self.at.to_string());
         value.insert("checked_at", self.checked_at.to_string());
         value.insert("basis", self.basis.clone());
+        if let Some(at) = self.theatrical_at {
+            value.insert("theatrical_at", at.to_string());
+        }
         value
     }
 
@@ -95,6 +101,10 @@ impl Availability {
             at: time("at")?,
             checked_at: time("checked_at")?,
             basis: basis.into(),
+            theatrical_at: match value.get("theatrical_at") {
+                None => None,
+                Some(_) => Some(time("theatrical_at")?),
+            },
         })
     }
 }
@@ -133,6 +143,7 @@ pub(crate) fn availability(details: &Value, delay_days: u32, checked_at: u64) ->
         }
     }
     let delay = u64::from(delay_days) * DAY;
+    let cinema = theatrical;
     let theatrical = theatrical.map(|at| (at.saturating_add(delay), "theatrical"));
     let (at, basis) = match (home, theatrical) {
         (Some(home), Some(theatrical)) => {
@@ -153,6 +164,7 @@ pub(crate) fn availability(details: &Value, delay_days: u32, checked_at: u64) ->
         at,
         checked_at,
         basis: basis.into(),
+        theatrical_at: cinema,
     }
 }
 
@@ -448,6 +460,7 @@ pub(crate) mod tests {
             at: 10,
             checked_at: 9,
             basis: "theatrical".into(),
+            theatrical_at: Some(4),
         });
         assert_eq!(Job::from_json(&wanted.to_json()).unwrap(), wanted);
         assert!(available(&wanted, 10) && !available(&wanted, 9));
@@ -485,6 +498,8 @@ pub(crate) mod tests {
             (found.at, found.basis.as_str(), found.checked_at),
             (at("2026-02-20"), "physical", 5)
         );
+        // The first cinema release is kept beside it, without the delay.
+        assert_eq!(found.theatrical_at, Some(at("2026-01-10")));
         // A home release later than theatrical plus the delay waits no longer.
         let found = availability(&film, 30, 5);
         assert_eq!(
@@ -495,12 +510,13 @@ pub(crate) mod tests {
         let cinema = details(None, &[("FR", 2, "2026-05-01"), ("US", 3, "2026-04-01")]);
         let found = availability(&cinema, 90, 0);
         assert_eq!(
-            (found.at, found.basis.as_str()),
-            (at("2026-06-30"), "theatrical")
+            (found.at, found.basis.as_str(), found.theatrical_at),
+            (at("2026-06-30"), "theatrical", Some(at("2026-04-01")))
         );
         // A TV film is out on its broadcast.
         let tv = details(None, &[("GB", 6, "2025-12-24")]);
-        assert_eq!(availability(&tv, 90, 0).basis, "tv");
+        let found = availability(&tv, 90, 0);
+        assert_eq!((found.basis.as_str(), found.theatrical_at), ("tv", None));
         // Premieres alone fall back to the release date plus the delay.
         let festival = details(Some("2026-01-01"), &[("FR", 1, "2025-05-20")]);
         let found = availability(&festival, 10, 0);
@@ -517,12 +533,20 @@ pub(crate) mod tests {
 
     #[test]
     fn availability_round_trips_and_refuses_unknown_bases() {
-        let known = Availability {
+        let mut known = Availability {
             at: 1_800_000_000,
             checked_at: 1_700_000_000,
             basis: "digital".into(),
+            theatrical_at: None,
         };
         assert_eq!(Availability::from_json(&known.to_json()).unwrap(), known);
+        // A cinema date is kept when known; a record without one still reads.
+        assert!(known.to_json().get("theatrical_at").is_none());
+        known.theatrical_at = Some(1_790_000_000);
+        assert_eq!(Availability::from_json(&known.to_json()).unwrap(), known);
+        let mut value = known.to_json();
+        value.insert("theatrical_at", "soon");
+        assert!(Availability::from_json(&value).is_err());
         let mut value = known.to_json();
         value.insert("basis", "rumour");
         assert!(Availability::from_json(&value).is_err());

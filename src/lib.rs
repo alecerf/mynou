@@ -3,6 +3,7 @@
 pub mod access;
 pub mod activity;
 pub mod bencode;
+pub mod calendar;
 pub mod config;
 pub mod crypto;
 pub mod date;
