@@ -28,6 +28,7 @@
   <link rel="modulepreload" href="/js/history.js">
   <link rel="modulepreload" href="/js/title.js">
   <link rel="modulepreload" href="/js/library.js">
+  <link rel="modulepreload" href="/js/calendar.js">
   <link rel="modulepreload" href="/js/jobs.js">
   <link rel="modulepreload" href="/js/transfers.js">
   <link rel="modulepreload" href="/js/pane.js">
@@ -44,6 +45,7 @@
 <body>
   <svg class="sprite" aria-hidden="true"><defs>
     <symbol id="i-library" viewBox="0 0 24 24"><rect x="3" y="4" width="7" height="16" rx="1.5"/><path d="M14 4h6v16h-6zM6 8h1M16 8h2"/></symbol>
+    <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2.5"/><path d="M3 10h18M8 3v4M16 3v4M7.5 14h2M11 14h2M14.5 14h2M7.5 17.5h2M11 17.5h2"/></symbol>
     <symbol id="i-series" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="14" rx="3"/><path d="m8 2 4 4 4-4M10 11v5l4-2.5Z"/></symbol>
     <symbol id="i-requests" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-jobs" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></symbol>
@@ -211,6 +213,38 @@
           </div>
         </div>
         <div id="library-title" class="title-page" hidden></div>
+      </section>
+
+      <section id="view-calendar" class="view calendar" aria-labelledby="t-calendar" hidden>
+        <header class="page-heading">
+          <div>
+            <h1 id="t-calendar">Calendar</h1>
+          </div>
+        </header>
+        <div class="calendar-bar">
+          <div class="calendar-month">
+            <h2 id="calendar-month" aria-live="polite"></h2>
+            <div class="calendar-steps">
+              <a id="calendar-prev" class="icon-button" href="#calendar" aria-label="Previous month" title="Previous month"><svg class="icon flip" aria-hidden="true"><use href="#i-chevron"></use></svg></a>
+              <a id="calendar-next" class="icon-button" href="#calendar" aria-label="Next month" title="Next month"><svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></a>
+              <button type="button" id="calendar-today" class="secondary small">Today</button>
+            </div>
+          </div>
+          <div class="tool-right">
+            <div id="calendar-kinds" class="tabs" role="group" aria-label="Kind">
+              <button type="button" data-kind="" aria-pressed="true">Everything <span></span></button>
+              <button type="button" data-kind="movie" aria-pressed="false">Films <span></span></button>
+              <button type="button" data-kind="series" aria-pressed="false">Series <span></span></button>
+            </div>
+            <div class="view-toggle" role="group" aria-label="Layout">
+              <button type="button" class="icon-button" data-layout="month" aria-pressed="true" aria-label="Month" title="Month"><svg class="icon" aria-hidden="true"><use href="#i-calendar"></use></svg></button>
+              <button type="button" class="icon-button" data-layout="agenda" aria-pressed="false" aria-label="Agenda" title="Agenda"><svg class="icon" aria-hidden="true"><use href="#i-list"></use></svg></button>
+            </div>
+          </div>
+        </div>
+        <p id="calendar-keys" class="visually-hidden">Arrow keys move between days, Page Up and Page Down between months. Enter goes to the titles of a day, Escape back to the day.</p>
+        <div id="calendar-body" class="calendar-body"></div>
+        <footer id="calendar-foot" class="calendar-foot"></footer>
       </section>
 
       <section id="view-requests" class="view" aria-labelledby="t-request" hidden>
