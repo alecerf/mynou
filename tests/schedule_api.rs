@@ -264,8 +264,11 @@ fn the_schedule_lists_every_task_and_each_watched_feed() {
     assert_eq!(text(ok, "state"), Some("scheduled"));
     assert_eq!(text(ok, "last_outcome"), Some("ok"));
     assert_eq!(seconds(ok, "interval_secs"), Some(600));
+    // The next poll counts from the end of the last one, which a loaded
+    // machine may finish a second or more after it started.
     let last = seconds(ok, "last_run_at").unwrap();
-    assert_eq!(seconds(ok, "next_run_at"), Some(last + 600));
+    let next = seconds(ok, "next_run_at").unwrap();
+    assert!((last + 600..=last + 605).contains(&next), "{last} {next}");
     // The other one failed: it tries again within its first backoff.
     let down = by_id("feed-down");
     assert_eq!(text(down, "state"), Some("backoff"));
@@ -277,7 +280,7 @@ fn the_schedule_lists_every_task_and_each_watched_feed() {
         (failed + 1..=failed + 31).contains(&retry),
         "{failed} {retry}"
     );
-    assert_eq!(seconds(feeds, "next_run_at"), Some(retry.min(last + 600)));
+    assert_eq!(seconds(feeds, "next_run_at"), Some(retry.min(next)));
 
     // Always-on work has no next time; work that is off says why.
     let requests = task(&current, "requests");
