@@ -949,16 +949,52 @@ downloads on.
 </details>
 
 <details>
+<summary><strong>When does Mynou do its background work next?</strong></summary>
+
+`GET /api/schedule` answers what **Background work** on the Status page
+shows: `now`, the service's clock, and `tasks`, always in the same order:
+`requests`, `feeds`, `cross_seed`, `wanted`, `series`, `library`,
+`watchlists`, `transfers`, `irc`, `cross_seed_scan`, `season_folders` and
+`update`. Each task has its `id`, a `label`, `interval_secs` (how often it
+runs, null when no timer drives it), `last_run_at`, `last_outcome` (`ok` or
+`failed`, or a feed's own outcome such as `rate_limited`), `next_run_at`,
+`state` and `reason`. Times are Unix seconds, and null when there is none.
+`state` is one of:
+
+- `scheduled`: it runs at `next_run_at`. That time may be a little past: the
+  loops look about once a minute.
+- `running`: a pass runs now.
+- `continuous`: always on, with no next time, such as the requests, the
+  transfers or a connected IRC channel.
+- `idle`: nothing to do until something comes; `reason` says what.
+- `off`: off in the settings, or not running; `reason` says why.
+- `waiting`: held by something else, such as the VPN or the checks at start;
+  `reason` names it.
+- `backoff`: it failed lately, and tries again at `next_run_at`.
+
+While they are on, `feeds`, `cross_seed` and `irc` list their `sources` too,
+one per indexer or channel, each with its `id`, `name` and the same fields:
+the task runs next when its first source does. For `wanted`, `series` and
+`library`, `interval_secs` is how often each title or series is looked at
+again, and `next_run_at` when the first one is due, or the next turn of the
+loop while some already are. The schedule only reads what Mynou keeps in
+memory and its scheduling indexes: it never waits for a busy store, lists no
+folder and reaches no network. `GET /api/irc` also gives each channel's
+`health.retry_at`, when it connects again after a failure.
+</details>
+
+<details>
 <summary><strong>Something is wrong: what do I send?</strong></summary>
 
 A report: **Download a report** at the top of the Status page, or
 `GET /api/report`. It is one `.tar` file, `mynou-report-YYYY-MM-DD.tar`, that
 holds every log file, the 30 days of archive included; the Mynou version and
 build, and the system it runs on; and what Mynou showed of its state when the
-report was made (status, settings, quality profiles, VPN, update, jobs,
-transfers, library, series, sources, requesters and statistics, as JSON).
-Tokens, keys and passwords are hidden there too. `README.txt` inside sums it
-up. Attach the file to an issue, or send it to whoever helps you.
+report was made (status, background schedule, settings, quality profiles,
+VPN, update, jobs, transfers, library, series, sources, requesters and
+statistics, as JSON). Tokens, keys and passwords are hidden there too.
+`README.txt` inside sums it up. Attach the file to an issue, or send it to
+whoever helps you.
 </details>
 
 <details>

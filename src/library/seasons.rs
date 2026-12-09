@@ -38,7 +38,7 @@ use std::{
 /// The first pass after the start: imports a stop interrupted go first.
 const FIRST_PASS: Duration = Duration::from_secs(5 * 60);
 /// How often the library is looked through again.
-const PASS_EVERY: Duration = Duration::from_secs(6 * 3600);
+pub(crate) const PASS_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// How soon a folder kept for work under way is tried again.
 const BUSY_RETRY: Duration = Duration::from_secs(10 * 60);
 /// Library entries one pass reads at most.
@@ -196,25 +196,31 @@ impl Engine {
             match pass.next {
                 None => {
                     pass.next = Some(Instant::now() + FIRST_PASS);
+                    self.passes.wake("season_folders", FIRST_PASS);
                     return;
                 }
                 Some(at) if at > Instant::now() => return,
                 Some(_) => {}
             }
         }
-        let busy = match self.season_folder_pass() {
-            Ok(outcomes) => outcomes
-                .values()
-                .any(|outcome| matches!(outcome, Outcome::Kept { busy: true, .. })),
+        self.passes.begin("season_folders");
+        let (busy, ok) = match self.season_folder_pass() {
+            Ok(outcomes) => (
+                outcomes
+                    .values()
+                    .any(|outcome| matches!(outcome, Outcome::Kept { busy: true, .. })),
+                true,
+            ),
             Err(error) => {
                 crate::warn!("Library: the season folders were not looked through: {error}");
-                true
+                (true, false)
             }
         };
         let wait = if busy { BUSY_RETRY } else { PASS_EVERY };
         if let Ok(mut pass) = lock(&self.season_pass) {
             pass.next = Some(Instant::now() + wait);
         }
+        self.passes.end("season_folders", ok, wait);
     }
 
     /// Renames each season folder Mynou named unlike the other season

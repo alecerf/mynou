@@ -8,6 +8,9 @@ mod readings;
 #[cfg(test)]
 mod refusal_tests;
 mod rows;
+pub(crate) mod schedule;
+#[cfg(test)]
+mod schedule_tests;
 mod startup;
 #[cfg(test)]
 mod startup_tests;
@@ -166,6 +169,8 @@ pub struct Engine {
     pub(crate) import_gate: RwLock<()>,
     /// Leaf lock: when the season folders are looked through next.
     pub(crate) season_pass: Mutex<crate::library::SeasonPass>,
+    /// Leaf lock: the passes the worker loops recorded, for the schedule.
+    pub(crate) passes: schedule::Passes,
     pub last_series_error: Mutex<Option<String>>,
     /// The saved settings document, so that reading it never waits for storage.
     pub(crate) saved_settings: Mutex<Option<crate::json::Value>>,
@@ -562,6 +567,7 @@ impl Engine {
             library_titles: Mutex::default(),
             import_gate: RwLock::default(),
             season_pass: Mutex::default(),
+            passes: schedule::Passes::default(),
             last_series_error: Mutex::new(None),
             saved_settings: Mutex::new(saved_settings),
             pending_settings: Mutex::new(None),
@@ -1347,6 +1353,7 @@ impl Engine {
             let mut parts = Vec::new();
             engine.maintain_manual_torrents();
             engine.spawn_workers(&mut parts);
+            engine.passes.workers_started();
             // Workers stop with the engine; a poisoned list leaves them so.
             if let Ok(mut threads) = started.lock() {
                 threads.extend(parts);
@@ -1407,6 +1414,7 @@ impl Engine {
             handles.push(thread::spawn(move || {
                 let mut deferred = false;
                 while !engine.stopped.load(Ordering::Acquire) {
+                    engine.passes.wake("update", schedule::PAUSE);
                     if !engine.config().updates_automatic {
                         engine.wait(60_000);
                         continue;
@@ -1440,7 +1448,11 @@ impl Engine {
             let engine = self.clone();
             handles.push(thread::spawn(move || {
                 while !engine.stopped.load(Ordering::Acquire) {
+                    engine.passes.begin("series");
                     let error = engine.refresh_series_due().err();
+                    engine
+                        .passes
+                        .end("series", error.is_none(), schedule::PAUSE);
                     note_error(&engine.last_series_error, "Series refresh", error);
                     engine.wait(60_000);
                 }
@@ -1467,7 +1479,11 @@ impl Engine {
             let engine = self.clone();
             handles.push(thread::spawn(move || {
                 while !engine.stopped.load(Ordering::Acquire) {
+                    engine.passes.begin("watchlists");
                     let result = engine.sweep_watchlists();
+                    engine
+                        .passes
+                        .end("watchlists", result.is_ok(), schedule::PAUSE);
                     if matches!(result, Ok((_, true))) {
                         engine.last_sync_at.store(store::now(), Ordering::Release);
                     }
@@ -1493,7 +1509,11 @@ impl Engine {
                         engine.wait(1_000);
                         continue;
                     }
+                    engine.passes.begin("library");
                     let error = engine.check_due_upgrades().err();
+                    engine
+                        .passes
+                        .end("library", error.is_none(), schedule::PAUSE);
                     note_error(&engine.last_upgrade_error, "Upgrade check", error);
                     engine.wait(60_000);
                 }

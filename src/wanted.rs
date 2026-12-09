@@ -386,6 +386,7 @@ pub(crate) fn start(engine: &Arc<Engine>, handles: &mut Vec<JoinHandle<()>>) {
         // A restart starts with a pause: it never searches at once.
         let mut delay = spacing(&engine.config().wanted).min(IDLE);
         while !engine.stopped.load(Ordering::Acquire) {
+            engine.passes.wake("wanted", delay);
             engine.wait(delay.as_millis() as u64);
             if engine.stopped.load(Ordering::Acquire) {
                 break;
@@ -393,7 +394,10 @@ pub(crate) fn start(engine: &Arc<Engine>, handles: &mut Vec<JoinHandle<()>>) {
             // Read at each turn: the settings may change while Mynou runs.
             let spacing = spacing(&engine.config().wanted);
             delay = match engine.wanted_turn(&mut in_flight) {
-                Ok(true) => spacing,
+                Ok(true) => {
+                    engine.passes.ran("wanted", true);
+                    spacing
+                }
                 Ok(false) => IDLE.min(spacing),
                 Err(error) => {
                     crate::error!("Wanted titles: {error}");

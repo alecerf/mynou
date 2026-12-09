@@ -6,6 +6,7 @@ mod engine;
 mod numbering;
 mod storage;
 use crate::{Result, date, integrations::report_text, json::Value, store::Request};
+pub(crate) use engine::INTERVAL as REFRESH_SECS;
 pub use engine::{CalendarQuery, SeriesPageQuery};
 pub use numbering::{NumberingChoice, NumberingRequest};
 use std::collections::{BTreeMap, BTreeSet};

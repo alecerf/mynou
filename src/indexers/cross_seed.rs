@@ -15,7 +15,10 @@ mod tests;
 use crate::{
     Result,
     config::Source,
-    engine::{Engine, lock},
+    engine::{
+        Engine, lock,
+        schedule::{self, State as ScheduleState, Task},
+    },
     integrations::{self, Offer},
     json::Value,
     torrent::{CandidateLayout, CrossSeedRequest, LINK_OTHER_DISK, LINK_TAKEN, ReuseSource},
@@ -85,6 +88,10 @@ pub(crate) struct Runtime {
     /// never kept itself.
     links: BTreeMap<(String, [u8; 20]), Instant>,
     next_scan: Option<Instant>,
+    /// When each source's feed was last read, and how that went.
+    last_feed: BTreeMap<String, (u64, &'static str)>,
+    /// When the scanned folders were last listed.
+    last_scan_at: Option<u64>,
     /// The scanned folders' entries that no transfer held when listed.
     scanned: Vec<Scanned>,
     last_pass_at: Option<u64>,
@@ -863,6 +870,7 @@ impl Engine {
         if !run.dry_run {
             let mut runtime = lock(&self.cross_seed_runtime)?;
             runtime.next_scan = Some(now + Duration::from_secs(interval));
+            runtime.last_scan_at = Some(crate::store::now());
             runtime.scanned = scanned.clone();
         }
         Ok(Some(scanned))
@@ -910,6 +918,8 @@ impl Engine {
             };
             if let Ok(mut runtime) = lock(&self.cross_seed_runtime) {
                 runtime.next_feed.insert(indexer.clone(), now + wait);
+                let read = (crate::store::now(), feed);
+                runtime.last_feed.insert(indexer.clone(), read);
             }
         }
         // After a failed search the source rests, as after a failed feed
@@ -1589,6 +1599,66 @@ impl Engine {
         }
     }
 
+    /// Each source's feed for the schedule: read every interval, or five
+    /// minutes after a read that failed. A feed not read since the start is
+    /// read at the next pass, `next_pass`.
+    pub(crate) fn cross_seed_schedule(
+        &self,
+        config: &crate::config::Config,
+        now: u64,
+        clock: Instant,
+        next_pass: Option<u64>,
+    ) -> Result<Vec<Task>> {
+        let runtime = lock(&self.cross_seed_runtime)?;
+        let mut tasks = Vec::new();
+        for (id, source) in Self::cross_seed_sources(config, None) {
+            let settings = source.options.cross_seed;
+            let read = runtime.last_feed.get(&id);
+            let task = Task::new(id.clone(), integrations::report_text(&source.name, 128))
+                .every(settings.interval_secs)
+                .last(
+                    read.map_or(0, |(at, _)| *at),
+                    read.map(|(_, outcome)| *outcome),
+                );
+            let task = if !settings.feed {
+                task.hold(
+                    ScheduleState::Off,
+                    "It only searches when a transfer completes",
+                )
+            } else if !source.options.effective_enabled() {
+                task.hold(ScheduleState::Off, "The indexer is paused or off")
+            } else {
+                let mut task = task;
+                let next = runtime.next_feed.get(&id);
+                task.next_run_at = next
+                    .map(|at| schedule::unix(*at, clock, now))
+                    .or(next_pass)
+                    .or(Some(now));
+                if read
+                    .is_some_and(|(_, outcome)| !matches!(*outcome, "ok" | "pending" | "stopped"))
+                {
+                    task.state = ScheduleState::Backoff;
+                    task.reason = Some("The last read failed".to_owned());
+                }
+                task
+            };
+            tasks.push(task);
+        }
+        Ok(tasks)
+    }
+
+    /// When the scanned folders are listed next, if known, and when they
+    /// last were.
+    pub(crate) fn cross_seed_scan_schedule(
+        &self,
+        now: u64,
+        clock: Instant,
+    ) -> Result<(Option<u64>, Option<u64>)> {
+        let runtime = lock(&self.cross_seed_runtime)?;
+        let next = runtime.next_scan.map(|at| schedule::unix(at, clock, now));
+        Ok((next, runtime.last_scan_at))
+    }
+
     /// Configuration, schedule, counters and recent outcomes; no titles or URLs.
     pub fn cross_seed_status(&self) -> Result<Value> {
         let mut store = lock(&self.cross_seed_store)?;
@@ -1689,6 +1759,7 @@ pub(crate) fn start(engine: &Arc<Engine>, handles: &mut Vec<JoinHandle<()>>) {
             if Instant::now() >= next && !engine.starting.load(Ordering::Acquire) {
                 let _ = engine.cross_seed_discover(&Run::default());
                 next = Instant::now() + PASS_INTERVAL;
+                engine.passes.wake("cross_seed", PASS_INTERVAL);
             }
             engine.wait(1000);
         }

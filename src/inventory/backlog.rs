@@ -184,6 +184,26 @@ pub(crate) fn due(index: &mut Index, table: u8, until: Option<u64>) -> Result<Du
     })
 }
 
+/// The first due time of `table` from `from` on, up to `until` included when
+/// it is given, where each key holds its due time as [`due`] reads it. One
+/// range summary, whose first key holds it; no record is read.
+pub(crate) fn first_due(
+    index: &mut Index,
+    table: u8,
+    from: u64,
+    until: Option<u64>,
+) -> Result<Option<u64>> {
+    let start = time_key(table, from);
+    let end = match until.and_then(|until| until.checked_add(1)) {
+        Some(after) => Some(time_key(table, after)),
+        None => table.checked_add(1).map(key),
+    };
+    if until.is_some_and(|until| until < from) || end.is_some_and(|end| end <= start) {
+        return Ok(None);
+    }
+    Ok(index.range_summary(start, end)?.first.as_ref().map(time))
+}
+
 pub(crate) fn report(unit: &str, at: u64, due: Due, last: Option<u64>) -> Value {
     let number = |v: Option<u64>| v.map_or(Value::Null, |v| v.to_string().into());
     let mut value = Value::object();
@@ -433,6 +453,35 @@ mod tests {
         assert_eq!(value.get("oldest_due_age_secs"), Some(&Value::from("50")));
         let due = super::due(&mut index, DUE, None).unwrap();
         assert_eq!(due.count, 2);
+    }
+
+    #[test]
+    fn the_first_due_time_of_a_window_comes_from_one_summary() {
+        let directory = Directory::new();
+        let mut index = Index::create(&directory.0).unwrap();
+        prepare(&mut index, key(1), key(2)).unwrap();
+        let mut changes = Vec::new();
+        for (n, at) in [(1, 0), (2, 50), (3, 200), (4, u64::MAX)] {
+            changes.push(Change::PutInline(id(n), vec![1]));
+            maintain(&mut index, &mut changes, &id(n), true, at).unwrap();
+        }
+        index.commit(changes).unwrap();
+        let mut first = |from, until| first_due(&mut index, DUE, from, until).unwrap();
+        assert_eq!(first(0, None), Some(0));
+        assert_eq!(first(1, None), Some(50));
+        assert_eq!(first(51, None), Some(200));
+        assert_eq!(first(201, None), Some(u64::MAX));
+        assert_eq!(first(51, Some(199)), None);
+        assert_eq!(first(51, Some(200)), Some(200));
+        assert_eq!(first(201, Some(u64::MAX)), Some(u64::MAX));
+        // An empty window, and one that ends before it starts.
+        assert_eq!(first(201, Some(300)), None);
+        assert_eq!(first(300, Some(100)), None);
+        // Another table holds nothing of these.
+        assert_eq!(
+            first_due(&mut index, RETIRED_UNKNOWN, 0, None).unwrap(),
+            None
+        );
     }
 
     /// The jobs unit as status saw it: twenty jobs due at once, and no claim

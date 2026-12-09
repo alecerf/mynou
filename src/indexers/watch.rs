@@ -5,7 +5,11 @@ use super::feed;
 use crate::{
     Result,
     config::{Config, Source},
-    engine::{Engine, lock, try_lock},
+    engine::{
+        Engine, lock,
+        schedule::{State as ScheduleState, Task},
+        try_lock,
+    },
     integrations::{self, FeedEntry, WatchCandidate},
     json::Value,
     pack::FeedPack,
@@ -58,6 +62,8 @@ impl Runtime {
 struct State {
     next_due: Option<Instant>,
     next_due_at: Option<u64>,
+    /// A poll of the source is under way.
+    polling: bool,
     outcome: &'static str,
     last_attempt_at: u64,
     polls: u64,
@@ -239,6 +245,53 @@ impl Engine {
         }
         Ok(report)
     }
+    /// Each watched indexer's feed for the schedule: read every interval,
+    /// sooner after a capture that still routes, later after failures. A
+    /// source not polled since the start is due from the start.
+    pub(crate) fn feed_schedule(&self, config: &Config) -> Vec<Task> {
+        let Ok(runtime) = lock(&self.feed_runtime) else {
+            return Vec::new();
+        };
+        let mut tasks = Vec::new();
+        for source in config.sources.iter().filter(|s| s.options.watch.enabled) {
+            let id = feed::source_id(source);
+            let state = runtime.sources.get(&id);
+            let outcome = state.map(|s| s.outcome).filter(|o| !o.is_empty());
+            let task = Task::new(id.clone(), integrations::report_text(&source.name, 128))
+                .every(source.options.watch.interval_secs)
+                .last(state.map_or(0, |s| s.last_attempt_at), outcome);
+            let task = if !source.options.watched() {
+                let reason = if source.options.effective_enabled() {
+                    "Kept for seeding and cross-seeds: its releases are not downloaded"
+                } else {
+                    "The indexer is paused or off"
+                };
+                task.hold(ScheduleState::Off, reason)
+            } else {
+                let mut task = task;
+                task.next_run_at = Some(state.map_or(runtime.started_at, |s| {
+                    s.next_due_at.unwrap_or(runtime.started_at)
+                }));
+                match state {
+                    Some(s) if s.polling => task.state = ScheduleState::Running,
+                    Some(s)
+                        if s.consecutive_failures > 0 && !matches!(s.outcome, "ok" | "busy") =>
+                    {
+                        let n = s.consecutive_failures;
+                        task.state = ScheduleState::Backoff;
+                        task.reason = Some(format!(
+                            "{n} failed poll{} in a row",
+                            if n == 1 { "" } else { "s" }
+                        ));
+                    }
+                    _ => {}
+                }
+                task
+            };
+            tasks.push(task);
+        }
+        tasks
+    }
     pub fn feeds_retained(&self, query: &str) -> Result<Value> {
         let (after, limit) = feed::retained_query(query)?;
         lock(&self.feed_store)?.retained(after.as_deref(), limit)
@@ -347,12 +400,16 @@ impl Engine {
     fn poll_source(&self, source: &Source, id: &str) -> Value {
         let at = store::now();
         let mut tally = Tally::default();
+        if let Ok(mut runtime) = lock(&self.feed_runtime) {
+            runtime.sources.entry(id.to_owned()).or_default().polling = true;
+        }
         let outcome = match self.run_poll(source, id, at, &mut tally) {
             Ok(()) => "ok",
             Err(code) => code,
         };
         if let Ok(mut runtime) = lock(&self.feed_runtime) {
             let state = runtime.sources.entry(id.to_owned()).or_default();
+            state.polling = false;
             state.polls = state.polls.saturating_add(1);
             state.last_attempt_at = at;
             state.outcome = outcome;

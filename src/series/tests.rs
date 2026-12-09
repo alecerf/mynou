@@ -984,6 +984,28 @@ fn series_backlog_is_bounded_after_growth_removal_restart_and_clock_boundaries()
 }
 
 #[test]
+fn the_series_schedule_names_the_next_series_due() {
+    let directory = Directory::new();
+    let mut store = SeriesStore::open(&directory.0, false).unwrap();
+    assert_eq!(store.schedule(100).unwrap(), (0, None, None));
+    let mut records: Vec<_> = (0..3).map(|n| record(n, 1, 1, 4)).collect();
+    for (row, at) in records.iter_mut().zip([500, 900, 2_000]) {
+        row.next_check_at = at;
+        store.save(row.clone()).unwrap();
+    }
+    assert_eq!(store.schedule(100).unwrap(), (0, Some(500), None));
+    assert_eq!(store.schedule(500).unwrap(), (1, Some(900), None));
+    assert_eq!(store.schedule(2_000).unwrap(), (3, None, None));
+    store.finish_due_pass(None, Some(1_234)).unwrap();
+    assert_eq!(store.schedule(600).unwrap(), (1, Some(900), Some(1_234)));
+    for now in [0, 499, 500, 899, 900, 1_999, 2_000, u64::MAX] {
+        let due = store.backlog(now).unwrap().get("due").cloned();
+        let (count, _, _) = store.schedule(now).unwrap();
+        assert_eq!(due, Some(Value::from(count.to_string())), "{now}");
+    }
+}
+
+#[test]
 fn series_pass_freshness_advances_only_for_success_and_is_durable() {
     use crate::engine::{Engine, lock};
     let directory = Directory::new();

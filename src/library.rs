@@ -21,7 +21,7 @@ use crate::{
 pub(crate) use check::Check;
 pub use groups::GroupRequest;
 pub(crate) use replace::Replacements;
-pub(crate) use seasons::SeasonPass;
+pub(crate) use seasons::{PASS_EVERY as SEASON_PASS_EVERY, SeasonPass};
 use std::{
     fs,
     path::{Component, Path},

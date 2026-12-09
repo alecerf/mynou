@@ -2867,6 +2867,85 @@ fn library_backlog_matches_interval_edges_and_clock_rollback_scheduling() {
 }
 
 #[test]
+fn library_schedule_agrees_with_the_backlog_and_names_the_next_check() {
+    let directory = Directory::new();
+    let mut store = Store::open(&directory.0).unwrap();
+    assert_eq!(
+        store.library_schedule(100, 60).unwrap(),
+        (false, None, None)
+    );
+    bulk(
+        &mut store,
+        vec![monitored_fixture(1, 100), monitored_fixture(2, 130)],
+    );
+    let before = match &store.backend {
+        Backend::Ready(index) => (index.sequence().unwrap(), index.requests()),
+        _ => unreachable!(),
+    };
+    // Checked at 100 and 130, every minute: the first falls due at 160.
+    assert_eq!(
+        store.library_schedule(130, 60).unwrap(),
+        (false, Some(160), None)
+    );
+    if let Backend::Ready(index) = &store.backend {
+        assert_eq!(
+            index.sequence().unwrap(),
+            before.0,
+            "the schedule wrote storage"
+        );
+        assert!(
+            index.requests() - before.1 <= 5,
+            "the schedule loaded records"
+        );
+    }
+    assert_eq!(
+        store.library_schedule(159, 60).unwrap(),
+        (false, Some(160), None)
+    );
+    assert_eq!(store.library_schedule(160, 60).unwrap(), (true, None, None));
+    // A check time ahead of the clock is due at once, as the backlog counts it.
+    assert!(store.library_schedule(99, 60).unwrap().0);
+    store.finish_library_pass(150).unwrap();
+    assert_eq!(
+        store.library_schedule(140, 60).unwrap(),
+        (false, Some(160), Some(150))
+    );
+    for at in [0, 99, 100, 129, 130, 159, 160, 161, 189, 190, u64::MAX] {
+        for interval in [0, 60, u64::MAX] {
+            let backlog = store.library_backlog(at, interval, true).unwrap();
+            let due = backlog.get("due") != Some(&Value::from("0"));
+            let (scheduled, next, _) = store.library_schedule(at, interval).unwrap();
+            assert_eq!(scheduled, due, "{at} {interval}");
+            assert_eq!(next.is_some(), !due, "{at} {interval}");
+        }
+    }
+    // A title never checked is due at once.
+    bulk(&mut store, vec![monitored_fixture(3, 0)]);
+    assert_eq!(
+        store.library_schedule(140, 60).unwrap(),
+        (true, None, Some(150))
+    );
+}
+
+#[test]
+fn the_wanted_title_searched_first_comes_from_the_wanted_schedule() {
+    let directory = Directory::new();
+    let mut store = Store::open(&directory.0).unwrap();
+    assert_eq!(store.wanted_next().unwrap(), None);
+    let mut first = store.submit(request("Synthetic wanted one")).unwrap();
+    let mut second = store.submit(request("Synthetic wanted two")).unwrap();
+    for (job, at) in [(&mut first, 5_000), (&mut second, 3_000)] {
+        job.state = "wanted".into();
+        job.next_attempt_at = at;
+        store.update(job.clone()).unwrap();
+    }
+    assert_eq!(store.wanted_next().unwrap(), Some(3_000));
+    let searched = store.requeue_wanted(3_000).unwrap().unwrap();
+    assert_eq!(searched.id, second.id);
+    assert_eq!(store.wanted_next().unwrap(), Some(5_000));
+}
+
+#[test]
 fn library_pass_freshness_recovers_at_every_commit_boundary() {
     for fault in [
         Fault::Staged,
