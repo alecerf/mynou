@@ -24,6 +24,9 @@ const DAMAGED_VIEW = ['damaged', 'Damaged files'];
 // The service's health and its log sit at the foot of the sidebar, above the
 // settings, and in the phone's bottom bar.
 export const STATUS_VIEW = ['status', 'Status'];
+// A page has no title on screen: the navigation marks where it is. A page
+// reached from the library marks the library.
+const PLACES = { storage: 'library', exclusions: 'library', damaged: 'library' };
 
 function show(hash) {
   const [base, ...rest] = hash.split('/');
@@ -50,7 +53,9 @@ function show(hash) {
   if (changed) views[from]?.leave?.();
   for (const section of document.querySelectorAll('.view')) section.hidden = section.id !== `view-${name}`;
   for (const link of document.querySelectorAll('a[data-view]')) {
-    if (link.dataset.view === name) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
+    if (link.dataset.view === name) link.setAttribute('aria-current', 'page');
+    else if (link.dataset.view === PLACES[name]) link.setAttribute('aria-current', 'true');
+    else link.removeAttribute('aria-current');
   }
   const title = ORDER.find(([id]) => id === name)[1];
   setCurrentView(name, param);
@@ -62,7 +67,7 @@ function show(hash) {
   scrollTo({ top: 0, behavior: 'instant' });
   // A view rises in from below when it sits further down the menu, and comes
   // down from above when it sits higher. Another page of the same view, such
-  // as a settings page, enters alone under a title that stays.
+  // as a settings page, enters alone beside what stays.
   const index = (id) => ORDER.findIndex(([view]) => view === id);
   Motion.enter(moved ? $(`#view-${name}`) : views[name].page?.() ?? $(`#view-${name}`), moved && index(name) < index(from));
 }

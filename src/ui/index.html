@@ -80,6 +80,7 @@
     <symbol id="i-quality" viewBox="0 0 24 24"><path d="m12 3 2.6 5.6 6.1.7-4.5 4.2 1.2 6L12 16.5 6.6 19.5l1.2-6-4.5-4.2 6.1-.7Z"/></symbol>
     <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4.5 6v5.5c0 4.6 3.1 8 7.5 9.5 4.4-1.5 7.5-4.9 7.5-9.5V6Z"/><path d="m9 12 2 2 4-4"/></symbol>
     <symbol id="i-network" viewBox="0 0 24 24"><path d="M2.5 9a14 14 0 0 1 19 0M5.5 12.5a9.5 9.5 0 0 1 13 0M8.6 16a5 5 0 0 1 6.8 0"/><path d="M12 19.5h.01"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.5h.01"/></symbol>
   </defs></svg>
   <template id="icon-template"><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></template>
@@ -110,17 +111,7 @@
     <main id="main" tabindex="-1">
       <section id="view-library" class="view" aria-labelledby="t-library" hidden>
         <div id="library-list">
-          <header class="page-heading">
-            <div>
-              <h1 id="t-library">Library</h1>
-            </div>
-            <div class="heading-actions">
-              <a class="secondary button-link" href="#storage"><svg class="icon" aria-hidden="true"><use href="#i-storage"></use></svg><span>Free up space</span></a>
-              <a class="secondary button-link" href="#exclusions"><svg class="icon" aria-hidden="true"><use href="#i-block"></use></svg><span>Exclusions</span></a>
-              <a class="secondary button-link" href="#damaged"><svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg><span>Damaged files</span></a>
-              <button type="button" id="check-upgrades" class="secondary"><svg class="icon" aria-hidden="true"><use href="#i-sync"></use></svg><span>Check for upgrades</span></button>
-            </div>
-          </header>
+          <h1 id="t-library" class="visually-hidden">Library</h1>
           <div id="library-summary" class="library-summary" hidden></div>
           <div class="collection-tools">
             <div id="library-tabs" class="tabs" role="group" aria-label="Kind">
@@ -133,6 +124,13 @@
               <div class="view-toggle" role="group" aria-label="Layout">
                 <button type="button" class="icon-button" data-layout="grid" aria-pressed="true" aria-label="Posters" title="Posters"><svg class="icon" aria-hidden="true"><use href="#i-grid"></use></svg></button>
                 <button type="button" class="icon-button" data-layout="table" aria-pressed="false" aria-label="Table" title="Table"><svg class="icon" aria-hidden="true"><use href="#i-list"></use></svg></button>
+              </div>
+              <button type="button" id="library-tools-button" class="icon-button menu-button" popovertarget="library-tools" aria-label="Library tools" title="Free up space, exclusions, damaged files, upgrades"><svg class="icon" aria-hidden="true"><use href="#i-more"></use></svg></button>
+              <div id="library-tools" class="menu" popover aria-label="Library tools">
+                <a href="#storage"><svg class="icon" aria-hidden="true"><use href="#i-storage"></use></svg><span>Free up space</span></a>
+                <a href="#exclusions"><svg class="icon" aria-hidden="true"><use href="#i-block"></use></svg><span>Exclusions</span></a>
+                <a href="#damaged"><svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg><span>Damaged files</span></a>
+                <button type="button" id="check-upgrades"><svg class="icon" aria-hidden="true"><use href="#i-sync"></use></svg><span>Check for upgrades</span></button>
               </div>
             </div>
           </div>
@@ -216,11 +214,7 @@
       </section>
 
       <section id="view-calendar" class="view calendar" aria-labelledby="t-calendar" hidden>
-        <header class="page-heading">
-          <div>
-            <h1 id="t-calendar">Calendar</h1>
-          </div>
-        </header>
+        <h1 id="t-calendar" class="visually-hidden">Calendar</h1>
         <div class="calendar-bar">
           <div class="calendar-month">
             <h2 id="calendar-month" aria-live="polite"></h2>
@@ -248,11 +242,7 @@
       </section>
 
       <section id="view-requests" class="view" aria-labelledby="t-request" hidden>
-        <header class="page-heading">
-          <div>
-            <h1 id="t-request">New request</h1>
-          </div>
-        </header>
+        <h1 id="t-request" class="visually-hidden">New request</h1>
         <form id="request-form" class="finder" autocomplete="off">
           <div id="request-kind" class="tabs" role="group" aria-label="Kind">
             <button type="button" data-kind="movie" aria-pressed="true">Films</button>
@@ -272,38 +262,32 @@
       </section>
 
       <section id="view-jobs" class="view compact" aria-labelledby="t-jobs" hidden>
-        <header class="page-heading">
-          <div>
-            <h1 id="t-jobs">Activity</h1>
-          </div>
-        </header>
+        <h1 id="t-jobs" class="visually-hidden">Activity</h1>
         <div class="activity-bar">
           <div id="activity-tabs" class="tabs" role="group" aria-label="Lists"></div>
+          <div class="activity-choices">
+            <select id="activity-kind" aria-label="Kind"><option value="">Films and episodes</option><option value="movie">Films</option><option value="episode">Episodes</option></select>
+            <select id="activity-period" aria-label="Period"><option value="">Any time</option><option value="day">Last 24 hours</option><option value="week">Last 7 days</option><option value="month">Last 30 days</option><option value="quarter">Last 90 days</option></select>
+            <select id="job-state" aria-label="State" hidden><option value="">All states</option></select>
+            <label class="activity-internal" title="Imports and other bookkeeping Mynou does by itself"><input id="activity-internal" type="checkbox" class="switch"> Internal jobs</label>
+          </div>
+        </div>
+        <div class="activity-find">
+          <label class="filter-search"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><input id="job-filter" type="search" placeholder="Search titles and releases" aria-label="Search titles and releases" spellcheck="false" maxlength="128"></label>
+          <div id="activity-origins" class="chips activity-origins" role="group" aria-label="Who or what asked" hidden></div>
           <p id="activity-meta" class="collection-meta"></p>
         </div>
-        <div class="filters activity-filters">
-          <label class="filter-search"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><input id="job-filter" type="search" placeholder="Search titles and releases" aria-label="Search titles and releases" spellcheck="false" maxlength="128"></label>
-          <select id="activity-kind" aria-label="Kind"><option value="">Films and episodes</option><option value="movie">Films</option><option value="episode">Episodes</option></select>
-          <select id="activity-period" aria-label="Period"><option value="">Any time</option><option value="day">Last 24 hours</option><option value="week">Last 7 days</option><option value="month">Last 30 days</option><option value="quarter">Last 90 days</option></select>
-          <select id="job-state" aria-label="State" hidden><option value="">All states</option></select>
-          <label class="activity-internal" title="Imports and other bookkeeping Mynou does by itself"><input id="activity-internal" type="checkbox" class="switch"> Internal jobs</label>
-        </div>
-        <div id="activity-origins" class="chips activity-origins" role="group" aria-label="Who or what asked" hidden></div>
         <div id="activity-people" class="activity-people" role="group" aria-label="Requesters" hidden></div>
         <div id="jobs-items" class="activity-sections"></div>
         <div class="actions"><button type="button" id="jobs-more" hidden>Show more</button></div>
       </section>
 
       <section id="view-transfers" class="view compact" aria-labelledby="t-transfers" hidden>
-        <header class="page-heading slim">
-          <div>
-            <h1 id="t-transfers">Transfers</h1>
-          </div>
-          <button type="button" id="torrent-add" class="secondary small"><svg class="icon" aria-hidden="true"><use href="#i-requests"></use></svg><span>Add a torrent</span></button>
-        </header>
+        <h1 id="t-transfers" class="visually-hidden">Transfers</h1>
         <div id="tx-console" class="tx-console">
           <div class="tx-toolbar">
             <label class="filter-search tx-search"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><input id="tx-search" type="search" placeholder="Find a transfer" aria-label="Find a transfer by name, title or tracker" maxlength="200" spellcheck="false" autocomplete="off"><kbd aria-hidden="true">/</kbd></label>
+            <button type="button" id="torrent-add" class="secondary small tx-add" title="Add a torrent"><svg class="icon" aria-hidden="true"><use href="#i-requests"></use></svg><span>Add a torrent</span></button>
             <div class="tx-actions" role="toolbar" aria-label="Selected transfers" aria-controls="tx-table">
               <span id="tx-selected" class="tx-selected" aria-live="polite"></span>
               <button type="button" class="secondary small" data-bulk="pause" aria-keyshortcuts="P" title="Pause (P)"><svg class="icon" aria-hidden="true"><use href="#i-pause"></use></svg><span>Pause</span></button>
@@ -341,11 +325,9 @@
       </section>
 
       <section id="view-storage" class="view compact" aria-labelledby="t-storage" hidden>
-        <header class="page-heading">
-          <div>
-            <h1 id="t-storage">Storage</h1>
-          </div>
-          <button type="button" id="storage-refresh" class="secondary"><svg class="icon" aria-hidden="true"><use href="#i-sync"></use></svg><span>Look again</span></button>
+        <header class="page-bar">
+          <div class="crumbs"><a href="#library">Library</a><svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg><h1 id="t-storage">Storage</h1></div>
+          <button type="button" id="storage-refresh" class="secondary small"><svg class="icon" aria-hidden="true"><use href="#i-sync"></use></svg><span>Look again</span></button>
         </header>
         <dl id="storage-summary" class="summary-strip transfer-tiles storage-tiles"></dl>
         <div class="section-heading"><div><h2 id="t-earlier">Earlier versions</h2><p>An upgrade deletes the file it replaces once the new one is in place. Files left here were kept: delete them when you want; Plex is asked to look again.</p></div></div>
@@ -355,11 +337,9 @@
       </section>
 
       <section id="view-exclusions" class="view compact" aria-labelledby="t-exclusions" hidden>
-        <header class="page-heading">
-          <div>
-            <h1 id="t-exclusions">Exclusions</h1>
-          </div>
-          <button type="button" id="exclusions-refresh" class="secondary"><svg class="icon" aria-hidden="true"><use href="#i-sync"></use></svg><span>Look again</span></button>
+        <header class="page-bar">
+          <div class="crumbs"><a href="#library">Library</a><svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg><h1 id="t-exclusions">Exclusions</h1></div>
+          <button type="button" id="exclusions-refresh" class="secondary small"><svg class="icon" aria-hidden="true"><use href="#i-sync"></use></svg><span>Look again</span></button>
         </header>
         <p id="exclusions-meta" class="collection-meta" role="status" hidden></p>
         <ol id="exclusions-items" class="activity-list" aria-labelledby="t-exclusions"></ol>
@@ -367,14 +347,12 @@
       </section>
 
       <section id="view-damaged" class="view compact" aria-labelledby="t-damaged" hidden>
-        <header class="page-heading">
-          <div>
-            <h1 id="t-damaged">Damaged files</h1>
-          </div>
-          <div class="heading-actions">
-            <button type="button" id="damaged-start" class="secondary"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><span>Check the library</span></button>
-            <button type="button" id="damaged-resume" class="secondary" hidden><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>Resume the check</span></button>
-            <button type="button" id="damaged-cancel" class="secondary" hidden><svg class="icon" aria-hidden="true"><use href="#i-pause"></use></svg><span>Cancel the check</span></button>
+        <header class="page-bar">
+          <div class="crumbs"><a href="#library">Library</a><svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg><h1 id="t-damaged">Damaged files</h1></div>
+          <div class="bar-actions">
+            <button type="button" id="damaged-start" class="secondary small"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><span>Check the library</span></button>
+            <button type="button" id="damaged-resume" class="secondary small" hidden><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>Resume the check</span></button>
+            <button type="button" id="damaged-cancel" class="secondary small" hidden><svg class="icon" aria-hidden="true"><use href="#i-pause"></use></svg><span>Cancel the check</span></button>
           </div>
         </header>
         <p id="damaged-meta" class="collection-meta" role="status" hidden></p>
@@ -384,13 +362,11 @@
       </section>
 
       <section id="view-status" class="view compact" aria-labelledby="t-status" hidden>
-        <header class="page-heading slim status-heading">
-          <div class="status-title">
-            <h1 id="t-status">Status</h1>
-            <div id="status-tabs" class="tabs" role="group" aria-label="Status pages">
-              <button type="button" data-tab="health" aria-pressed="true">Health</button>
-              <button type="button" data-tab="logs" aria-pressed="false">Logs</button>
-            </div>
+        <h1 id="t-status" class="visually-hidden">Status</h1>
+        <header class="page-bar status-bar">
+          <div id="status-tabs" class="tabs" role="group" aria-label="Status pages">
+            <button type="button" data-tab="health" aria-pressed="true">Health</button>
+            <button type="button" data-tab="logs" aria-pressed="false">Logs</button>
           </div>
           <div class="log-report">
             <p id="status-report-hint">Something wrong? Send this one file with your message: 30 days of log, the versions and each service’s state, secrets hidden.</p>
@@ -458,12 +434,7 @@
       </section>
 
       <section id="view-settings" class="view compact" aria-labelledby="t-settings" hidden>
-        <header class="page-heading">
-          <div>
-            <h1 id="t-settings">Settings</h1>
-            <p id="settings-state" class="page-status" role="status" hidden></p>
-          </div>
-        </header>
+        <h1 id="t-settings" class="visually-hidden">Settings</h1>
         <div class="settings-layout">
         <div class="settings-side">
           <label class="filter-search settings-search">
@@ -474,6 +445,7 @@
           <nav id="settings-nav" class="settings-nav" aria-label="Settings pages"></nav>
         </div>
         <form id="settings-form" class="settings" autocomplete="off">
+          <p id="settings-state" class="page-status" role="status" hidden></p>
           <p id="settings-no-match" class="settings-no-match" role="status" hidden></p>
           <div id="settings-groups"></div>
           <section class="setting-group" data-page="downloads">

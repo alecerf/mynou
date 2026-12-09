@@ -65,7 +65,7 @@ export const Motion = (() => {
   function nav() {
     const indicator = $('#nav-indicator');
     if (!indicator) return;
-    const selected = $('.sidebar .nav-link[aria-current="page"]');
+    const selected = $('.sidebar .nav-link[aria-current]');
     if (!selected?.offsetParent) { indicator.dataset.state = 'off'; delete indicator.dataset.placed; return; }
     indicator.dataset.state = 'on';
     indicator.style.width = `${selected.offsetWidth}px`;
