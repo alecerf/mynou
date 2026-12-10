@@ -38,8 +38,10 @@ fn a_rate_limit_waits_for_the_source_cooldown_else_a_few_minutes() {
     };
     let deadline = Instant::now() + Duration::from_secs(3);
     let accept = crate::indexers::ACCEPT_METAINFO;
-    let error = crate::indexers::fetch_link(&source, url, accept, deadline).unwrap_err();
+    let (error, status) = crate::indexers::fetch_link(&source, url, accept, deadline).unwrap_err();
     assert_eq!(error, SOURCE_RATE_LIMITED);
+    // A 429's cooldown says more than its status.
+    assert_eq!(status, None);
     let id = crate::indexers::feed::source_id(&source);
     let sources = [source];
     // The runtime rests the source a minute without a Retry-After.

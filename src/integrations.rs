@@ -1845,13 +1845,24 @@ pub(crate) fn indexer_metainfo_before(
     url: &str,
     deadline: Instant,
 ) -> Result<Vec<u8>> {
-    let url = acquisition_url(url, &source.url).map_err(|_| "Indexer: invalid download")?;
+    indexer_metainfo_answer(source, url, deadline).map_err(|(error, _)| error)
+}
+
+/// [`indexer_metainfo_before`], whose error also gives the HTTP status the
+/// link refused the download with, if an answer did, but a 429.
+pub(crate) fn indexer_metainfo_answer(
+    source: &Source,
+    url: &str,
+    deadline: Instant,
+) -> std::result::Result<Vec<u8>, (String, Option<u16>)> {
+    let invalid = || ("Indexer: invalid download".to_owned(), None);
+    let url = acquisition_url(url, &source.url).map_err(|_| invalid())?;
     if url.starts_with("magnet:") {
-        return Err("Indexer: invalid download".into());
+        return Err(invalid());
     }
     let accept = crate::indexers::ACCEPT_METAINFO;
     let response = crate::indexers::fetch_link(source, &url, accept, deadline)?;
-    remaining_search_time(deadline)?;
+    remaining_search_time(deadline).map_err(|error| (error, None))?;
     Ok(response.body)
 }
 
@@ -4117,7 +4128,9 @@ fn feed_response(source: &Source, deadline: Instant) -> std::result::Result<Vec<
 }
 
 /// A release offered for cross-seed discovery. Its URL may carry a credential:
-/// it is used once for the metainfo download and never stored or reported.
+/// it is used for the metainfo download, kept only in the private discovery
+/// index while the offer waits, and never logged or reported.
+#[derive(Clone)]
 pub(crate) struct Offer {
     pub(crate) id: String,
     pub(crate) title: String,

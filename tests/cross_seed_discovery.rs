@@ -40,6 +40,8 @@ struct Indexer {
     /// Exact (encoded) queries answered with 400 Bad Request.
     rejected: Arc<Mutex<BTreeSet<String>>>,
     files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    /// Download keys answered with this status instead.
+    statuses: Arc<Mutex<BTreeMap<String, u16>>>,
     lines: Arc<Mutex<Vec<String>>>,
     failing: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -55,6 +57,7 @@ impl Indexer {
         let queries = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
         let rejected = Arc::new(Mutex::new(BTreeSet::<String>::new()));
         let files = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
+        let statuses = Arc::new(Mutex::new(BTreeMap::<String, u16>::new()));
         let lines = Arc::new(Mutex::new(Vec::new()));
         let failing = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
@@ -68,6 +71,7 @@ impl Indexer {
             failing.clone(),
             stop.clone(),
         );
+        let t = statuses.clone();
         let thread = thread::spawn(move || {
             while !x.load(Ordering::Acquire) {
                 let mut stream = match listener.accept() {
@@ -98,7 +102,9 @@ impl Indexer {
                 l.lock().unwrap().push(line.clone());
                 let target = line.split(' ').nth(1).unwrap_or_default();
                 let mut refused = false;
+                let mut status = None;
                 let (kind, body) = if let Some(name) = target.strip_prefix("/dl/") {
+                    status = t.lock().unwrap().get(name).copied();
                     match d.lock().unwrap().get(name) {
                         Some(bytes) => ("application/x-bittorrent", Some(bytes.clone())),
                         None => ("text/plain", None),
@@ -123,11 +129,12 @@ impl Indexer {
                         Some(f.lock().unwrap().clone().into_bytes()),
                     )
                 };
-                let (status, body) = match body {
+                let (status, body) = match (status, body) {
                     _ if e.load(Ordering::Acquire) => (503, Vec::new()),
                     _ if refused => (400, Vec::new()),
-                    Some(body) => (200, body),
-                    None => (404, Vec::new()),
+                    (Some(status), _) => (status, Vec::new()),
+                    (None, Some(body)) => (200, body),
+                    (None, None) => (404, Vec::new()),
                 };
                 let _ = write!(
                     stream,
@@ -144,6 +151,7 @@ impl Indexer {
             queries,
             rejected,
             files,
+            statuses,
             lines,
             failing,
             stop,
@@ -170,6 +178,24 @@ impl Indexer {
             .iter()
             .filter(|line| line.split(['?', '&', ' ']).any(|part| part == wanted))
             .count()
+    }
+    /// Downloads of this key's link.
+    fn fetched(&self, key: &str) -> usize {
+        let wanted = format!("GET /dl/{key} ");
+        self.lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with(&wanted))
+            .count()
+    }
+    /// Answers this key's link with `status`, or as published with `None`.
+    fn answer(&self, key: &str, status: Option<u16>) {
+        let mut statuses = self.statuses.lock().unwrap();
+        match status {
+            Some(status) => statuses.insert(key.into(), status),
+            None => statuses.remove(key),
+        };
     }
     fn publish(&self, key: &str, metadata: &[u8]) {
         self.files
@@ -1218,6 +1244,312 @@ fn a_scanned_entry_is_found_by_name_and_seeded_where_it_is() {
         .filter_map(|p| p.get("trigger").and_then(Value::as_str))
         .collect();
     assert_eq!(triggers, ["scan"]);
+    drop(engine);
+    drop(f.scratch);
+}
+
+/// How long after a 403 a candidate's `.torrent` is fetched again.
+const RETRY: u64 = 6 * 3_600;
+
+/// The candidates waiting to be fetched again, as the status shows them.
+fn waiting(engine: &Engine) -> Vec<Value> {
+    let status = engine.cross_seed_status().unwrap();
+    let retries = status.get("retries").and_then(Value::as_array).unwrap();
+    assert_eq!(
+        status.get("retries_waiting").and_then(Value::as_u64),
+        Some(retries.len() as u64)
+    );
+    retries.to_vec()
+}
+/// A time of the status, in Unix seconds.
+fn at(value: &Value, key: &str) -> u64 {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|text| text.parse().ok())
+        .unwrap_or_else(|| panic!("missing {key} in {}", json::stringify(value)))
+}
+fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+/// The latest outcome of the status.
+fn latest(engine: &Engine) -> Value {
+    let status = engine.cross_seed_status().unwrap();
+    status.get("recent").and_then(Value::as_array).unwrap()[0].clone()
+}
+fn counted(engine: &Engine, result: &str, reason: &str) -> Option<String> {
+    let status = engine.cross_seed_status().unwrap();
+    let counts = status.get("counts").unwrap();
+    text(counts.get(result)?, reason).map(str::to_owned)
+}
+/// Neither a report nor the status shows the link or its key.
+fn no_link(shown: &[String]) {
+    for text in shown {
+        for leak in ["fixture-secret", "passkey", "/dl/"] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+    }
+}
+
+#[test]
+fn a_torrent_refused_with_403_is_fetched_again_every_six_hours_until_it_comes() {
+    let indexer = Indexer::open();
+    let f = fixture(&indexer);
+    let key = "fresh?passkey=fixture-secret";
+    let (fresh, fresh_id) = metainfo(NAME, &[("ep.mkv", &f.video), ("info.nfo", &f.nfo)], "B");
+    indexer.publish(key, &fresh);
+    // A fresh upload whose .torrent the tracker refuses for now. The feed
+    // and the searches list it.
+    indexer.answer(key, Some(403));
+    *indexer.feed.lock().unwrap() = rss(&[("g1", TITLE, key, None, None)]);
+    *indexer.search.lock().unwrap() = rss(&[("s1", TITLE, key, None, None)]);
+    let engine = open(&f);
+    let mut shown = Vec::new();
+    let mut pass = |run: &Run| {
+        let report = engine.cross_seed_discover(run).unwrap();
+        shown.push(json::stringify(&report));
+        shown.push(json::stringify(&engine.cross_seed_status().unwrap()));
+        report
+    };
+
+    let before = mynou::store::now();
+    let first = pass(&Run::default());
+    let report = json::stringify(&first);
+    // The feed fetched it once; the search of the same pass left it alone.
+    assert_eq!(indexer.fetched(key), 1, "{report}");
+    assert_eq!(number(&first, "searches"), 1, "{report}");
+    assert_eq!(number(&first, "deferred"), 2, "{report}");
+    assert_eq!(number(&first, "rejected"), 0, "{report}");
+    let outcomes = first.get("indexers").and_then(Value::as_array).unwrap()[0]
+        .get("outcomes")
+        .and_then(Value::as_array)
+        .unwrap()
+        .to_vec();
+    assert_eq!(outcomes.len(), 1, "{report}");
+    assert_eq!(text(&outcomes[0], "result"), Some("deferred"));
+    assert_eq!(text(&outcomes[0], "reason"), Some("link_refused_retry"));
+    let retries = waiting(&engine);
+    assert_eq!(retries.len(), 1);
+    let retry = &retries[0];
+    assert_eq!(text(retry, "indexer"), Some("tracker-b"));
+    assert_eq!(text(retry, "trigger"), Some("feed"));
+    assert_eq!(text(retry, "source_transfer_id"), Some(f.source.as_str()));
+    assert_eq!(retry.get("attempts").and_then(Value::as_u64), Some(1));
+    let first_at = at(retry, "first_refused_at");
+    assert!(first_at >= before && first_at <= mynou::store::now());
+    assert_eq!(at(retry, "next_retry_at"), first_at + RETRY);
+    let status = engine.cross_seed_status().unwrap();
+    let source = &status.get("indexers").and_then(Value::as_array).unwrap()[0];
+    assert_eq!(
+        source.get("retries_waiting").and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(at(source, "next_retry_at"), first_at + RETRY);
+    // The feed remembers the entry: it is no new entry while it waits.
+    assert_eq!(
+        source.get("remembered_entries").and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(text(&latest(&engine), "reason"), Some("link_refused_retry"));
+
+    // Not before its time, not even in a forced pass, which reads the feed
+    // and searches again.
+    pass(&Run::default());
+    pass(&Run {
+        force: true,
+        ..Run::default()
+    });
+    engine.cross_seed_age_retries_for_tests(RETRY - 60).unwrap();
+    pass(&Run::default());
+    assert_eq!(indexer.fetched(key), 1);
+    assert_eq!(waiting(&engine).len(), 1);
+
+    // Six hours after it was refused, it is fetched again: refused again,
+    // it waits six more hours.
+    engine.cross_seed_age_retries_for_tests(60).unwrap();
+    let refused = mynou::store::now();
+    let second = pass(&Run::default());
+    assert_eq!(indexer.fetched(key), 2);
+    assert_eq!(number(&second, "retried"), 1);
+    assert_eq!(number(&second, "deferred"), 1);
+    let retry = &waiting(&engine)[0];
+    assert_eq!(retry.get("attempts").and_then(Value::as_u64), Some(2));
+    assert_eq!(at(retry, "first_refused_at"), first_at - RETRY);
+    assert!(at(retry, "next_retry_at") >= refused + RETRY);
+    engine.cross_seed_age_retries_for_tests(RETRY).unwrap();
+    pass(&Run::default());
+    assert_eq!(indexer.fetched(key), 3);
+    let retry = &waiting(&engine)[0];
+    assert_eq!(retry.get("attempts").and_then(Value::as_u64), Some(3));
+    assert_eq!(
+        counted(&engine, "deferred", "link_refused_retry").as_deref(),
+        Some("3")
+    );
+
+    // Once the tracker gives it, it is added as any candidate.
+    indexer.answer(key, None);
+    engine.cross_seed_age_retries_for_tests(RETRY).unwrap();
+    let added = pass(&Run::default());
+    let report = json::stringify(&added);
+    assert_eq!(number(&added, "added"), 1, "{report}");
+    assert_eq!(number(&added, "retried"), 1, "{report}");
+    assert_eq!(indexer.fetched(key), 4);
+    assert!(waiting(&engine).is_empty());
+    wait(|| transfer(&engine, &fresh_id).is_some_and(|t| flag(&t, "ready")));
+    let outcome = latest(&engine);
+    assert_eq!(text(&outcome, "result"), Some("added"));
+    assert_eq!(text(&outcome, "trigger"), Some("feed"));
+    assert_eq!(text(&outcome, "candidate_id"), Some(fresh_id.as_str()));
+    let status = engine.cross_seed_status().unwrap();
+    let source = &status.get("indexers").and_then(Value::as_array).unwrap()[0];
+    assert_eq!(
+        source.get("retries_waiting").and_then(Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(source.get("next_retry_at"), Some(&Value::Null));
+    let added = status.get("added").and_then(Value::as_array).unwrap();
+    assert_eq!(text(&added[0], "trigger"), Some("feed"));
+
+    // Nothing is asked again.
+    engine.cross_seed_age_retries_for_tests(RETRY).unwrap();
+    pass(&Run::default());
+    assert_eq!(indexer.fetched(key), 4);
+    no_link(&shown);
+    drop(engine);
+    drop(f.scratch);
+}
+
+#[test]
+fn a_404_ends_the_wait_and_is_never_fetched_again_as_before() {
+    let indexer = Indexer::open();
+    let f = fixture(&indexer);
+    let (fresh, _) = metainfo(NAME, &[("ep.mkv", &f.video), ("info.nfo", &f.nfo)], "B");
+    indexer.publish("fresh", &fresh);
+    indexer.answer("fresh", Some(403));
+    // The search for the name finds it, and another one that is gone.
+    let name = "Show%20S01E01%201080p%20WEB-GRP";
+    indexer.queries.lock().unwrap().insert(
+        name.into(),
+        rss(&[
+            ("s1", TITLE, "fresh", None, None),
+            ("s2", TITLE, "gone", None, None),
+        ]),
+    );
+    let engine = open(&f);
+    let first = engine.cross_seed_discover(&Run::default()).unwrap();
+    let report = json::stringify(&first);
+    assert_eq!(indexer.fetched("fresh"), 1, "{report}");
+    assert_eq!(indexer.fetched("gone"), 1, "{report}");
+    // The 404 is given up at once; the 403 waits.
+    assert_eq!(number(&first, "rejected"), 1, "{report}");
+    assert_eq!(number(&first, "deferred"), 1, "{report}");
+    let retries = waiting(&engine);
+    assert_eq!(retries.len(), 1);
+    assert_eq!(text(&retries[0], "trigger"), Some("completion"));
+
+    // Asked again, it answers 404: it ends as any refusal does.
+    indexer.answer("fresh", Some(404));
+    engine.cross_seed_age_retries_for_tests(RETRY).unwrap();
+    let second = engine.cross_seed_discover(&Run::default()).unwrap();
+    let report = json::stringify(&second);
+    assert_eq!(indexer.fetched("fresh"), 2, "{report}");
+    assert_eq!(number(&second, "retried"), 1, "{report}");
+    assert_eq!(number(&second, "rejected"), 1, "{report}");
+    assert!(waiting(&engine).is_empty());
+    let outcome = latest(&engine);
+    assert_eq!(text(&outcome, "result"), Some("rejected"));
+    assert_eq!(text(&outcome, "reason"), Some("metainfo_unavailable"));
+    assert_eq!(text(&outcome, "trigger"), Some("completion"));
+    assert_eq!(
+        counted(&engine, "rejected", "metainfo_unavailable").as_deref(),
+        Some("2")
+    );
+    assert_eq!(
+        counted(&engine, "deferred", "link_refused_retry").as_deref(),
+        Some("1")
+    );
+
+    // Neither is fetched again.
+    engine.cross_seed_age_retries_for_tests(RETRY).unwrap();
+    engine.cross_seed_discover(&Run::default()).unwrap();
+    assert_eq!(indexer.fetched("fresh"), 2);
+    assert_eq!(indexer.fetched("gone"), 1);
+    drop(engine);
+    drop(f.scratch);
+}
+
+#[test]
+fn a_candidate_waiting_for_its_torrent_survives_a_restart() {
+    let indexer = Indexer::open();
+    let f = fixture(&indexer);
+    let key = "fresh?passkey=fixture-secret";
+    let (fresh, fresh_id) = metainfo(NAME, &[("ep.mkv", &f.video), ("info.nfo", &f.nfo)], "B");
+    indexer.publish(key, &fresh);
+    indexer.answer(key, Some(403));
+    *indexer.feed.lock().unwrap() = rss(&[("g1", TITLE, key, None, None)]);
+    let engine = open(&f);
+    engine.cross_seed_discover(&Run::default()).unwrap();
+    let before = waiting(&engine);
+    assert_eq!(before.len(), 1);
+    drop(engine);
+
+    // Reopened, it waits as before, and the feed read again leaves it alone.
+    let engine = open(&f);
+    let after = waiting(&engine);
+    assert_eq!(after, before);
+    engine.cross_seed_discover(&Run::default()).unwrap();
+    assert_eq!(indexer.fetched(key), 1);
+
+    indexer.answer(key, None);
+    engine.cross_seed_age_retries_for_tests(RETRY).unwrap();
+    let added = engine.cross_seed_discover(&Run::default()).unwrap();
+    assert_eq!(number(&added, "added"), 1, "{}", json::stringify(&added));
+    assert_eq!(indexer.fetched(key), 2);
+    wait(|| transfer(&engine, &fresh_id).is_some_and(|t| flag(&t, "ready")));
+    assert!(waiting(&engine).is_empty());
+    no_link(&[json::stringify(&engine.cross_seed_status().unwrap())]);
+    drop(engine);
+    drop(f.scratch);
+}
+
+#[test]
+fn a_scanned_entry_whose_torrent_is_refused_with_403_is_fetched_again() {
+    let indexer = Indexer::open();
+    let mut f = fixture(&indexer);
+    f.cfg.cross_seed_folders.scan = vec!["kept".into()];
+    f.cfg.cross_seed_folders.scan_interval_secs = Some(86_400);
+    let kept = f.cfg.downloads.data_dir.join("kept");
+    let name = "Film.2020.1080p.BluRay.x264";
+    let film = content(2 * BLOCK + 5, 6);
+    let (release, release_id) = metainfo(name, &[("film.mkv", &film)], "S");
+    fs::create_dir_all(kept.join(name)).unwrap();
+    fs::write(kept.join(name).join("film.mkv"), &film).unwrap();
+    indexer.publish("release", &release);
+    indexer.answer("release", Some(403));
+    indexer.queries.lock().unwrap().insert(
+        "Film%202020%201080p%20BluRay%20x264".into(),
+        rss(&[("k1", "Film 2020 1080p BluRay x264", "release", None, None)]),
+    );
+    let engine = open(&f);
+    // One search a pass: the transfer's name and title, then the entry.
+    for _ in 0..3 {
+        engine.cross_seed_discover(&Run::default()).unwrap();
+    }
+    assert_eq!(indexer.fetched("release"), 1);
+    let retries = waiting(&engine);
+    assert_eq!(retries.len(), 1);
+    assert_eq!(text(&retries[0], "trigger"), Some("scan"));
+    assert_eq!(retries[0].get("source_transfer_id"), Some(&Value::Null));
+
+    indexer.answer("release", None);
+    engine.cross_seed_age_retries_for_tests(RETRY).unwrap();
+    let added = engine.cross_seed_discover(&Run::default()).unwrap();
+    assert_eq!(number(&added, "added"), 1, "{}", json::stringify(&added));
+    assert_eq!(indexer.fetched("release"), 2);
+    wait(|| transfer(&engine, &release_id).is_some_and(|t| flag(&t, "ready")));
+    let seeded = transfer(&engine, &release_id).unwrap();
+    assert_eq!(seeded.get("folder").and_then(Value::as_str), Some("kept"));
+    assert!(waiting(&engine).is_empty());
     drop(engine);
     drop(f.scratch);
 }

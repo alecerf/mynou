@@ -515,6 +515,12 @@ function crossSeedFacts(indexer, cross, read) {
   if (refused.length) {
     facts.push(['Refused', `${refused.map(([why, n]) => `${n} ${crossSeedWords(why)}`).join(', ')}, of its last ${plural(cross.checked, 'check')}`]);
   }
+  // Torrents the indexer refused with HTTP 403 for now, asked for again every 6 hours.
+  const waiting = Number(cross.mode?.retries_waiting) || 0;
+  if (waiting) {
+    const next = relativeTime(cross.mode.next_retry_at);
+    facts.push(['Waiting', `${plural(waiting, 'torrent')} refused for now, asked for again every 6 hours${next ? `, next ${next}` : ''}`]);
+  }
   return facts;
 }
 

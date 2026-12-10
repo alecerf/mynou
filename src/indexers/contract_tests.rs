@@ -688,8 +688,9 @@ fn a_site_that_refuses_unlisted_media_types_still_answers_every_request() {
 
         // A request that names one media type only is what the site refuses.
         let strict = "application/x-bittorrent";
-        let error = super::fetch_link(source(&c), &link, strict, deadline()).unwrap_err();
+        let (error, status) = super::fetch_link(source(&c), &link, strict, deadline()).unwrap_err();
         assert_eq!(error, "Indexer: response rejected", "{alias}");
+        assert_eq!(status, Some(406), "{alias}");
         assert_eq!(
             health(&c).get("last_status").and_then(Value::as_u64),
             Some(406)

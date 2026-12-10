@@ -476,6 +476,23 @@ piece is verified before it is seeded. While the tracker of a new transfer
 answers with an error, as a private tracker does until it lists a new upload,
 Mynou asks it again every 7 seconds for 10 minutes, then every 30 seconds.
 
+A private tracker may also refuse the `.torrent` of a fresh upload to
+automated clients for some hours. When an indexer refuses a candidate's
+`.torrent` with HTTP 403, Mynou asks for it again 6 hours later, and every 6
+hours while the answer stays 403, through the indexer as any download, within
+its pacing and the 8 downloads a pass allows each indexer. It stops when the
+`.torrent` comes, and the candidate is then compared and added as usual; when
+the indexer refuses it otherwise, such as with 404, which gives it up as any
+refusal does; or when it no longer matches a complete transfer, or is already
+here. Meanwhile neither the feed nor a search asks for that link again, and a
+forced pass does not hurry it. Up to 128 candidates wait so, all indexers
+together, also across a restart; past that, a 403 gives a candidate up at
+once. `GET /api/cross-seed/discovery` lists them in `retries`, each with its
+`indexer`, `trigger`, `source_transfer_id`, `attempts`, `first_refused_at` and
+`next_retry_at`, and counts them in `retries_waiting`, overall and per
+indexer with its `next_retry_at`; its `recent` outcomes show each such
+refusal as `deferred` with the reason `link_refused_retry`.
+
 Some sources refuse a search past a certain length, which the log shows as
 `Cross-seed search refused (<indexer>, response_rejected): name query "…", 104
 characters`. Set `max_query_chars` in that indexer's `cross_seed` section,

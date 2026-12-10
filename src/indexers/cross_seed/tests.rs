@@ -708,3 +708,263 @@ fn completion_search_retains_the_failed_offer_and_unexamined_tail() {
         ["1", "2", "3"]
     );
 }
+
+/// A source answering every request with `status`, on a synthetic network.
+fn answering(status: u16) -> crate::config::Source {
+    use crate::requesters::engine::regression_tests::HttpNetwork;
+    let options = crate::indexers::Options {
+        protection: crate::source_network::Protection::Protected,
+        network: Some(std::sync::Arc::new(HttpNetwork(match status {
+            403 => |_| (403, String::new()),
+            404 => |_| (404, String::new()),
+            429 => |_| (429, String::new()),
+            _ => |_| (503, String::new()),
+        }))),
+        ..Default::default()
+    };
+    crate::config::Source {
+        name: "Synthetic tracker".into(),
+        kind: "torznab".into(),
+        url: "http://indexer.fixture/api".into(),
+        api_key_env: String::new(),
+        options,
+    }
+}
+
+#[test]
+fn a_refused_download_gives_its_status_and_a_403_only_waits() {
+    use std::time::{Duration, Instant};
+    let link = "http://indexer.fixture/download/1?passkey=fixture-passkey";
+    for (status, refused, given) in [
+        (403, true, Some(403)),
+        (404, true, Some(404)),
+        // A 429's cooldown says more; a server error is the source's.
+        (429, false, None),
+        (503, false, Some(503)),
+    ] {
+        let source = answering(status);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (error, answered) =
+            crate::integrations::indexer_metainfo_answer(&source, link, deadline).unwrap_err();
+        assert_eq!(
+            super::refused_download(&error),
+            refused,
+            "{status}: {error}"
+        );
+        assert_eq!(answered, given, "{status}");
+        assert!(!error.contains("passkey"), "{error}");
+    }
+    // A link that is no download gives no status.
+    let source = answering(403);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let refusal = crate::integrations::indexer_metainfo_answer(&source, "magnet:?x", deadline);
+    assert_eq!(
+        refusal.unwrap_err(),
+        ("Indexer: invalid download".to_owned(), None)
+    );
+}
+
+fn retry(url: &str, attempts: u32, first_at: u64) -> store::Retry {
+    store::Retry {
+        indexer: "tracker-a".into(),
+        offer: crate::integrations::Offer {
+            id: "fixture-guid".into(),
+            title: "Fixture.Show.S01E01.1080p.WEB-GRP".into(),
+            url: url.into(),
+            size: Some(1_234),
+            info_hash: Some("c".repeat(40)),
+        },
+        trigger: "completion".into(),
+        only: Some("a".repeat(40)),
+        scanned: None,
+        source_transfer_id: Some("a".repeat(40)),
+        attempts,
+        first_at,
+        next_at: first_at + super::RETRY_EVERY,
+    }
+}
+
+#[test]
+fn a_403_waits_six_hours_while_others_and_those_past_the_bound_are_given_up() {
+    let source = answering(403);
+    let url = "http://indexer.fixture/download/1?passkey=fixture-passkey";
+    let outcome = |verdict: super::Verdict| match verdict {
+        super::Verdict::Done { result, reason, .. } => (result, reason),
+        _ => panic!("an outcome is expected"),
+    };
+    let check = |run: &Run, total: usize, previous: Option<store::Retry>, status| {
+        let mut cx = super::Context {
+            source: &source,
+            indexer: "tracker-a".into(),
+            trigger: "completion",
+            run,
+            fetches: 0,
+            searches: 0,
+            last_request: None,
+            nominated: Default::default(),
+            kept: Default::default(),
+            waiting: Default::default(),
+            retry_total: total,
+            retrying: previous,
+        };
+        let mut batch = store::Batch::default();
+        let fresh = *super::retry_of(&cx, &retry(url, 1, 0).offer, Some("x"), None, None);
+        let verdict = super::refused(&mut cx, status, fresh, &mut batch);
+        let waiting = cx.waiting.contains(&crate::crypto::sha1(url.as_bytes()));
+        (outcome(verdict), batch, cx.retry_total, waiting)
+    };
+    let run = Run::default();
+    let deferred = ("deferred", "link_refused_retry");
+    let given_up = ("rejected", "metainfo_unavailable");
+    let link = ("tracker-a".to_owned(), url.to_owned());
+
+    // A first 403 waits six hours, and its link with it.
+    let before = crate::store::now();
+    let (verdict, batch, total, waiting) = check(&run, 0, None, Some(403));
+    assert_eq!((verdict, total, waiting), (deferred, 1, true));
+    let kept = batch.retries.get(&link).unwrap().as_ref().unwrap();
+    assert_eq!(kept.attempts, 1);
+    assert!(kept.first_at >= before && kept.first_at <= crate::store::now());
+    assert_eq!(kept.next_at, kept.first_at + 6 * 3_600);
+    assert_eq!(kept.trigger, "completion");
+    assert_eq!(kept.only.as_deref(), Some("x"));
+    // Past the bound, or with any other status, it is given up at once.
+    for (total, status) in [(super::MAX_RETRIES, Some(403)), (0, Some(404)), (0, None)] {
+        let (verdict, batch, after, waiting) = check(&run, total, None, status);
+        assert_eq!((verdict, after, waiting), (given_up, total, false));
+        assert!(batch.is_empty());
+    }
+    // A dry run says what would happen and keeps nothing.
+    let dry = Run {
+        dry_run: true,
+        ..Run::default()
+    };
+    let (verdict, batch, _, _) = check(&dry, 0, None, Some(403));
+    assert_eq!(verdict, deferred);
+    assert!(batch.is_empty());
+
+    // Refused again, a waiting candidate waits six more hours, even past the
+    // bound, and counts its refusals from the first.
+    let previous = retry(url, 3, 1_000);
+    let (verdict, batch, total, _) = check(&run, super::MAX_RETRIES, Some(previous), Some(403));
+    assert_eq!((verdict, total), (deferred, super::MAX_RETRIES));
+    let kept = batch.retries.get(&link).unwrap().as_ref().unwrap();
+    assert_eq!((kept.attempts, kept.first_at), (4, 1_000));
+    assert!(kept.next_at >= before + 6 * 3_600);
+    // Refused otherwise, it stops waiting.
+    let previous = retry(url, 3, 1_000);
+    let (verdict, batch, total, waiting) = check(&run, 5, Some(previous), Some(410));
+    assert_eq!((verdict, total, waiting), (given_up, 5, false));
+    assert!(batch.retries.get(&link).unwrap().is_none());
+}
+
+#[test]
+fn the_log_of_a_retry_that_ends_names_how_never_the_link() {
+    assert_eq!(
+        super::retry_line("tracker-a", "added", "verification_queued", 3),
+        "Cross-seed candidate added (tracker-a, verification_queued) \
+         after 3 downloads refused with HTTP 403"
+    );
+    assert_eq!(
+        super::retry_line("tracker-a", "given up", "HTTP 404", 1),
+        "Cross-seed candidate given up (tracker-a, HTTP 404) \
+         after 1 download refused with HTTP 403"
+    );
+}
+
+#[test]
+fn waiting_candidates_are_durable_and_reported_without_their_link() {
+    let d = dir("retries");
+    let mut s = store::DiscoveryStore::open(&d.0, false).unwrap();
+    assert!(s.retries().unwrap().is_empty());
+    // More than a page of the index, on two indexers, one of them scanned.
+    let mut batch = store::Batch::default();
+    for n in 0..205 {
+        let url = format!("https://indexer.fixture/download/{n}?passkey=fixture-passkey");
+        let mut waiting = retry(&url, 1 + n, 10_000 + u64::from(n));
+        if n % 2 == 1 {
+            waiting.indexer = "tracker-b".into();
+            waiting.trigger = "scan".into();
+            waiting.only = None;
+            waiting.source_transfer_id = None;
+            waiting.offer.info_hash = None;
+            waiting.offer.size = None;
+            waiting.scanned = Some(("kept".into(), "Fixture.Film.2020".into(), 42));
+        }
+        batch
+            .retries
+            .insert((waiting.indexer.clone(), url), Some(waiting));
+    }
+    s.commit(batch).unwrap();
+    drop(s);
+
+    let mut s = store::DiscoveryStore::open(&d.0, false).unwrap();
+    let retries = s.retries().unwrap();
+    assert_eq!(retries.len(), 205);
+    let first = retries
+        .iter()
+        .find(|r| r.offer.url.contains("/download/0?"))
+        .unwrap();
+    assert_eq!(first.indexer, "tracker-a");
+    assert_eq!(first.offer.title, "Fixture.Show.S01E01.1080p.WEB-GRP");
+    assert_eq!(first.offer.id, "fixture-guid");
+    assert_eq!(first.offer.size, Some(1_234));
+    assert_eq!(first.only.as_deref(), Some("a".repeat(40).as_str()));
+    assert_eq!((first.attempts, first.first_at), (1, 10_000));
+    assert_eq!(first.next_at, 10_000 + 6 * 3_600);
+    let scanned = retries
+        .iter()
+        .find(|r| r.offer.url.contains("/download/1?"))
+        .unwrap();
+    assert_eq!(scanned.indexer, "tracker-b");
+    assert_eq!(
+        scanned.scanned,
+        Some(("kept".into(), "Fixture.Film.2020".into(), 42))
+    );
+    assert_eq!((scanned.only.as_ref(), scanned.offer.size), (None, None));
+
+    // A report names neither the link, its key, the title nor the entry.
+    let report = json::stringify(&Value::Array(
+        retries.iter().map(store::Retry::to_json).collect(),
+    ));
+    for leak in [
+        "passkey",
+        "indexer.fixture",
+        "Fixture",
+        "fixture-guid",
+        "kept",
+    ] {
+        assert!(!report.contains(leak), "{leak}");
+    }
+    let shown = first.to_json();
+    assert_eq!(
+        shown.get("next_retry_at").and_then(Value::as_str),
+        Some("31600")
+    );
+    assert_eq!(shown.get("attempts").and_then(Value::as_u64), Some(1));
+    assert_eq!(
+        shown.get("candidate_id").and_then(Value::as_str),
+        Some("c".repeat(40).as_str())
+    );
+
+    // Time moved back, as if it had passed; a settled one stops waiting.
+    s.age_retries(6 * 3_600).unwrap();
+    let mut batch = store::Batch::default();
+    batch.retries.insert(
+        (
+            "tracker-a".into(),
+            "https://indexer.fixture/download/0?passkey=fixture-passkey".into(),
+        ),
+        None,
+    );
+    s.commit(batch).unwrap();
+    drop(s);
+    let mut s = store::DiscoveryStore::open(&d.0, false).unwrap();
+    let retries = s.retries().unwrap();
+    assert_eq!(retries.len(), 204);
+    let second = retries
+        .iter()
+        .find(|r| r.offer.url.contains("/download/2?"))
+        .unwrap();
+    assert_eq!((second.first_at, second.next_at), (0, 10_002));
+}
