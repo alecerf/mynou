@@ -6,8 +6,9 @@
 //! through the manual cross-seed path, which verifies every piece from the
 //! source's files before any announce. The entries of scanned download folders
 //! that no transfer holds are searched by name, and added where they are when
-//! a release's files match them exactly. Discovery never copies or writes
-//! media and creates no import.
+//! a release's files match them exactly. A candidate whose `.torrent` its
+//! indexer refuses with HTTP 403 is fetched again every [`RETRY_EVERY`].
+//! Discovery never copies or writes media and creates no import.
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
@@ -32,7 +33,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use store::{Batch, Outcome, Provenance};
+use store::{Batch, Outcome, Provenance, Retry};
 
 /// Completed transfers compared in one pass.
 const MAX_CATALOG: usize = 50_000;
@@ -71,6 +72,20 @@ const REFUSED_RETRY: Duration = Duration::from_secs(86_400);
 const MAX_REFUSALS: usize = 4_096;
 /// Search failures that refuse one query while the source still answers.
 const REFUSED_SEARCHES: &[&str] = &["response_rejected", "parse_rejected"];
+/// The status with which an indexer refuses a `.torrent` only for now: a
+/// private tracker may refuse a fresh upload's to automated clients for some
+/// hours. A candidate it refuses is fetched again rather than given up.
+const RETRY_STATUS: u16 = 403;
+/// How long after each refusal with [`RETRY_STATUS`] a candidate is fetched
+/// again, for as long as its indexer answers so: six hours.
+const RETRY_EVERY: u64 = 6 * 3_600;
+/// Candidates waiting to be fetched again at most, all indexers together:
+/// at most 512 downloads a day. Past it, a 403 gives a new candidate up as
+/// any other refusal does.
+const MAX_RETRIES: usize = 128;
+/// The outcome reason of a candidate refused with [`RETRY_STATUS`] and
+/// fetched again later; its result is `deferred`.
+const RETRY_REASON: &str = "link_refused_retry";
 const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "avi", "m4v", "ts", "m2ts", "wmv", "mov"];
 
 /// Volatile schedule and last report; the durable state is in the store.
@@ -79,6 +94,9 @@ pub(crate) struct Runtime {
     next_feed: BTreeMap<String, Instant>,
     /// When a source whose last search failed may search again.
     next_search: BTreeMap<String, Instant>,
+    /// When a source that failed while fetching a candidate again may be
+    /// asked for the waiting ones again.
+    next_retry: BTreeMap<String, Instant>,
     /// Until when each source's refused queries are not sent again, by
     /// their text: the same request is refused the same way, whichever
     /// transfer or search asks for it.
@@ -619,6 +637,8 @@ struct Tally {
     rejected: u32,
     would_add: u32,
     searches: u32,
+    /// Waiting candidates whose time had come, taken up in this pass.
+    retried: u32,
 }
 impl Tally {
     fn to_json(&self) -> Value {
@@ -633,6 +653,7 @@ impl Tally {
             ("rejected", self.rejected),
             ("would_add", self.would_add),
             ("searches", self.searches),
+            ("retried", self.retried),
         ] {
             v.insert(k, n);
         }
@@ -648,6 +669,14 @@ enum Verdict {
     Deferred(Option<String>),
     /// Stop this source for the pass; the offer is retried later.
     SourceFailed,
+    /// Its link waits to be fetched again: settled without a request.
+    Waiting,
+    /// Its indexer refused its metainfo, with the status of the answer if
+    /// one came; `retry` is what waits if it is fetched again.
+    Refused {
+        status: Option<u16>,
+        retry: Box<Retry>,
+    },
     Done {
         result: &'static str,
         reason: &'static str,
@@ -668,6 +697,103 @@ struct Context<'a> {
     nominated: BTreeSet<String>,
     /// Keys of feed entries kept in this pass, compared from the next one.
     kept: BTreeSet<String>,
+    /// The SHA-1 of this source's links that wait to be fetched again: no
+    /// other offer fetches one meanwhile.
+    waiting: BTreeSet<[u8; 20]>,
+    /// Candidates waiting to be fetched again, all sources together, those
+    /// of this pass included.
+    retry_total: usize,
+    /// The waiting candidate fetched again now.
+    retrying: Option<Retry>,
+}
+
+/// Why a candidate's metainfo was not downloaded.
+enum Unfetched {
+    /// The source failed: it is left alone for the pass.
+    Failed,
+    /// The link waits to be fetched again: nothing is asked meanwhile.
+    Waiting,
+    /// The source refused this download, with the status of its answer if
+    /// one came.
+    Refused(Option<u16>),
+}
+
+/// What waits if `offer`, refused now, is fetched again: found by `cx`'s
+/// trigger, for the transfer `only` or the scanned entry `scanned`, matching
+/// `source` when refused.
+fn retry_of(
+    cx: &Context,
+    offer: &Offer,
+    only: Option<&str>,
+    scanned: Option<&Scanned>,
+    source: Option<&str>,
+) -> Box<Retry> {
+    let now = crate::store::now();
+    Box::new(Retry {
+        indexer: cx.indexer.clone(),
+        offer: offer.clone(),
+        trigger: cx.trigger.to_owned(),
+        only: only.map(str::to_owned),
+        scanned: scanned.map(|entry| (entry.folder.clone(), entry.name.clone(), entry.total)),
+        source_transfer_id: source.map(str::to_owned),
+        attempts: 1,
+        first_at: now,
+        next_at: now.saturating_add(RETRY_EVERY),
+    })
+}
+
+/// The log line of a candidate that stops waiting after its indexer refused
+/// it with [`RETRY_STATUS`] `attempts` times: how it ended, never its link.
+fn retry_line(indexer: &str, ended: &str, detail: &str, attempts: u32) -> String {
+    let downloads = if attempts == 1 {
+        "download"
+    } else {
+        "downloads"
+    };
+    format!(
+        "Cross-seed candidate {ended} ({indexer}, {detail}) after {attempts} {downloads} \
+         refused with HTTP {RETRY_STATUS}"
+    )
+}
+
+/// A refused metainfo download. A [`RETRY_STATUS`] makes the candidate wait
+/// to be fetched again [`RETRY_EVERY`] later, as long as fewer than
+/// [`MAX_RETRIES`] wait or it already did; any other refusal gives it up as
+/// before, and so does a 403 past the bound.
+fn refused(cx: &mut Context, status: Option<u16>, mut retry: Retry, batch: &mut Batch) -> Verdict {
+    let previous = cx.retrying.take();
+    let again =
+        status == Some(RETRY_STATUS) && (previous.is_some() || cx.retry_total < MAX_RETRIES);
+    if let Some(previous) = &previous {
+        retry.attempts = previous.attempts.saturating_add(1);
+        retry.first_at = previous.first_at;
+    }
+    let source = retry.source_transfer_id.clone();
+    if !cx.run.dry_run {
+        let link = (cx.indexer.clone(), retry.offer.url.clone());
+        if again {
+            cx.retry_total += usize::from(previous.is_none());
+            cx.waiting
+                .insert(crate::crypto::sha1(retry.offer.url.as_bytes()));
+            batch.retries.insert(link, Some(retry));
+        } else if let Some(previous) = previous {
+            batch.retries.insert(link, None);
+            let detail = status.map_or_else(|| "refused".to_owned(), |code| format!("HTTP {code}"));
+            let line = retry_line(&cx.indexer, "given up", &detail, previous.attempts);
+            crate::info!("{line}");
+        }
+    }
+    let (result, reason) = if again {
+        ("deferred", RETRY_REASON)
+    } else {
+        ("rejected", "metainfo_unavailable")
+    };
+    Verdict::Done {
+        result,
+        reason,
+        source,
+        candidate: None,
+    }
 }
 
 /// Keep deferred offers and the unexamined tail after a source failure.
@@ -791,6 +917,23 @@ impl Engine {
             .cross_seed_lock
             .try_lock()
             .map_err(|_| "Cross-seed discovery is already running")?;
+        // The candidates of an indexer that no longer cross-seeds stop
+        // waiting, so that they take no other's place.
+        if !run.dry_run
+            && let Ok(mut store) = lock(&self.cross_seed_store)
+        {
+            let known: BTreeSet<String> = Self::cross_seed_sources(&config, None)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            let mut batch = Batch::default();
+            for retry in store.retries().unwrap_or_default() {
+                if !known.contains(&retry.indexer) {
+                    batch.retries.insert((retry.indexer, retry.offer.url), None);
+                }
+            }
+            let _ = store.commit(batch);
+        }
         let mut catalog = self.cross_seed_catalog(run.transfer.as_deref())?;
         if run.transfer.is_some() && catalog.order.is_empty() {
             return Err("Cross-seed discovery needs a completed ordinary transfer".into());
@@ -896,7 +1039,22 @@ impl Engine {
             last_request: None,
             nominated: BTreeSet::new(),
             kept: BTreeSet::new(),
+            waiting: BTreeSet::new(),
+            retry_total: 0,
+            retrying: None,
         };
+        // The candidates waiting to be fetched again: no other offer fetches
+        // their links meanwhile.
+        let retries = lock(&self.cross_seed_store).and_then(|mut store| store.retries());
+        let mut retries = retries.ok();
+        if let Some(retries) = &mut retries {
+            cx.retry_total = retries.len();
+            retries.retain(|retry| retry.indexer == indexer);
+            cx.waiting = retries
+                .iter()
+                .map(|retry| crate::crypto::sha1(retry.offer.url.as_bytes()))
+                .collect();
+        }
         let now = Instant::now();
         let feed_due = settings.feed
             && run.transfer.is_none()
@@ -905,12 +1063,17 @@ impl Engine {
                     .ok()
                     .and_then(|runtime| runtime.next_feed.get(&indexer).copied())
                     .is_none_or(|at| at <= now));
-        let mut feed = if feed_due {
+        // Unread, they would be fetched as new: the source waits for the
+        // next pass.
+        let loaded = retries.is_some();
+        let mut feed = if !loaded {
+            "storage_failed"
+        } else if feed_due {
             self.cross_seed_feed(&mut cx, catalog, &mut batch, &mut tally)
         } else {
             "not_due"
         };
-        if feed_due && !run.dry_run {
+        if feed_due && loaded && !run.dry_run {
             let wait = if feed == "ok" {
                 Duration::from_secs(settings.interval_secs)
             } else {
@@ -929,7 +1092,27 @@ impl Engine {
                 .ok()
                 .and_then(|runtime| runtime.next_search.get(&indexer).copied())
                 .is_none_or(|at| at <= now);
-        let search = if !settings.search || feed == "stopped" {
+        // The waiting candidates that are due, after the feed, as a pass
+        // that compares every transfer only. They keep their own times,
+        // even in a forced pass.
+        let retry_due = lock(&self.cross_seed_runtime)
+            .ok()
+            .and_then(|runtime| runtime.next_retry.get(&indexer).copied())
+            .is_none_or(|at| at <= now);
+        if let Some(retries) = retries
+            && matches!(feed, "ok" | "not_due")
+            && retry_due
+            && !run.dry_run
+            && run.transfer.is_none()
+            && !self.cross_seed_retries(&mut cx, catalog, retries, &mut batch, &mut tally)
+            && let Ok(mut runtime) = lock(&self.cross_seed_runtime)
+        {
+            let until = Instant::now() + FAILURE_RETRY;
+            runtime.next_retry.insert(indexer.clone(), until);
+        }
+        let search = if !loaded {
+            "storage_failed"
+        } else if !settings.search || feed == "stopped" {
             "disabled"
         } else if !search_due {
             "not_due"
@@ -1045,6 +1228,59 @@ impl Engine {
         status
     }
 
+    /// Fetches again this source's candidates whose wait after a 403 is
+    /// over, the longest due first, as a first attempt would: compared again
+    /// with the complete transfers, or found again among the scanned
+    /// entries, then fetched within the pass's budget and the indexer's
+    /// pacing, cooldown and health. One that no longer matches, or is here
+    /// already, stops waiting with the usual outcome; one the budget leaves
+    /// out stays due. False when the source failed.
+    fn cross_seed_retries(
+        &self,
+        cx: &mut Context,
+        catalog: &Catalog,
+        mut retries: Vec<Retry>,
+        batch: &mut Batch,
+        tally: &mut Tally,
+    ) -> bool {
+        let now = crate::store::now();
+        retries.retain(|retry| retry.next_at <= now);
+        retries.sort_by_key(|retry| retry.next_at);
+        let mut failed = false;
+        for retry in retries {
+            if cx.fetches == MAX_FETCHES || self.stopped.load(Ordering::Acquire) {
+                break;
+            }
+            cx.trigger = match retry.trigger.as_str() {
+                "scan" => "scan",
+                "completion" => "completion",
+                _ => "feed",
+            };
+            let scanned = retry.scanned.as_ref().map(|(folder, name, _)| {
+                catalog
+                    .scanned
+                    .iter()
+                    .find(|entry| entry.folder == *folder && entry.name == *name)
+            });
+            let (offer, only) = (retry.offer.clone(), retry.only.clone());
+            cx.retrying = Some(retry);
+            let verdict = match scanned {
+                // No longer listed: gone, or held by a transfer now.
+                Some(None) => Verdict::Unmatched,
+                Some(Some(entry)) => self.cross_seed_scan_offer(cx, entry, &offer),
+                None => self.cross_seed_offer(cx, catalog, &offer, only.as_deref()),
+            };
+            tally.retried += 1;
+            failed = self.cross_seed_record(cx, verdict, batch, tally).is_none();
+            cx.retrying = None;
+            if failed {
+                break;
+            }
+        }
+        cx.trigger = "feed";
+        !failed
+    }
+
     /// Searches for every complete transfer of the seeding set this source has
     /// not searched: by its name, a movie or episode by its title, and a
     /// season pack by its season for its single episodes, each query cut to
@@ -1111,9 +1347,8 @@ impl Engine {
                     },
                 };
                 cx.trigger = if kept { "feed" } else { "completion" };
-                let only = BTreeSet::from([transfer.as_str()]);
                 let (pending, stopped) = unfinished_offers(offers, |offer| {
-                    let verdict = self.cross_seed_offer(cx, catalog, offer, Some(&only));
+                    let verdict = self.cross_seed_offer(cx, catalog, offer, Some(transfer));
                     tally.offers += 1;
                     self.cross_seed_record(cx, verdict, batch, tally)
                 });
@@ -1252,14 +1487,34 @@ impl Engine {
     }
 
     /// Adds the verdict to the batch. `Some(true)` remembers the offer,
-    /// `Some(false)` retries it later and `None` stops the source.
+    /// `Some(false)` retries it later and `None` stops the source. A refusal
+    /// makes the candidate wait to be fetched again, or gives it up; a
+    /// waiting candidate fetched again that ends otherwise stops waiting.
     fn cross_seed_record(
         &self,
-        cx: &Context,
+        cx: &mut Context,
         verdict: Verdict,
         batch: &mut Batch,
         tally: &mut Tally,
     ) -> Option<bool> {
+        let verdict = match verdict {
+            Verdict::Refused { status, retry } => refused(cx, status, *retry, batch),
+            verdict => verdict,
+        };
+        let ended = match &verdict {
+            Verdict::Unmatched => Some(("dropped", "unmatched")),
+            Verdict::Done { result, reason, .. } => Some((*result, *reason)),
+            _ => None,
+        };
+        if let Some((result, reason)) = ended
+            && let Some(retry) = cx.retrying.take()
+            && !cx.run.dry_run
+        {
+            let link = (cx.indexer.clone(), retry.offer.url);
+            batch.retries.insert(link, None);
+            let line = retry_line(&cx.indexer, result, reason, retry.attempts);
+            crate::info!("{line}");
+        }
         match verdict {
             Verdict::Unmatched => {
                 tally.unmatched += 1;
@@ -1273,6 +1528,12 @@ impl Engine {
                 tally.deferred += 1;
                 None
             }
+            Verdict::Waiting => {
+                tally.deferred += 1;
+                Some(true)
+            }
+            // Turned into an outcome above.
+            Verdict::Refused { .. } => Some(true),
             Verdict::Done {
                 result,
                 reason,
@@ -1283,6 +1544,7 @@ impl Engine {
                     "added" => tally.added += 1,
                     "would_add" => tally.would_add += 1,
                     "skipped" => tally.skipped += 1,
+                    "deferred" => tally.deferred += 1,
                     _ => tally.rejected += 1,
                 }
                 let at = crate::store::now();
@@ -1311,12 +1573,14 @@ impl Engine {
         }
     }
 
+    /// Evaluates one offer against the complete transfers, or only the
+    /// transfer `only`.
     fn cross_seed_offer(
         &self,
         cx: &mut Context,
         catalog: &Catalog,
         offer: &Offer,
-        only: Option<&BTreeSet<&str>>,
+        only: Option<&str>,
     ) -> Verdict {
         let done = |result, reason, source: Option<&str>, candidate: Option<&str>| Verdict::Done {
             result,
@@ -1352,7 +1616,7 @@ impl Engine {
                 }
             }
         }
-        matches.retain(|(s, _)| only.is_none_or(|only| only.contains(s.id.as_str())));
+        matches.retain(|(s, _)| only.is_none_or(|only| s.id == only));
         let Some((first, _)) = matches.first() else {
             return Verdict::Unmatched;
         };
@@ -1422,8 +1686,12 @@ impl Engine {
         }
         let metadata = match self.cross_seed_metainfo(cx, offer) {
             Ok(metadata) => metadata,
-            Err(true) => return Verdict::SourceFailed,
-            Err(false) => return done("rejected", "metainfo_unavailable", Some(&first.id), None),
+            Err(Unfetched::Failed) => return Verdict::SourceFailed,
+            Err(Unfetched::Waiting) => return Verdict::Waiting,
+            Err(Unfetched::Refused(status)) => {
+                let retry = retry_of(cx, offer, only, None, Some(&first.id));
+                return Verdict::Refused { status, retry };
+            }
         };
         let layout = match crate::torrent::candidate_layout(&metadata) {
             Ok(layout) => layout,
@@ -1521,24 +1789,42 @@ impl Engine {
         done(result, reason, Some(&first.id), Some(&layout.id))
     }
 
-    /// Downloads an offer's metainfo within the pass's budget: `Err(true)`
-    /// when the source failed, `Err(false)` when it refused this download.
+    /// Downloads an offer's metainfo within the pass's budget, unless its
+    /// link waits to be fetched again and this is not that fetch.
     fn cross_seed_metainfo(
         &self,
         cx: &mut Context,
         offer: &Offer,
-    ) -> std::result::Result<Vec<u8>, bool> {
+    ) -> std::result::Result<Vec<u8>, Unfetched> {
+        let retrying = cx
+            .retrying
+            .as_ref()
+            .is_some_and(|retry| retry.offer.url == offer.url);
+        if !retrying
+            && cx
+                .waiting
+                .contains(&crate::crypto::sha1(offer.url.as_bytes()))
+        {
+            return Err(Unfetched::Waiting);
+        }
         // A link that refused a download for good lately would refuse again.
         if lock(&self.cross_seed_runtime)
             .is_ok_and(|runtime| runtime.refuses_link(&cx.indexer, &offer.url, Instant::now()))
         {
-            return Err(false);
+            return Err(Unfetched::Refused(None));
         }
         cx.fetches += 1;
         cx.last_request = Some(Instant::now());
         let deadline = Instant::now() + REQUEST_BUDGET;
-        integrations::indexer_metainfo_before(cx.source, &offer.url, deadline)
-            .map_err(|error| !refused_download(&error))
+        integrations::indexer_metainfo_answer(cx.source, &offer.url, deadline).map_err(
+            |(error, status)| {
+                if refused_download(&error) {
+                    Unfetched::Refused(status)
+                } else {
+                    Unfetched::Failed
+                }
+            },
+        )
     }
 
     /// An offer found for a scanned entry: a release of the same name whose
@@ -1570,8 +1856,12 @@ impl Engine {
         }
         let metadata = match self.cross_seed_metainfo(cx, offer) {
             Ok(metadata) => metadata,
-            Err(true) => return Verdict::SourceFailed,
-            Err(false) => return done("rejected", "metainfo_unavailable", None),
+            Err(Unfetched::Failed) => return Verdict::SourceFailed,
+            Err(Unfetched::Waiting) => return Verdict::Waiting,
+            Err(Unfetched::Refused(status)) => {
+                let retry = retry_of(cx, offer, None, Some(entry), None);
+                return Verdict::Refused { status, retry };
+            }
         };
         let layout = match crate::torrent::candidate_layout(&metadata) {
             Ok(layout) => layout,
@@ -1659,11 +1949,22 @@ impl Engine {
         Ok((next, runtime.last_scan_at))
     }
 
-    /// Configuration, schedule, counters and recent outcomes; no titles or URLs.
+    /// Test support: moves the times of every candidate waiting to be
+    /// fetched again `secs` back, as if that much time had passed. Mynou
+    /// never calls it.
+    #[doc(hidden)]
+    pub fn cross_seed_age_retries_for_tests(&self, secs: u64) -> Result<()> {
+        lock(&self.cross_seed_store)?.age_retries(secs)
+    }
+
+    /// Configuration, schedule, counters, candidates waiting to be fetched
+    /// again and recent outcomes; no titles or URLs.
     pub fn cross_seed_status(&self) -> Result<Value> {
         let mut store = lock(&self.cross_seed_store)?;
         let runtime = lock(&self.cross_seed_runtime)?;
         let config = self.config();
+        let mut retries = store.retries()?;
+        retries.sort_by_key(|retry| retry.next_at);
         let mut indexers = Vec::new();
         for (id, source) in Self::cross_seed_sources(&config, None) {
             let settings = source.options.cross_seed;
@@ -1690,6 +1991,14 @@ impl Engine {
                     .map_or(Value::Null, |chars| Value::from(chars as u32)),
             );
             v.insert("remembered_entries", store.seen(&id)?.len() as u32);
+            let waiting: Vec<&Retry> = retries.iter().filter(|r| r.indexer == id).collect();
+            v.insert("retries_waiting", waiting.len() as u32);
+            v.insert(
+                "next_retry_at",
+                waiting.first().map_or(Value::Null, |retry| {
+                    Value::String(retry.next_at.to_string())
+                }),
+            );
             v.insert(
                 "next_feed_in_secs",
                 runtime.next_feed.get(&id).map_or(Value::Null, |at| {
@@ -1721,6 +2030,11 @@ impl Engine {
             }),
         );
         report.insert("counts", store.stats()?);
+        report.insert("retries_waiting", retries.len() as u32);
+        report.insert(
+            "retries",
+            Value::Array(retries.iter().map(Retry::to_json).collect()),
+        );
         report.insert("added_total", total.to_string());
         report.insert(
             "added",

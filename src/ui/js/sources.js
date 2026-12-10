@@ -83,7 +83,7 @@ const CROSS_SEED_STALE_MS = 60_000;
 const CROSS_SEED_QUIET = new Set(['ok', 'not_due', 'disabled', 'pending', 'stopped']);
 const CROSS_SEED_RESULTS = {
   layout_mismatch: 'files laid out differently', size_mismatch: 'sizes differ', already_present: 'already here', path_taken: 'folder taken',
-  metainfo_unavailable: 'torrent unavailable', unsupported_metadata: 'unsupported torrent', registration_refused: 'refused by the client',
+  metainfo_unavailable: 'torrent unavailable', link_refused_retry: 'torrent refused for now', unsupported_metadata: 'unsupported torrent', registration_refused: 'refused by the client',
   needs_cross_seed_folder: 'needs a cross-seed folder', other_disk: 'on another disk', source_paused: 'source paused', files_in_place: 'files in place',
 };
 let crossSeedReading = null;

@@ -1,6 +1,7 @@
 //! Private `cross-seed.idx`: seen feed entries, completed searches, provenance
-//! of registered cross-seeds and bounded outcome counters. Created on the first
-//! write; read-only opens create nothing.
+//! of registered cross-seeds, candidates waiting to be fetched again and
+//! bounded outcome counters. Created on the first write; read-only opens
+//! create nothing.
 use crate::{
     Result,
     crypto::{random_bytes, sha256},
@@ -26,6 +27,7 @@ const T_SEARCHED: u8 = 0x11;
 const T_ADDED: u8 = 0x12;
 const T_PENDING: u8 = 0x13;
 const T_OFFER: u8 = 0x14;
+const T_RETRY: u8 = 0x15;
 /// Feed entry identities remembered per source; feeds list at most 500.
 pub(super) const MAX_SEEN: usize = 2_048;
 pub(super) const MAX_RECENT: usize = 100;
@@ -59,6 +61,53 @@ fn text(bytes: &[u8]) -> Result<Value> {
     json::parse(
         std::str::from_utf8(bytes).map_err(|_| "Cross-seed discovery storage: invalid UTF-8")?,
     )
+}
+
+/// An offer as the private index keeps it, its link included.
+fn offer_json(offer: &Offer) -> Value {
+    let mut value = Value::object();
+    value.insert("id", offer.id.clone());
+    value.insert("title", offer.title.clone());
+    value.insert("url", offer.url.clone());
+    value.insert(
+        "size",
+        offer
+            .size
+            .map_or(Value::Null, |n| Value::String(n.to_string())),
+    );
+    value.insert(
+        "info_hash",
+        offer.info_hash.clone().map_or(Value::Null, Value::String),
+    );
+    value
+}
+
+fn offer_from(value: &Value) -> Result<Offer> {
+    let field = |name| {
+        value
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "Cross-seed discovery storage: invalid offer".to_owned())
+    };
+    Ok(Offer {
+        id: field("id")?,
+        title: field("title")?,
+        url: field("url")?,
+        size: match value.get("size") {
+            Some(Value::Null) => None,
+            Some(Value::String(size)) => Some(
+                size.parse()
+                    .map_err(|_| "Cross-seed discovery storage: invalid offer size")?,
+            ),
+            _ => return Err("Cross-seed discovery storage: invalid offer size".into()),
+        },
+        info_hash: match value.get("info_hash") {
+            Some(Value::Null) => None,
+            Some(Value::String(hash)) => Some(hash.clone()),
+            _ => return Err("Cross-seed discovery storage: invalid offer hash".into()),
+        },
+    })
 }
 
 /// Where a registered cross-seed came from.
@@ -115,7 +164,8 @@ pub struct Outcome {
     pub at: u64,
     pub indexer: String,
     pub trigger: String,
-    /// `added`, `skipped` or `rejected`.
+    /// `added`, `skipped`, `rejected`, or `deferred` for a candidate fetched
+    /// again later.
     pub result: String,
     pub reason: String,
     pub source_transfer_id: Option<String>,
@@ -156,6 +206,108 @@ impl Outcome {
     }
 }
 
+/// A candidate whose `.torrent` its indexer refused with HTTP 403, as a
+/// private tracker may for a fresh upload: it is fetched again at `next_at`.
+/// Its link stays in the private index; a report shows none of the offer.
+#[derive(Clone)]
+pub struct Retry {
+    pub indexer: String,
+    pub offer: Offer,
+    /// What found it: `feed`, `completion` or `scan`.
+    pub trigger: String,
+    /// The transfer a search or a kept feed entry compared it with; `None`
+    /// for a feed entry compared with every transfer and a scanned entry.
+    pub only: Option<String>,
+    /// The scanned entry it was found for: its folder, name and bytes.
+    pub scanned: Option<(String, String, u64)>,
+    /// The transfer it matched when last refused; `None` for a scanned entry.
+    pub source_transfer_id: Option<String>,
+    /// Downloads refused so far.
+    pub attempts: u32,
+    /// When it was first refused, in Unix seconds.
+    pub first_at: u64,
+    /// When it is fetched again, in Unix seconds.
+    pub next_at: u64,
+}
+impl Retry {
+    /// What a report shows: neither its title, its entry nor its link.
+    pub fn to_json(&self) -> Value {
+        let mut v = Value::object();
+        v.insert("indexer", self.indexer.clone());
+        v.insert("trigger", self.trigger.clone());
+        let id = |id: &Option<String>| id.clone().map_or(Value::Null, Value::String);
+        v.insert("source_transfer_id", id(&self.source_transfer_id));
+        v.insert("candidate_id", id(&self.offer.info_hash));
+        v.insert("attempts", self.attempts);
+        v.insert("first_refused_at", self.first_at.to_string());
+        v.insert("next_retry_at", self.next_at.to_string());
+        v
+    }
+
+    fn record(&self) -> Value {
+        let mut v = Value::object();
+        v.insert("indexer", self.indexer.clone());
+        v.insert("offer", offer_json(&self.offer));
+        v.insert("trigger", self.trigger.clone());
+        v.insert("only", self.only.clone().map_or(Value::Null, Value::String));
+        v.insert(
+            "scanned",
+            self.scanned
+                .as_ref()
+                .map_or(Value::Null, |(folder, name, total)| {
+                    let mut entry = Value::object();
+                    entry.insert("folder", folder.clone());
+                    entry.insert("name", name.clone());
+                    entry.insert("total", total.to_string());
+                    entry
+                }),
+        );
+        v.insert(
+            "source_transfer_id",
+            self.source_transfer_id
+                .clone()
+                .map_or(Value::Null, Value::String),
+        );
+        v.insert("attempts", self.attempts);
+        v.insert("first_at", self.first_at.to_string());
+        v.insert("next_at", self.next_at.to_string());
+        v
+    }
+
+    fn from_record(v: &Value) -> Result<Self> {
+        let invalid = || "Cross-seed discovery storage: invalid retry".to_owned();
+        let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        let field = |k: &str| text(v, k).ok_or_else(invalid);
+        let time = |k: &str| field(k)?.parse::<u64>().map_err(|_| invalid());
+        let scanned = match v.get("scanned") {
+            Some(Value::Null) => None,
+            Some(entry) => Some((
+                text(entry, "folder").ok_or_else(invalid)?,
+                text(entry, "name").ok_or_else(invalid)?,
+                text(entry, "total")
+                    .and_then(|total| total.parse().ok())
+                    .ok_or_else(invalid)?,
+            )),
+            None => return Err(invalid()),
+        };
+        Ok(Self {
+            indexer: field("indexer")?,
+            offer: offer_from(v.get("offer").ok_or_else(invalid)?)?,
+            trigger: field("trigger")?,
+            only: text(v, "only"),
+            scanned,
+            source_transfer_id: text(v, "source_transfer_id"),
+            attempts: v
+                .get("attempts")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(invalid)?,
+            first_at: time("first_at")?,
+            next_at: time("next_at")?,
+        })
+    }
+}
+
 /// Everything one pass commits together, so a restart never repeats a
 /// registered candidate nor forgets an entry it already evaluated.
 #[derive(Default)]
@@ -163,6 +315,9 @@ pub struct Batch {
     pub seen: BTreeMap<String, Vec<String>>,
     pub searched: Vec<(String, String, u64)>,
     pub pending: Vec<(String, String, Vec<Offer>)>,
+    /// Candidates to fetch again, by indexer and link, or `None` for one
+    /// that no longer waits.
+    pub retries: BTreeMap<(String, String), Option<Retry>>,
     pub added: Vec<Provenance>,
     pub outcomes: Vec<Outcome>,
 }
@@ -171,6 +326,7 @@ impl Batch {
         self.seen.is_empty()
             && self.searched.is_empty()
             && self.pending.is_empty()
+            && self.retries.is_empty()
             && self.added.is_empty()
             && self.outcomes.is_empty()
     }
@@ -264,34 +420,47 @@ impl DiscoveryStore {
             let bytes = self
                 .get(&key(T_OFFER, &[indexer, transfer, &position.to_string()]))?
                 .ok_or("Cross-seed discovery storage: missing pending offer")?;
-            let value = text(&bytes)?;
-            let field = |name| {
-                value
-                    .get(name)
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .ok_or_else(|| "Cross-seed discovery storage: invalid pending offer".to_owned())
-            };
-            offers.push(Offer {
-                id: field("id")?,
-                title: field("title")?,
-                url: field("url")?,
-                size: match value.get("size") {
-                    Some(Value::Null) => None,
-                    Some(Value::String(size)) => Some(
-                        size.parse()
-                            .map_err(|_| "Cross-seed discovery storage: invalid offer size")?,
-                    ),
-                    _ => return Err("Cross-seed discovery storage: invalid offer size".into()),
-                },
-                info_hash: match value.get("info_hash") {
-                    Some(Value::Null) => None,
-                    Some(Value::String(hash)) => Some(hash.clone()),
-                    _ => return Err("Cross-seed discovery storage: invalid offer hash".into()),
-                },
-            });
+            offers.push(offer_from(&text(&bytes)?)?);
         }
         Ok(Some(offers))
+    }
+
+    /// Every candidate waiting to be fetched again, all indexers together.
+    pub fn retries(&mut self) -> Result<Vec<Retry>> {
+        let Some(index) = &mut self.index else {
+            return Ok(Vec::new());
+        };
+        let mut retries = Vec::new();
+        let mut after = None;
+        loop {
+            let page = index.page(&Query {
+                start: single(T_RETRY),
+                end: Some(single(T_RETRY + 1)),
+                after,
+                limit: MAX_PAGE_ROWS,
+                sequence: None,
+            })?;
+            for (_, bytes) in &page.entries {
+                retries.push(Retry::from_record(&text(bytes)?)?);
+            }
+            match page.next {
+                Some(next) => after = Some(next),
+                None => return Ok(retries),
+            }
+        }
+    }
+
+    /// Test support: moves the times of every waiting candidate `secs` back,
+    /// as if that much time had passed. Mynou never calls it.
+    pub fn age_retries(&mut self, secs: u64) -> Result<()> {
+        let mut batch = Batch::default();
+        for mut retry in self.retries()? {
+            retry.first_at = retry.first_at.saturating_sub(secs);
+            retry.next_at = retry.next_at.saturating_sub(secs);
+            let link = (retry.indexer.clone(), retry.offer.url.clone());
+            batch.retries.insert(link, Some(retry));
+        }
+        self.commit(batch)
     }
 
     /// Where a cross-seed discovery added came from.
@@ -365,23 +534,9 @@ impl DiscoveryStore {
                 Change::Put(header, (offers.len() as u32).to_le_bytes().to_vec())
             });
             for (position, offer) in offers.iter().enumerate() {
-                let mut value = Value::object();
-                value.insert("id", offer.id.clone());
-                value.insert("title", offer.title.clone());
-                value.insert("url", offer.url.clone());
-                value.insert(
-                    "size",
-                    offer
-                        .size
-                        .map_or(Value::Null, |n| Value::String(n.to_string())),
-                );
-                value.insert(
-                    "info_hash",
-                    offer.info_hash.clone().map_or(Value::Null, Value::String),
-                );
                 changes.push(Change::Put(
                     key(T_OFFER, &[indexer, transfer, &position.to_string()]),
-                    json::stringify(&value).into_bytes(),
+                    json::stringify(&offer_json(offer)).into_bytes(),
                 ));
             }
         }
@@ -400,6 +555,13 @@ impl DiscoveryStore {
                 key(T_SEEN, &[indexer]),
                 joined.join("\n").into_bytes(),
             ));
+        }
+        for ((indexer, url), retry) in &batch.retries {
+            let key = key(T_RETRY, &[indexer, url]);
+            changes.push(match retry {
+                Some(retry) => Change::Put(key, json::stringify(&retry.record()).into_bytes()),
+                None => Change::Delete(key),
+            });
         }
         for (indexer, transfer, at) in &batch.searched {
             changes.push(Change::Put(

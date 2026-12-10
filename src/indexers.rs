@@ -571,21 +571,18 @@ pub(crate) fn fetch(
 
 /// One download from a link the source published. A link on another origin,
 /// such as another host of the same site, is fetched without the source's
-/// authentication headers or cookies: such links carry their own key.
+/// authentication headers or cookies: such links carry their own key. Its
+/// error also gives the status an answer refused the download with, if one
+/// did, but a 429: cross-seed asks a link that answered 403 again later.
 pub(crate) fn fetch_link(
     source: &Source,
     url: &str,
     accept: &str,
     deadline: Instant,
-) -> Result<Response> {
-    fetch_scoped(
-        source,
-        url,
-        accept,
-        deadline,
-        Scope::Link,
-        &mut Outcome::default(),
-    )
+) -> std::result::Result<Response, (String, Option<u16>)> {
+    let mut outcome = Outcome::default();
+    fetch_scoped(source, url, accept, deadline, Scope::Link, &mut outcome)
+        .map_err(|error| (error, outcome.refused))
 }
 
 /// How long the download of a request's `.torrent` link may take once its
@@ -1331,7 +1328,7 @@ mod tests {
         let soon = Instant::now() + Duration::from_secs(5);
         assert_eq!(
             fetch_link(&paced, &link, ACCEPT_METAINFO, soon).unwrap_err(),
-            "Indexer: source rate limit reached"
+            ("Indexer: source rate limit reached".to_owned(), None)
         );
         // ...while a request's link waits for it to pass, unless Mynou stops.
         let stopping = AtomicBool::new(true);
@@ -1353,7 +1350,7 @@ mod tests {
         let held = busy.options.runtime.lock().unwrap();
         assert_eq!(
             fetch_link(&busy, &link, ACCEPT_METAINFO, soon).unwrap_err(),
-            "Indexer: source is busy"
+            ("Indexer: source is busy".to_owned(), None)
         );
         std::thread::scope(|scope| {
             let waiting = scope.spawn(|| request_metainfo(&busy, &link, &never));
