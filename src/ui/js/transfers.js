@@ -59,13 +59,19 @@ function openAddTorrent() {
   source.focus();
 }
 
+/** The choice to delete the files too, and what stays even then. */
+const filesChoice = (box) => [
+  h('label', { class: 'field check' }, box, 'Also delete the downloaded files'),
+  h('p', { class: 'hint' }, 'Files another transfer also uses stay until the last of them is removed. Files of a torrent added to a folder stay too if they are not checked yet or failed the check.'),
+];
+
 /** Confirms a removal; the downloaded files go too only when asked. */
 export function openRemove(transfer, title, removed) {
   const files = h('input', { type: 'checkbox' });
   const remove = h('button', { type: 'submit', class: 'destructive' }, icon('trash'), 'Remove');
   const form = h('form', { class: 'sheet' },
     h('p', { class: 'muted' }, 'The transfer stops and leaves the list. A film or an episode still waiting on it is cancelled; what is already in your library stays.'),
-    h('label', { class: 'field check' }, files, 'Also delete the downloaded files'),
+    filesChoice(files),
     h('div', { class: 'actions' },
       h('button', { type: 'button', class: 'secondary', onclick: () => $('#detail').close() }, 'Keep it'), remove));
   form.addEventListener('submit', (event) => {
@@ -74,7 +80,7 @@ export function openRemove(transfer, title, removed) {
       await link.call('POST', `/api/transfers/${encodeURIComponent(transfer.id)}/remove`, { delete_files: files.checked });
       $('#detail').close();
       removed?.();
-    }, files.checked ? 'Removed with its files' : 'Removed; the files stay in the download folder');
+    }, files.checked ? 'Removed; its files go too, unless another transfer uses them' : 'Removed; the files stay in the download folder');
   });
   openDetail(`Remove ${title}?`, form);
 }
@@ -646,7 +652,7 @@ function confirmRemove(ids) {
   const remove = h('button', { type: 'submit', class: 'destructive' }, icon('trash'), 'Remove');
   const form = h('form', { class: 'sheet' },
     h('p', { class: 'muted' }, `${one ? 'The transfer stops' : `${plural(ids.length, 'transfer')} stop`} and leave${one ? 's' : ''} the list. A film or an episode still waiting on ${one ? 'it' : 'one of them'} is cancelled; what is already in your library stays.`),
-    h('label', { class: 'field check' }, files, 'Also delete the downloaded files'),
+    filesChoice(files),
     h('div', { class: 'actions' },
       h('button', { type: 'button', class: 'secondary', onclick: () => $('#detail').close() }, 'Keep'), remove));
   form.addEventListener('submit', (event) => {

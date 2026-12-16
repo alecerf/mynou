@@ -8,7 +8,9 @@ use mynou::engine::Engine;
 use mynou::json::{self, Value};
 use mynou::net::HttpClient;
 use mynou::server::Api;
-use mynou::torrent::{Client, ClientMode, DownloadConfig, TransferPolicy, transport};
+use mynou::torrent::{
+    Client, ClientMode, DownloadConfig, TransferPolicy, pause_persisted, transport,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -76,7 +78,11 @@ impl Fixture {
                     (b"length".to_vec(), Bencode::Int(bytes.len() as i64)),
                     (
                         b"path".to_vec(),
-                        Bencode::List(vec![Bencode::Bytes(path.as_bytes().to_vec())]),
+                        Bencode::List(
+                            path.split('/')
+                                .map(|part| Bencode::Bytes(part.as_bytes().to_vec()))
+                                .collect(),
+                        ),
                     ),
                 ]))
             })
@@ -348,10 +354,11 @@ fn a_torrent_added_over_its_files_is_checked_in_place_and_seeds_while_downloads_
         .collect();
     assert_eq!(after, before);
     assert_eq!(fs::metadata(shared).unwrap().nlink(), 2);
-    // Its files are the user's: never deleted with the transfer.
-    assert!(seeder.remove(&fixture.id, true).is_err());
-    seeder.remove(&fixture.id, false).unwrap();
-    fixture.assert_in(&folder);
+    // Removed with its files, it leaves the other path its data.
+    remove(&seeder, &fixture.id, true);
+    assert!(!folder.join("Pack").exists());
+    let elsewhere = scratch.0.join("elsewhere").join("one.bin");
+    assert_eq!(fs::read(elsewhere).unwrap(), fixture.files[0].1);
 }
 
 #[test]
@@ -905,4 +912,349 @@ fn transfers_over_the_same_files_or_hard_links_of_them_are_shown_together() {
     let detail = server.get(&format!("/api/transfers/{}", alone.id));
     let others = detail.get("shared_with").and_then(Value::as_array).unwrap();
     assert!(others.is_empty());
+}
+
+/// The same files as a torrent of their own, as another tracker lists them.
+fn again(fixture: &Fixture, name: &str, files: &[&str], piece: usize) -> Fixture {
+    let files: Vec<(&str, Vec<u8>)> = files
+        .iter()
+        .map(|file| {
+            let path = Path::new(name).join(file);
+            let (_, bytes) = fixture.files.iter().find(|(p, _)| *p == path).unwrap();
+            (*file, bytes.clone())
+        })
+        .collect();
+    Fixture::with_pieces(name, &files, None, piece)
+}
+
+/// Removes a transfer and waits until Mynou forgot it, its files deleted.
+fn remove(client: &Client, id: &str, delete_files: bool) {
+    client.remove(id, delete_files).unwrap();
+    wait(|| client.check(id).is_err());
+}
+
+#[test]
+fn removing_a_transfer_added_to_a_folder_deletes_its_files_and_nothing_else() {
+    let scratch = Scratch::new();
+    let files = [
+        ("one.bin", content(BLOCK * 3 + 100, 1)),
+        ("inside/two.bin", content(BLOCK * 2, 2)),
+        ("inside/empty.txt", Vec::new()),
+    ];
+    let fixture = Fixture::new("Pack", &files, None);
+    let config = client_config(&scratch.0.join("seed"), true);
+    let folder = config.data_dir.join("library").join("done");
+    fixture.place(&folder);
+    let client = open(config.clone(), false);
+    let metadata = &fixture.metadata;
+    client.add(metadata, "library/done", false).unwrap();
+    ready(&client, &fixture.id);
+
+    // Without its files, the transfer goes and every file stays.
+    remove(&client, &fixture.id, false);
+    fixture.assert_in(&folder);
+
+    // With them, what the torrent does not list stays, and its folder too.
+    let notes = folder.join("Pack").join("notes.txt");
+    fs::write(&notes, b"not in the torrent").unwrap();
+    let beside = folder.join("beside.bin");
+    fs::write(&beside, b"not in the torrent").unwrap();
+    client.add(metadata, "library/done", false).unwrap();
+    ready(&client, &fixture.id);
+    remove(&client, &fixture.id, true);
+    for (path, _) in &fixture.files {
+        assert!(!folder.join(path).exists(), "{path:?}");
+    }
+    assert!(!folder.join("Pack").join("inside").exists());
+    assert_eq!(fs::read(&notes).unwrap(), b"not in the torrent");
+    assert_eq!(fs::read(&beside).unwrap(), b"not in the torrent");
+
+    // The folders left empty go, never one a torrent was added to.
+    fs::remove_file(&notes).unwrap();
+    fs::remove_file(&beside).unwrap();
+    let within = Fixture::new("Within", &[("in.bin", content(BLOCK, 3))], None);
+    let pack = "library/done/Pack";
+    client.add(&within.metadata, pack, false).unwrap();
+    for last in [false, true] {
+        fixture.place(&folder);
+        client.add(metadata, "library/done", false).unwrap();
+        ready(&client, &fixture.id);
+        remove(&client, &fixture.id, true);
+        assert!(!folder.join("Pack").join("inside").exists());
+        assert_eq!(folder.join("Pack").is_dir(), !last);
+        assert!(folder.is_dir());
+        if !last {
+            remove(&client, &within.id, true);
+        }
+    }
+    // Nor the download folder.
+    fixture.place(&config.data_dir);
+    client.add(metadata, "", false).unwrap();
+    ready(&client, &fixture.id);
+    remove(&client, &fixture.id, true);
+    assert!(!config.data_dir.join("Pack").exists());
+    assert!(config.data_dir.is_dir());
+}
+
+#[test]
+fn a_file_another_transfer_uses_stays_until_the_last_of_them_is_removed() {
+    let scratch = Scratch::new();
+    let files = [
+        ("one.bin", content(BLOCK * 4, 1)),
+        ("two.bin", content(BLOCK * 2, 2)),
+    ];
+    let first = Fixture::new("Pack", &files, None);
+    let second = again(&first, "Pack", &["one.bin"], BLOCK * 2);
+    let linked = again(&first, "Pack", &["one.bin", "two.bin"], BLOCK * 4);
+    let config = client_config(&scratch.0.join("seed"), true);
+    let (here, there) = (config.data_dir.join("here"), config.data_dir.join("there"));
+    first.place(&here);
+    fs::create_dir_all(there.join("Pack")).unwrap();
+    for (path, _) in &first.files {
+        fs::hard_link(here.join(path), there.join(path)).unwrap();
+    }
+    let client = open(config.clone(), false);
+    client.add(&first.metadata, "here", false).unwrap();
+    client.add(&second.metadata, "here", false).unwrap();
+    client.add(&linked.metadata, "there", false).unwrap();
+    for fixture in [&first, &second, &linked] {
+        ready(&client, &fixture.id);
+    }
+    // Paused, one of them is not loaded after a restart: it still counts.
+    client.pause(&second.id).unwrap();
+    drop(client);
+    let client = open(config, false);
+
+    remove(&client, &first.id, true);
+    second.assert_in(&here);
+    assert!(!here.join("Pack").join("two.bin").exists());
+    // Other links of the same files are other files.
+    linked.assert_in(&there);
+    remove(&client, &second.id, true);
+    assert!(!here.join("Pack").exists());
+    linked.assert_in(&there);
+    assert!(client.check(&linked.id).unwrap().ready);
+    remove(&client, &linked.id, true);
+    assert!(!there.join("Pack").exists());
+    assert!(there.is_dir());
+}
+
+#[test]
+fn a_shared_file_is_known_by_any_spelling_of_its_path() {
+    let scratch = Scratch::new();
+    let name = "Caf\u{e9}";
+    let fixture = Fixture::new(name, &[("one.bin", content(BLOCK * 2, 1))], None);
+    let other = Fixture::with_pieces(
+        "Cafe\u{301}",
+        &[("one.bin", content(BLOCK * 2, 1))],
+        None,
+        BLOCK * 2,
+    );
+    let config = client_config(&scratch.0.join("seed"), true);
+    let folder = config.data_dir.join("here");
+    fixture.place(&folder);
+    if !folder.join(&other.files[0].0).exists() {
+        // This file system keeps the two spellings apart.
+        return;
+    }
+    let client = open(config, false);
+    client.add(&fixture.metadata, "here", false).unwrap();
+    client.add(&other.metadata, "here", false).unwrap();
+    ready(&client, &fixture.id);
+    ready(&client, &other.id);
+    remove(&client, &fixture.id, true);
+    other.assert_in(&folder);
+    remove(&client, &other.id, true);
+    assert!(!folder.join(name).exists());
+}
+
+#[test]
+fn files_not_known_to_be_the_torrents_stay() {
+    let scratch = Scratch::new();
+    let files = [
+        ("damaged.bin", content(BLOCK * 3, 1)),
+        ("good.bin", content(BLOCK * 2, 2)),
+        ("long.bin", content(BLOCK * 2, 3)),
+        ("other.bin", content(BLOCK * 2, 4)),
+        ("link.bin", content(BLOCK * 2, 5)),
+        ("inside/moved.bin", content(BLOCK * 2, 6)),
+    ];
+    let fixture = Fixture::new("Pack", &files, None);
+    let config = client_config(&scratch.0.join("seed"), true);
+    let folder = config.data_dir.join("mixed");
+    fixture.place(&folder);
+    let at = |name: &str| folder.join("Pack").join(name);
+    // One damaged piece of three, another length, and other bytes.
+    let mut damaged = content(BLOCK * 3, 1);
+    damaged[BLOCK] ^= 1;
+    fs::write(at("damaged.bin"), &damaged).unwrap();
+    fs::write(at("long.bin"), content(BLOCK * 2 + 1, 3)).unwrap();
+    fs::write(at("other.bin"), content(BLOCK * 2, 9)).unwrap();
+    let client = open(config, false);
+    client.add(&fixture.metadata, "mixed", false).unwrap();
+    wait(|| client.check(&fixture.id).unwrap().message == WAITING);
+    // Links that took the place of a file and of a folder since.
+    let outside = scratch.0.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::rename(at("link.bin"), outside.join("link.bin")).unwrap();
+    std::os::unix::fs::symlink(outside.join("link.bin"), at("link.bin")).unwrap();
+    fs::rename(at("inside"), outside.join("inside")).unwrap();
+    std::os::unix::fs::symlink(outside.join("inside"), at("inside")).unwrap();
+
+    remove(&client, &fixture.id, true);
+    assert!(!at("damaged.bin").exists());
+    assert!(!at("good.bin").exists());
+    assert_eq!(fs::read(at("long.bin")).unwrap().len(), BLOCK * 2 + 1);
+    assert_eq!(fs::read(at("other.bin")).unwrap(), content(BLOCK * 2, 9));
+    assert!(fs::symlink_metadata(at("link.bin")).unwrap().is_symlink());
+    assert!(fs::symlink_metadata(at("inside")).unwrap().is_symlink());
+    assert!(outside.join("link.bin").exists());
+    assert!(outside.join("inside").join("moved.bin").exists());
+}
+
+#[test]
+fn files_a_download_made_in_a_folder_go_with_it_and_unchecked_ones_stay() {
+    let scratch = Scratch::new();
+    let files = [
+        ("one.bin", content(BLOCK * 2, 1)),
+        ("two.bin", content(BLOCK * 2, 2)),
+    ];
+    let fixture = Fixture::new("Pack", &files, None);
+    let config = client_config(&scratch.0.join("client"), true);
+    let folder = config.data_dir.join("new");
+    // Nothing is there: the download makes the files, and finds no peer.
+    let client = open(config.clone(), true);
+    client.add(&fixture.metadata, "new", false).unwrap();
+    wait(|| folder.join("Pack").join("two.bin").exists());
+    remove(&client, &fixture.id, true);
+    assert!(!folder.join("Pack").exists());
+    assert!(folder.is_dir());
+
+    // Removed before its check read a file, nothing says whose it is.
+    fixture.place(&folder);
+    client.add(&fixture.metadata, "new", false).unwrap();
+    ready(&client, &fixture.id);
+    drop(client);
+    fs::remove_file(config.state_dir.join(format!("{}.check", fixture.id))).unwrap();
+    pause_persisted(&config, &fixture.id).unwrap();
+    let client = open(config, true);
+    remove(&client, &fixture.id, true);
+    fixture.assert_in(&folder);
+}
+
+#[test]
+fn files_in_the_library_stay() {
+    let scratch = Scratch::new();
+    let fixture = Fixture::new("Film", &[("film.bin", content(BLOCK * 2, 1))], None);
+    let config = client_config(&scratch.0.join("client"), true);
+    let library = config.data_dir.join("films");
+    fixture.place(&library);
+    let client = Client::open_with_mode(
+        config,
+        TransferPolicy::default(),
+        Arc::new(|_: &str| -> mynou::Result<bool> { Ok(true) }),
+        transport::direct(),
+        ClientMode {
+            fetch: false,
+            library: vec![library.clone()],
+            ..ClientMode::default()
+        },
+    )
+    .unwrap();
+    client.add(&fixture.metadata, "films", false).unwrap();
+    ready(&client, &fixture.id);
+    remove(&client, &fixture.id, true);
+    fixture.assert_in(&library);
+}
+
+#[test]
+fn an_interrupted_or_failed_removal_leaves_a_paused_transfer_to_remove_again() {
+    let scratch = Scratch::new();
+    let files = [
+        ("one.bin", content(BLOCK * 2, 1)),
+        ("two.bin", content(BLOCK * 2, 2)),
+    ];
+    let fixture = Fixture::new("Pack", &files, None);
+    let config = client_config(&scratch.0.join("seed"), true);
+    let folder = config.data_dir.join("here");
+    fixture.place(&folder);
+    let client = open(config.clone(), false);
+    client.add(&fixture.metadata, "here", false).unwrap();
+    ready(&client, &fixture.id);
+
+    // The disk is away: no file is taken for deleted.
+    let away = scratch.0.join("away");
+    fs::rename(&config.data_dir, &away).unwrap();
+    client.remove(&fixture.id, true).unwrap();
+    wait(|| {
+        let message = client.check(&fixture.id).unwrap().message;
+        message.contains("download folder is not there")
+    });
+    let transfer = client.transfer(&fixture.id).unwrap();
+    assert_eq!(flag(&transfer, "paused"), Some(true));
+    fs::rename(&away, &config.data_dir).unwrap();
+    fixture.assert_in(&folder);
+    drop(client);
+
+    // Stopped after the first file went, before the transfer was forgotten.
+    fs::remove_file(folder.join("Pack").join("one.bin")).unwrap();
+    let client = open(config, false);
+    let transfer = client.transfer(&fixture.id).unwrap();
+    assert_eq!(flag(&transfer, "paused"), Some(true));
+    assert!(folder.join("Pack").join("two.bin").exists());
+    remove(&client, &fixture.id, true);
+    assert!(!folder.join("Pack").exists());
+    assert!(folder.is_dir());
+}
+
+#[test]
+fn removing_every_transfer_of_a_shared_file_at_once_deletes_it() {
+    let scratch = Scratch::new();
+    let root = scratch.0.join("engine");
+    let files = [
+        ("one.bin", content(BLOCK * 4, 1)),
+        ("two.bin", content(BLOCK * 2, 2)),
+    ];
+    let first = Fixture::new("Pack", &files, None);
+    let second = again(&first, "Pack", &["one.bin", "two.bin"], BLOCK * 2);
+    let third = again(&first, "Pack", &["two.bin"], BLOCK * 4);
+    let server = Server::open(&root);
+    let folder = server.engine.config().downloads.data_dir.join("shared");
+    first.place(&folder);
+    let add = || {
+        for fixture in [&first, &second, &third] {
+            let mut body = Value::object();
+            body.insert("torrent", base64(&fixture.metadata));
+            body.insert("folder", "shared");
+            let (status, added) = server.call("POST", "/api/transfers", &body);
+            assert_eq!(status, 200, "{}", json::stringify(&added));
+        }
+        for fixture in [&first, &second, &third] {
+            wait(|| {
+                let transfer = server.engine.transfer(&fixture.id).unwrap();
+                text(&transfer, "status") == Some("ready")
+            });
+        }
+    };
+    let remove = |delete_files: bool| {
+        let ids = [&first, &second, &third].map(|fixture| Value::from(fixture.id.as_str()));
+        let mut body = Value::object();
+        body.insert("action", "remove");
+        body.insert("ids", Value::Array(ids.to_vec()));
+        body.insert("delete_files", delete_files);
+        let (status, removed) = server.call("POST", "/api/transfers/control", &body);
+        assert_eq!(status, 200, "{}", json::stringify(&removed));
+        assert_eq!(removed.get("changed").and_then(Value::as_u64), Some(3));
+        wait(|| {
+            let rows = server.get("/api/transfers/rows");
+            rows.get("total").and_then(Value::as_u64) == Some(0)
+        });
+    };
+    add();
+    remove(false);
+    first.assert_in(&folder);
+    add();
+    remove(true);
+    assert!(!folder.join("Pack").exists());
+    assert!(folder.is_dir());
 }

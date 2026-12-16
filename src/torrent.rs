@@ -25,6 +25,8 @@ mod mse;
 mod parallel;
 #[path = "torrent/queue.rs"]
 mod queue;
+#[path = "torrent/removal.rs"]
+mod removal;
 #[path = "torrent/rows.rs"]
 pub(crate) mod rows;
 #[path = "torrent/schedule.rs"]
@@ -317,6 +319,8 @@ pub struct ClientMode {
     /// The identities shown to chosen trackers and their torrents' peers
     /// instead of Mynou's own, from `downloads.client_identities`.
     pub identities: Vec<ClientIdentity>,
+    /// The library's folders: removing a transfer deletes no file in them.
+    pub library: Vec<PathBuf>,
 }
 impl Default for ClientMode {
     fn default() -> Self {
@@ -324,6 +328,7 @@ impl Default for ClientMode {
             fetch: true,
             check_limit_bps: 0,
             identities: Vec::new(),
+            library: Vec::new(),
         }
     }
 }
@@ -1020,7 +1025,8 @@ fn persist_index(job: &Job) -> Result<()> {
 
 /// Forgets a removed transfer: its index record first, so an interruption
 /// leaves at worst unreferenced state files, then that state and, when asked,
-/// its downloaded files. Each step tolerates a previous partial run.
+/// the folder of its own it downloaded into. Each step tolerates a previous
+/// partial run.
 fn forget(
     config: &DownloadConfig,
     index: &Mutex<index::TransferIndex>,
@@ -2602,8 +2608,10 @@ impl Client {
     }
     /// Stops a transfer for good. The manager forgets it once its peers,
     /// announces and workers have drained, with its files when asked; until
-    /// then it stays paused, also across a restart. Returns its status as the
-    /// removal left it: it may be forgotten before any later read.
+    /// then it stays paused, also across a restart. The files of a transfer
+    /// added to a folder go as `removal` says: those another transfer uses
+    /// stay. Returns its status as the removal left it: it may be forgotten
+    /// before any later read.
     pub fn remove(&self, id: &str, delete_files: bool) -> Result<crate::json::Value> {
         let gate = cross_seed::gate(self, id)?;
         let _admission = gate
@@ -2623,9 +2631,6 @@ impl Client {
             return Err("A cross-seed transfer seeds from these files; remove it first".into());
         }
         let job = jobs.get_mut(id).ok_or("Unknown download")?;
-        if delete_files && job.check.folder.is_some() {
-            return Err("Mynou never deletes the files of a torrent added to a folder".into());
-        }
         // Paused as `cancel` does, so an interrupted removal leaves a paused transfer.
         atomic_write(
             &self.config.state_dir.join(format!("{id}.paused")),
@@ -3191,6 +3196,7 @@ impl Client {
             || config.pex != current.pex
             || mode.fetch != self.policy.mode.fetch
             || mode.identities != self.policy.mode.identities
+            || mode.library != self.policy.mode.library
         {
             return Err("This download setting needs the native client opened again".into());
         }
@@ -3836,6 +3842,8 @@ fn manager_loop(
     let mut full_seen = 0;
     let mut room_checked: Option<Instant> = None;
     let mut short_of_room: Option<String> = None;
+    // Where the transfers' files are, once a removal has files to delete.
+    let mut places = removal::Places::default();
     let mut tuned = policy.tuning.revision();
     while !stop.load(Ordering::Acquire) {
         // New limits apply from this turn: the seed queue scans again, the
@@ -3941,8 +3949,27 @@ fn manager_loop(
                 .collect();
             for id in retired {
                 if let Some(mut job) = map.remove(&id) {
+                    let added = job.check.folder.is_some();
+                    if added && job.removing == Some(true) {
+                        // Before the transfer is forgotten: an interruption
+                        // leaves it paused, to be removed again, and no file
+                        // that no transfer lists.
+                        let context = (&config, &*index);
+                        match places.delete(context, &map, &policy.mode, &job) {
+                            Ok(files) => crate::info!("Files of removed transfer {id}: {files}"),
+                            Err(error) => {
+                                crate::warn!("Could not remove transfer {id}: {error}");
+                                job.removing = None;
+                                job.retiring = false;
+                                job.status.message = error;
+                                map.insert(id, job);
+                                continue;
+                            }
+                        }
+                    }
                     let result = match job.removing {
-                        Some(delete_files) => forget(&config, &index, &id, delete_files),
+                        Some(delete_files) => forget(&config, &index, &id, delete_files && !added)
+                            .inspect(|()| places.forget(&id)),
                         None => persist_control(&config, &mut job),
                     };
                     if let Err(error) = result {
@@ -7064,7 +7091,7 @@ mod control_runtime_tests {
         let mode = ClientMode {
             fetch: true,
             check_limit_bps: 4_096,
-            identities: Vec::new(),
+            ..ClientMode::default()
         };
         client.reconfigure(&tuned, &policy, &mode).unwrap();
         let now = client.tuned();

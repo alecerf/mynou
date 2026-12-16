@@ -774,11 +774,21 @@ are, only reading them, one torrent at a time and at most at the **Check
 speed limit**, and remembers what it found: a restart checks nothing again
 unless a file changed. A complete torrent then seeds, even with **Download
 torrents** off; missing pieces download only while it is on. Mynou never
-writes into a file that has other hard links, and never deletes these files.
-Add `"paused": true` to check a torrent without seeding it, then resume it
-with `POST /api/transfers/control` and `{"action": "resume", "ids": […]}`, up
-to 500 at a time; `pause`, `recheck` and `remove` work the same way, and
-`remove` deletes the downloaded files too with `"delete_files": true`.
+writes into a file that has other hard links, and deletes these files only
+when you remove the transfer with its files. Add `"paused": true` to check a
+torrent without seeding it, then resume it with `POST /api/transfers/control`
+and `{"action": "resume", "ids": […]}`, up to 500 at a time; `pause`,
+`recheck` and `remove` work the same way, and `remove` deletes the downloaded
+files too with `"delete_files": true`.
+
+In a folder you added a torrent to, that deletes only files the torrent lists,
+then the folders left empty below that folder. A file stays when another
+transfer uses the same path, until the last of them is removed with its files;
+when it is in the library; or when nothing says that it is the torrent's: it
+was not checked yet, has another size, or the check found no valid piece in it.
+Another hard link of a deleted file keeps its data. The log says how many files
+went and how many stayed, and why. If a file cannot be deleted, the transfer
+stays, paused, and says so: remove it again.
 </details>
 
 <details>
