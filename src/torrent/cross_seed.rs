@@ -823,7 +823,7 @@ pub(super) fn verify(
     if reuse.downloads() {
         mkdir_private(&base)?;
         safe_directory(&base)?;
-        prepare_selected_files(&meta, &base, stop, Some(&own))?;
+        prepare_selected_files(&meta, &base, stop, Some(&own), |_| Ok(()))?;
     }
     // Includes zero-length files that no piece read would otherwise touch.
     let mut stamps = Vec::with_capacity(meta.files.len());

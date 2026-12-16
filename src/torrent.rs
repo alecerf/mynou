@@ -319,7 +319,8 @@ pub struct ClientMode {
     /// The identities shown to chosen trackers and their torrents' peers
     /// instead of Mynou's own, from `downloads.client_identities`.
     pub identities: Vec<ClientIdentity>,
-    /// The library's folders: removing a transfer deletes no file in them.
+    /// The library's folders: removing a transfer deletes no file in one that
+    /// lies in the download folder.
     pub library: Vec<PathBuf>,
 }
 impl Default for ClientMode {
@@ -1045,7 +1046,7 @@ fn forget(
     };
     for suffix in [
         "control", "torrent", "source", "paused", "seed", "folder", "check", "hold", "seedonly",
-        "announce",
+        "announce", "made",
     ] {
         absent(fs::remove_file(
             config.state_dir.join(format!("{id}.{suffix}")),
@@ -4522,7 +4523,12 @@ fn download_sequential(
     while !stop.load(Ordering::Acquire) {
         if let Some(m) = &meta {
             if !scanned {
-                let fresh = prepare_files(m, &base, stop)?;
+                let fresh = prepare_selected_files(m, &base, stop, None, |files| {
+                    if own {
+                        return Ok(());
+                    }
+                    check::record_made(config, id, files)
+                })?;
                 have = verify_existing(m, &base, stop, &fresh);
                 counters.verified.store(
                     have.iter()
@@ -4777,17 +4783,20 @@ fn download_sequential(
 }
 
 fn prepare_files(meta: &Meta, base: &Path, stop: &AtomicBool) -> Result<Vec<bool>> {
-    prepare_selected_files(meta, base, stop, None)
+    prepare_selected_files(meta, base, stop, None, |_| Ok(()))
 }
 /// Creates and sizes the files, and says which held no byte before: their
-/// pieces are zeros and need no reading.
+/// pieces are zeros and need no reading. `made` is told the inode of each of
+/// those files, before they get their size and again if that changed it.
 fn prepare_selected_files(
     meta: &Meta,
     base: &Path,
     stop: &AtomicBool,
     selected: Option<&[bool]>,
+    made: impl Fn(&BTreeMap<usize, u64>) -> Result<()>,
 ) -> Result<Vec<bool>> {
     let mut fresh = vec![false; meta.files.len()];
+    let mut empty = BTreeMap::new();
     let mut opened = Vec::new();
     let mut identities = BTreeSet::new();
     for (index, f) in meta.files.iter().enumerate() {
@@ -4849,14 +4858,20 @@ fn prepare_selected_files(
         }
         let length = metadata.len();
         fresh[index] = length == 0;
+        if length == 0 {
+            empty.insert(index, metadata.ino());
+        }
         // Closed again at once: a torrent may list more files than this
         // process may hold open. Each one is reopened to be resized.
         if length != f.length {
-            opened.push((path, metadata, f.length));
+            opened.push((index, path, metadata, f.length));
         }
     }
+    made(&empty)?;
+    // Some file systems give a file another inode with its first byte.
+    let mut moved = BTreeMap::new();
     // No payload is resized until every opened path has a distinct identity.
-    for (path, inspected, expected) in opened {
+    let mut resize = |(index, path, inspected, expected): (usize, PathBuf, fs::Metadata, u64)| {
         if stop.load(Ordering::Acquire) {
             return Err("Download interrupted".into());
         }
@@ -4870,8 +4885,18 @@ fn prepare_selected_files(
         }
         file.set_len(expected)
             .map_err(|error| write_error(&error, "Could not resize media file"))?;
-    }
-    Ok(fresh)
+        if let Some(inode) = empty.get(&index) {
+            let sized = file.metadata().map_err(|_| "Media file is inaccessible")?;
+            let sized = std::os::unix::fs::MetadataExt::ino(&sized);
+            if sized != *inode {
+                moved.insert(index, sized);
+            }
+        }
+        Ok(())
+    };
+    let resized: Result<()> = opened.into_iter().try_for_each(&mut resize);
+    let recorded = made(&moved);
+    resized.and(recorded).map(|()| fresh)
 }
 
 /// Which pieces the files on disk already hold, hashed on every core. A piece

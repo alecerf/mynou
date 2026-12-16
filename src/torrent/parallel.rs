@@ -857,7 +857,12 @@ pub(super) fn download(
     })?;
     let fresh = with_generation(jobs, stop, id, |_| {
         super::prepare_base(&base, own)?;
-        super::prepare_selected_files(&meta, &base, stop, Some(&selected.storage))
+        super::prepare_selected_files(&meta, &base, stop, Some(&selected.storage), |files| {
+            if own {
+                return Ok(());
+            }
+            super::check::record_made(config, id, files)
+        })
     })?;
     let mut have = verify_existing(&meta, &base, stop, &fresh);
     with_generation(jobs, stop, id, |_| {
