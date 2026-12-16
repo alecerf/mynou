@@ -476,5 +476,6 @@ pub(crate) fn client_mode(config: &crate::config::Config) -> ClientMode {
         fetch: config.downloads_enabled,
         check_limit_bps: config.check_limit_bps,
         identities: config.client_identities.clone(),
+        library: vec![config.movies_root.clone(), config.series_root.clone()],
     }
 }

@@ -286,6 +286,36 @@ pub(super) fn identities(config: &DownloadConfig, id: &str) -> Vec<(u64, u64)> {
     found
 }
 
+/// Which files, by metadata index, are known to be the torrent's, so that a
+/// removal may delete them: the last check found a valid piece in the file,
+/// or found no file there and the transfer `downloads`, so its download made
+/// it. An empty file holds nothing to lose. Nothing says so of a file not
+/// checked yet, or of one no piece of which is valid: it may be anything
+/// under the same name.
+pub(super) fn recognized(
+    config: &DownloadConfig,
+    id: &str,
+    meta: &Meta,
+    downloads: bool,
+) -> Vec<bool> {
+    let point = load(config, id, meta);
+    let piece = meta.piece_length as u64;
+    let known = |(index, file): (usize, &metainfo::MediaFile)| {
+        if file.length == 0 {
+            return true;
+        }
+        let Some(point) = &point else {
+            return false;
+        };
+        let first = (file.offset / piece) as usize;
+        let last = ((file.offset + file.length - 1) / piece) as usize;
+        let have = point.have.get(first..=last);
+        have.is_some_and(|have| have.contains(&true))
+            || (downloads && point.stamps.get(index) == Some(&None))
+    };
+    meta.files.iter().enumerate().map(known).collect()
+}
+
 fn save(config: &DownloadConfig, id: &str, point: &Checkpoint) -> Result<()> {
     atomic_write(&checkpoint_path(config, id), &point.encode())
 }
@@ -697,9 +727,10 @@ impl Client {
     /// checked, then stays paused without announcing or meeting a peer until
     /// it is resumed.
     ///
-    /// Such a torrent belongs to no request: Mynou never imports, moves or
-    /// deletes its files, and never writes into a file that has other hard
-    /// links. The torrent waits in the queue: this returns before its check.
+    /// Such a torrent belongs to no request: Mynou never imports or moves its
+    /// files, deletes them only when asked to with the transfer, and never
+    /// writes into a file that has other hard links. The torrent waits in the
+    /// queue: this returns before its check.
     pub fn add(&self, metadata: &[u8], folder: &str, paused: bool) -> Result<DownloadStatus> {
         self.add_held(metadata, folder, paused.then_some(HOLD), false)
     }
