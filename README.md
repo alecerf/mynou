@@ -784,11 +784,14 @@ files too with `"delete_files": true`.
 In a folder you added a torrent to, that deletes only files the torrent lists,
 then the folders left empty below that folder. A file stays when another
 transfer uses the same path, until the last of them is removed with its files;
-when it is in the library; or when nothing says that it is the torrent's: it
-was not checked yet, has another size, or the check found no valid piece in it.
-Another hard link of a deleted file keeps its data. The log says how many files
-went and how many stayed, and why. If a file cannot be deleted, the transfer
-stays, paused, and says so: remove it again.
+when it is in a library that lies in the download folder; or when nothing says
+that it is the torrent's: it was not checked yet, has another size, was
+replaced since the check, or the check found no valid piece in it. Files that
+the transfer's own download made go even when no piece came, and so do empty
+files under the torrent's names. Another hard link
+of a deleted file keeps its data. The log says how many files went and how many
+stayed, and why. If a file cannot be deleted, the transfer stays, paused, and
+says so: remove it again.
 </details>
 
 <details>

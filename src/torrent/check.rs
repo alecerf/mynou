@@ -26,6 +26,11 @@ const UNTIL_COMPLETE: &[u8] = b"complete\n";
 const WAITING: &str = "Some pieces are missing; they download once downloads are on";
 /// The state file that keeps a torrent added to a folder seeding only.
 const SEED_ONLY: &str = "seedonly";
+/// The state file that names the files a transfer's downloads made in the
+/// folder it was added to.
+const MADE: &str = "made";
+/// Bytes a removal reads, at most, of files that changed since their check.
+const MAX_READ_AGAIN: u64 = 256 * 1024 * 1024;
 /// Why a torrent added to seed only does not download its missing pieces.
 pub(super) const SEED_ONLY_MISSING: &str =
     "Some pieces are missing; this torrent only seeds, so they never download";
@@ -53,7 +58,7 @@ pub(super) struct State {
 
 /// A file as a check found it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Stamp {
+pub(super) struct Stamp {
     length: u64,
     seconds: i64,
     nanos: i64,
@@ -62,7 +67,7 @@ struct Stamp {
 }
 
 impl Stamp {
-    fn of(metadata: &fs::Metadata) -> Self {
+    pub(super) fn of(metadata: &fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         Self {
             length: metadata.len(),
@@ -234,14 +239,18 @@ fn checkpoint_path(config: &DownloadConfig, id: &str) -> PathBuf {
 
 /// The saved checkpoint, as written, if there is one.
 fn saved(config: &DownloadConfig, id: &str) -> Option<Vec<u8>> {
-    let path = checkpoint_path(config, id);
-    let metadata = fs::symlink_metadata(&path).ok()?;
+    read_state(&checkpoint_path(config, id))
+}
+
+/// A state file of a check, as written, if there is one.
+fn read_state(path: &Path) -> Option<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path).ok()?;
     private_state_file(&metadata).ok()?;
     if metadata.len() > MAX_CHECKPOINT {
         return None;
     }
     let mut bytes = Vec::new();
-    crate::store::open_inspected(&path, &metadata)
+    crate::store::open_inspected(path, &metadata)
         .ok()?
         .take(MAX_CHECKPOINT + 1)
         .read_to_end(&mut bytes)
@@ -286,38 +295,159 @@ pub(super) fn identities(config: &DownloadConfig, id: &str) -> Vec<(u64, u64)> {
     found
 }
 
-/// Which files, by metadata index, are known to be the torrent's, so that a
-/// removal may delete them: the last check found a valid piece in the file,
-/// or found no file there and the transfer `downloads`, so its download made
-/// it. An empty file holds nothing to lose. Nothing says so of a file not
-/// checked yet, or of one no piece of which is valid: it may be anything
-/// under the same name.
-pub(super) fn recognized(
-    config: &DownloadConfig,
-    id: &str,
-    meta: &Meta,
-    downloads: bool,
-) -> Vec<bool> {
-    let point = load(config, id, meta);
-    let piece = meta.piece_length as u64;
-    let known = |(index, file): (usize, &metainfo::MediaFile)| {
-        if file.length == 0 {
-            return true;
-        }
-        let Some(point) = &point else {
-            return false;
-        };
-        let first = (file.offset / piece) as usize;
-        let last = ((file.offset + file.length - 1) / piece) as usize;
-        let have = point.have.get(first..=last);
-        have.is_some_and(|have| have.contains(&true))
-            || (downloads && point.stamps.get(index) == Some(&None))
+/// The files that a transfer's downloads made, by metadata index, with the
+/// inode each had then; none when that is not known.
+fn made(config: &DownloadConfig, id: &str) -> BTreeMap<usize, u64> {
+    let bytes = read_state(&config.state_dir.join(format!("{id}.{MADE}")));
+    let parsed = bytes.and_then(|bytes| crate::bencode::parse(&bytes).ok());
+    let Some(Value::List(files)) = parsed else {
+        return BTreeMap::new();
     };
-    meta.files.iter().enumerate().map(known).collect()
+    files
+        .iter()
+        .filter_map(|file| match file {
+            Value::List(parts) => match parts.as_slice() {
+                [Value::Int(index), Value::Int(inode)] => {
+                    Some((usize::try_from(*index).ok()?, *inode as u64))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
+/// Remembers the files a download just made in the folder a torrent was added
+/// to, each a metadata index and an inode: no check can tell them from the
+/// user's files before they hold a piece.
+pub(super) fn record_made(
+    config: &DownloadConfig,
+    id: &str,
+    files: &BTreeMap<usize, u64>,
+) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let mut known = made(config, id);
+    known.extend(files);
+    let files = known
+        .into_iter()
+        .map(|(index, inode)| Value::List(vec![Value::Int(index as i64), Value::Int(inode as i64)]))
+        .collect();
+    atomic_write(
+        &config.state_dir.join(format!("{id}.{MADE}")),
+        &crate::bencode::encode(&Value::List(files)),
+    )
+}
+
+/// What tells whether a file under one of the torrent's names is the
+/// torrent's, so that a removal may delete it.
+pub(super) struct Known<'a> {
+    meta: &'a Meta,
+    base: &'a Path,
+    point: Option<Checkpoint>,
+    made: BTreeMap<usize, u64>,
+    /// Bytes it may still read.
+    unread: u64,
+}
+
+impl<'a> Known<'a> {
+    pub(super) fn of(config: &DownloadConfig, id: &str, meta: &'a Meta, base: &'a Path) -> Self {
+        Self {
+            meta,
+            base,
+            point: load(config, id, meta),
+            made: made(config, id),
+            unread: MAX_READ_AGAIN,
+        }
+    }
+
+    /// Whether the file `found` under the name of file `index` is the
+    /// torrent's: the last check found a valid piece in it or, when no check
+    /// knows a piece of it, a download that did not complete yet made it. One
+    /// that changed since that check must still hold such a piece. Nothing
+    /// says so of a file not checked yet, of another length, or with no valid
+    /// piece: it may be anything under the same name. An empty file holds
+    /// nothing to lose.
+    pub(super) fn holds(&mut self, index: usize, found: &fs::Metadata) -> bool {
+        let now = Stamp::of(found);
+        if !found.is_file() || now.length == 0 {
+            return found.is_file();
+        }
+        let file = &self.meta.files[index];
+        if now.length != file.length {
+            return false;
+        }
+        let made = self.made.get(&index) == Some(&now.inode);
+        let Some(point) = &self.point else {
+            return made;
+        };
+        let piece = self.meta.piece_length as u64;
+        let end = file.offset + file.length;
+        let pieces = (file.offset / piece) as usize..=((end - 1) / piece) as usize;
+        let valid = |index: &usize| point.have.get(*index) == Some(&true);
+        // One piece that holds only bytes of this file says enough. One that
+        // it shares may hold just a few of them: it counts only when there is
+        // no other, and each must be there.
+        let whole = |index: &usize| {
+            let start = *index as u64 * piece;
+            start >= file.offset && start + self.meta.piece_size(*index) as u64 <= end
+        };
+        let shared = !pieces.clone().any(|index| whole(&index));
+        let known: Vec<usize> = pieces
+            .filter(|index| valid(index) && (shared || whole(index)))
+            .collect();
+        let (Some(first), Some(last)) = (known.first(), known.last()) else {
+            return made;
+        };
+        // The device is left out: a disk may have another number once it is
+        // mounted again.
+        let same = |then: &Stamp| {
+            Stamp {
+                device: now.device,
+                ..*then
+            } == now
+        };
+        if matches!(point.stamps.get(index), Some(Some(then)) if same(then)) {
+            return true;
+        }
+        let mut spent = false;
+        let mut on_disk = |index: usize| {
+            let size = self.meta.piece_size(index) as u64;
+            let Some(left) = self.unread.checked_sub(size) else {
+                spent = true;
+                return false;
+            };
+            self.unread = left;
+            piece_on_disk(self.meta, self.base, index)
+        };
+        let mut read = BTreeSet::from([*first, known[known.len() / 2], *last]).into_iter();
+        let found = if shared {
+            read.all(&mut on_disk)
+        } else {
+            read.any(&mut on_disk)
+        };
+        found || (spent && made)
+    }
+}
+
+/// Saves what a check found. Once every piece is valid, the files are known by
+/// them and no longer by who made them.
 fn save(config: &DownloadConfig, id: &str, point: &Checkpoint) -> Result<()> {
-    atomic_write(&checkpoint_path(config, id), &point.encode())
+    atomic_write(&checkpoint_path(config, id), &point.encode())?;
+    if point.complete() {
+        forget_made(config, id)?;
+    }
+    Ok(())
+}
+
+/// Forgets which files the transfer's downloads made.
+fn forget_made(config: &DownloadConfig, id: &str) -> Result<()> {
+    match fs::remove_file(config.state_dir.join(format!("{id}.{MADE}"))) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("Could not forget the files the download made".into()),
+    }
 }
 
 /// Forgets what checks found, so the next one reads every piece.
@@ -652,6 +782,12 @@ pub(super) fn parse_folder(config: &DownloadConfig, text: &str) -> Result<PathBu
 
 /// The folder a transfer was added to, if it was.
 pub(super) fn load_folder(config: &DownloadConfig, id: &str) -> Result<Option<PathBuf>> {
+    let text = folder_text(config, id)?;
+    text.map(|text| parse_folder(config, &text)).transpose()
+}
+
+/// The folder a transfer was added to, as written: it may be gone, or a link.
+pub(super) fn folder_text(config: &DownloadConfig, id: &str) -> Result<Option<String>> {
     let path = config.state_dir.join(format!("{id}.folder"));
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
@@ -667,7 +803,7 @@ pub(super) fn load_folder(config: &DownloadConfig, id: &str) -> Result<Option<Pa
                 .map_err(|error| error.to_string())
         })
         .map_err(|_| "Could not read the transfer folder")?;
-    parse_folder(config, &text).map(Some)
+    Ok(Some(text))
 }
 
 /// Whether the transfer waits for its check before it runs: `Some(true)`
@@ -797,6 +933,8 @@ impl Client {
         let state = |suffix: &str| self.config.state_dir.join(format!("{id}.{suffix}"));
         // A checkpoint left by an earlier transfer of this torrent is not trusted.
         forget_checkpoint(&self.config, &id)?;
+        // Nor are the files it made: they are the user's since it was removed.
+        forget_made(&self.config, &id)?;
         atomic_write(&state("control"), &control.encode()?)?;
         atomic_write(&state("torrent"), &meta.encoded)?;
         atomic_write(&state("folder"), text.as_bytes())?;

@@ -1066,6 +1066,196 @@ fn a_shared_file_is_known_by_any_spelling_of_its_path() {
     other.assert_in(&folder);
     remove(&client, &other.id, true);
     assert!(!folder.join(name).exists());
+
+    // A torrent may name one file twice: it stays under both names.
+    let bytes = content(BLOCK * 2, 1);
+    let files = [("a.bin", bytes.clone()), ("A.bin", bytes.clone())];
+    let twice = Fixture::new("Twice", &files, None);
+    let once = Fixture::with_pieces("Twice", &[("a.bin", bytes)], None, BLOCK * 2);
+    twice.place(&folder);
+    client.add(&twice.metadata, "here", false).unwrap();
+    client.add(&once.metadata, "here", false).unwrap();
+    ready(&client, &twice.id);
+    ready(&client, &once.id);
+    remove(&client, &twice.id, true);
+    once.assert_in(&folder);
+}
+
+#[test]
+fn a_file_that_took_the_place_of_the_torrents_stays() {
+    let scratch = Scratch::new();
+    let files = [
+        ("again.bin", content(BLOCK * 2, 1)),
+        ("other.bin", content(BLOCK * 2, 2)),
+    ];
+    let fixture = Fixture::new("Pack", &files, None);
+    let config = client_config(&scratch.0.join("seed"), true);
+    let folder = config.data_dir.join("here");
+    let at = |name: &str| folder.join("Pack").join(name);
+    fixture.place(&folder);
+    let client = open(config, true);
+    client.add(&fixture.metadata, "here", false).unwrap();
+    ready(&client, &fixture.id);
+    client.pause(&fixture.id).unwrap();
+    // Written again since the check: one with the torrent's bytes, one with
+    // others as long.
+    for (name, bytes) in [("again.bin", 1), ("other.bin", 9)] {
+        fs::remove_file(at(name)).unwrap();
+        fs::write(at(name), content(BLOCK * 2, bytes)).unwrap();
+    }
+    remove(&client, &fixture.id, true);
+    assert!(!at("again.bin").exists());
+    assert_eq!(fs::read(at("other.bin")).unwrap(), content(BLOCK * 2, 9));
+
+    // Nothing there at the check, and no download ran since.
+    fs::remove_file(at("other.bin")).unwrap();
+    client.add(&fixture.metadata, "here", true).unwrap();
+    let paused = "Files checked, some pieces are missing; paused";
+    wait(|| client.check(&fixture.id).unwrap().message == paused);
+    fs::write(at("other.bin"), content(BLOCK * 2, 9)).unwrap();
+    remove(&client, &fixture.id, true);
+    assert_eq!(fs::read(at("other.bin")).unwrap(), content(BLOCK * 2, 9));
+
+    // The first bytes of many files are the same: a piece that ends there
+    // says nothing while others lie whole in the file.
+    let alike = |variant| [content(8, 0), content(BLOCK * 3, variant)].concat();
+    let files = [
+        ("short.bin", content(BLOCK - 8, 1)),
+        ("alike.bin", alike(2)),
+    ];
+    let fixture = Fixture::new("Pack", &files, None);
+    fixture.place(&folder);
+    client.add(&fixture.metadata, "here", false).unwrap();
+    ready(&client, &fixture.id);
+    client.pause(&fixture.id).unwrap();
+    fs::remove_file(at("alike.bin")).unwrap();
+    fs::write(at("alike.bin"), alike(9)).unwrap();
+    remove(&client, &fixture.id, true);
+    assert!(!at("short.bin").exists());
+    assert_eq!(fs::read(at("alike.bin")).unwrap(), alike(9));
+
+    // Nor when the check itself found it there.
+    fs::write(at("short.bin"), &fixture.files[0].1).unwrap();
+    client.add(&fixture.metadata, "here", true).unwrap();
+    wait(|| client.check(&fixture.id).unwrap().message == paused);
+    remove(&client, &fixture.id, true);
+    assert!(!at("short.bin").exists());
+    assert_eq!(fs::read(at("alike.bin")).unwrap(), alike(9));
+}
+
+#[test]
+fn a_file_written_over_a_completed_download_stays() {
+    let scratch = Scratch::new();
+    let tracker = Tracker::open();
+    let files = [
+        ("one.bin", content(BLOCK * 2, 1)),
+        ("two.bin", content(BLOCK * 2, 2)),
+    ];
+    let fixture = Fixture::new("Pack", &files, Some(&tracker.url));
+    let seed = client_config(&scratch.0.join("seed"), true);
+    fixture.place(&seed.data_dir.join("here"));
+    let seeder = open(seed, false);
+    seeder.add(&fixture.metadata, "here", false).unwrap();
+    ready(&seeder, &fixture.id);
+    tracker.peers.lock().unwrap().push(seeder.listen_port());
+
+    let config = client_config(&scratch.0.join("client"), true);
+    for checked_again in [false, true] {
+        let name = if checked_again { "second" } else { "first" };
+        let mut client = open(config.clone(), true);
+        client.add(&fixture.metadata, name, false).unwrap();
+        ready(&client, &fixture.id);
+        client.pause(&fixture.id).unwrap();
+        // In place, so the file is still the one the download made.
+        let one = config.data_dir.join(name).join("Pack").join("one.bin");
+        fs::write(&one, content(BLOCK * 2, 9)).unwrap();
+        if checked_again {
+            drop(client);
+            client = open(config.clone(), false);
+            client.resume(&fixture.id).unwrap();
+            wait(|| client.check(&fixture.id).unwrap().message == WAITING);
+        }
+        remove(&client, &fixture.id, true);
+        assert_eq!(fs::read(&one).unwrap(), content(BLOCK * 2, 9));
+        assert!(!one.with_file_name("two.bin").exists());
+    }
+}
+
+#[test]
+fn a_transfer_that_cannot_be_loaded_keeps_its_files_and_no_others() {
+    let scratch = Scratch::new();
+    let files = [
+        ("one.bin", content(BLOCK * 2, 1)),
+        ("two.bin", content(BLOCK * 2, 2)),
+    ];
+    let first = Fixture::new("Pack", &files, None);
+    let broken = again(&first, "Pack", &["one.bin"], BLOCK * 2);
+    let moved = Fixture::new("Moved", &[("in.bin", content(BLOCK, 4))], None);
+    let config = client_config(&scratch.0.join("seed"), true);
+    let folder = config.data_dir.join("here");
+    first.place(&folder);
+    moved.place(&config.data_dir.join("moved"));
+    let client = open(config.clone(), false);
+    client.add(&first.metadata, "here", false).unwrap();
+    client.add(&broken.metadata, "here", false).unwrap();
+    client.add(&moved.metadata, "moved", false).unwrap();
+    ready(&client, &first.id);
+    ready(&client, &broken.id);
+    ready(&client, &moved.id);
+    drop(client);
+    // One lost its metadata, and a link took the place of the other's folder.
+    fs::write(config.state_dir.join(format!("{}.torrent", broken.id)), b"").unwrap();
+    let outside = scratch.0.join("outside");
+    fs::rename(config.data_dir.join("moved"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, config.data_dir.join("moved")).unwrap();
+    let client = open(config, false);
+    remove(&client, &first.id, true);
+    broken.assert_in(&folder);
+    assert!(!folder.join("Pack").join("two.bin").exists());
+    moved.assert_in(&outside);
+}
+
+#[test]
+fn files_listed_before_the_download_folder_moved_say_nothing() {
+    for folder in ["here", ""] {
+        let scratch = Scratch::new();
+        let first = Fixture::new("Pack", &[("one.bin", content(BLOCK * 2, 1))], None);
+        let broken = again(&first, "Pack", &["one.bin"], BLOCK * 2);
+        let mut config = client_config(&scratch.0.join("seed"), true);
+        let parent = config.data_dir.clone();
+        config.data_dir = parent.join("downloads");
+        first.place(&config.data_dir.join(folder));
+        let client = open(config.clone(), false);
+        for fixture in [&first, &broken] {
+            client.add(&fixture.metadata, folder, false).unwrap();
+            ready(&client, &fixture.id);
+        }
+        client.pause(&broken.id).unwrap();
+        drop(client);
+        let moved = if folder.is_empty() { "Pack" } else { folder };
+        fs::rename(config.data_dir.join(moved), parent.join(moved)).unwrap();
+        config.data_dir = parent.clone();
+        fs::write(config.state_dir.join(format!("{}.torrent", broken.id)), b"").unwrap();
+        let client = open(config, false);
+        client.remove(&first.id, true).unwrap();
+        wait(|| {
+            let message = client.check(&first.id).unwrap().message;
+            message.starts_with("No file was deleted")
+        });
+        broken.assert_in(&parent.join(folder));
+    }
+}
+
+#[test]
+fn a_path_too_long_to_exist_does_not_block_a_removal() {
+    let scratch = Scratch::new();
+    let long = vec!["d".repeat(240); 5].join("/");
+    let fixture = Fixture::new("Pack", &[(&*long, content(BLOCK, 1))], None);
+    let config = client_config(&scratch.0.join("seed"), true);
+    let client = open(config, false);
+    client.add(&fixture.metadata, "here", false).unwrap();
+    client.remove(&fixture.id, true).unwrap();
+    wait(|| client.transfer(&fixture.id).is_err());
 }
 
 #[test]
@@ -1130,12 +1320,23 @@ fn files_a_download_made_in_a_folder_go_with_it_and_unchecked_ones_stay() {
     assert!(!folder.join("Pack").exists());
     assert!(folder.is_dir());
 
+    // So do those a restart finds there, checks again and knows no piece of.
+    client.add(&fixture.metadata, "new", false).unwrap();
+    wait(|| folder.join("Pack").join("two.bin").exists());
+    drop(client);
+    let client = open(config.clone(), true);
+    client.recheck(&fixture.id).unwrap();
+    let checkpoint = config.state_dir.join(format!("{}.check", fixture.id));
+    wait(|| checkpoint.exists());
+    remove(&client, &fixture.id, true);
+    assert!(!folder.join("Pack").exists());
+
     // Removed before its check read a file, nothing says whose it is.
     fixture.place(&folder);
     client.add(&fixture.metadata, "new", false).unwrap();
     ready(&client, &fixture.id);
     drop(client);
-    fs::remove_file(config.state_dir.join(format!("{}.check", fixture.id))).unwrap();
+    fs::remove_file(&checkpoint).unwrap();
     pause_persisted(&config, &fixture.id).unwrap();
     let client = open(config, true);
     remove(&client, &fixture.id, true);

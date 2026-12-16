@@ -2,7 +2,7 @@
 //!
 //! Such a folder is the user's: it may hold anything, and other transfers may
 //! seed the same files. Only files the torrent lists go, and of those only the
-//! ones known to be the torrent's (`check::recognized`), at a path that no
+//! ones known to be the torrent's (`check::Known`), at a path that no
 //! transfer that stays uses, and out of the library. The folders this leaves
 //! empty go too, below the folder the torrent was added to. No link is
 //! followed, and deleting again what an interruption left is safe.
@@ -21,8 +21,8 @@ struct Listed {
     /// Its path from the download folder.
     relative: PathBuf,
     length: u64,
-    /// Known to be the torrent's, as `check::recognized` says.
-    recognized: bool,
+    /// Its place in the metadata.
+    index: usize,
 }
 
 /// Where each transfer has its files, `None` in a folder of its own. Neither
@@ -63,7 +63,7 @@ impl fmt::Display for Outcome {
 /// Unicode form, for one entry; a hard link in another folder is another one.
 fn entry(path: &Path) -> Option<[u64; 4]> {
     let file = fs::symlink_metadata(path).ok()?;
-    let folder = fs::symlink_metadata(path.parent()?).ok()?;
+    let folder = fs::metadata(path.parent()?).ok()?;
     Some([folder.dev(), folder.ino(), file.dev(), file.ino()])
 }
 
@@ -126,41 +126,82 @@ impl Places {
         id: &str,
         files: &[Listed],
     ) -> Result<(BTreeSet<usize>, BTreeSet<PathBuf>)> {
-        let mut used = BTreeSet::new();
         let mut bases = BTreeSet::new();
         let mut paths = BTreeMap::new();
-        let mut entries = BTreeMap::new();
+        let mut entries: BTreeMap<_, Vec<usize>> = BTreeMap::new();
         let mut lengths = BTreeSet::new();
         for (at, file) in files.iter().enumerate() {
             let path = config.data_dir.join(&file.relative);
-            entries.extend(entry(&path).map(|entry| (entry, at)));
-            paths.insert(path, at);
+            let entry = entry(&path);
+            if let Some(entry) = entry {
+                entries.entry(entry).or_default().push(at);
+            }
+            paths.insert(path, (at, entry));
             lengths.insert(file.length);
         }
+        let mut used = BTreeSet::new();
+        // The file at a path, and the same one under another spelling, which
+        // is as long when its length is known.
+        let mut hold = |path: &Path, length: Option<u64>| {
+            let known = paths.get(path);
+            let entry = match known {
+                Some((_, entry)) => *entry,
+                None if length.is_none_or(|length| lengths.contains(&length)) => entry(path),
+                None => None,
+            };
+            used.extend(known.map(|(at, _)| *at));
+            used.extend(
+                entry
+                    .and_then(|entry| entries.get(&entry))
+                    .into_iter()
+                    .flatten(),
+            );
+        };
+        let locked = || {
+            let index = index.lock();
+            index.map_err(|_| "Native transfer index lock is poisoned".to_owned())
+        };
         let mut after: Option<String> = None;
         loop {
-            let (ids, next, _, _) = index
-                .lock()
-                .map_err(|_| "Native transfer index lock is poisoned")?
-                .page(after.as_deref(), crate::inventory::MAX_PAGE_ROWS)?;
+            let (ids, next, _, _) =
+                locked()?.page(after.as_deref(), crate::inventory::MAX_PAGE_ROWS)?;
             for other in ids.iter().filter(|other| *other != id) {
                 let leaving = |job: &Job| job.removing == Some(true);
                 if jobs.get(other).is_some_and(leaving) {
                     continue;
                 }
-                let place = self.of(config, jobs, other).map_err(|error| {
-                    format!("No file was deleted: what transfer {other} uses is unknown ({error})")
-                })?;
-                let Some(place) = place else { continue };
-                bases.insert(place.base.clone());
-                for (path, length) in &place.files {
-                    if let Some(at) = paths.get(path) {
-                        used.insert(*at);
-                    } else if lengths.contains(length)
-                        && let Some(at) = entry(path).and_then(|entry| entries.get(&entry))
-                    {
-                        // The same file, as long, under another spelling.
-                        used.insert(*at);
+                match self.of(config, jobs, other) {
+                    Ok(None) => {}
+                    Ok(Some(place)) => {
+                        bases.insert(place.base.clone());
+                        for (path, length) in &place.files {
+                            hold(path, Some(*length));
+                        }
+                    }
+                    // Its own state is damaged: the catalog lists its files
+                    // too, where they were when it was last loaded.
+                    Err(error) => {
+                        let record = locked()?.get(other).ok().flatten();
+                        let listed = record.map(|record| record.status.files);
+                        // Not so if the download folder changed since, which
+                        // only the name of a folder below it can tell.
+                        let folder = check::folder_text(config, other).ok().flatten();
+                        let folder = folder.filter(|folder| !folder.is_empty());
+                        let base = folder.map(|folder| config.data_dir.join(folder));
+                        let here = |files: &Vec<PathBuf>| {
+                            let below = |file: &PathBuf| {
+                                base.as_ref().is_some_and(|base| file.starts_with(base))
+                            };
+                            !files.is_empty() && files.iter().all(below)
+                        };
+                        let Some(listed) = listed.filter(here) else {
+                            return Err(format!(
+                                "No file was deleted: what transfer {other} uses is unknown ({error})"
+                            ));
+                        };
+                        for path in &listed {
+                            hold(path, None);
+                        }
                     }
                 }
             }
@@ -192,17 +233,15 @@ impl Places {
         if !fs::symlink_metadata(&config.data_dir).is_ok_and(|found| found.is_dir()) {
             return Err("The download folder is not there, so no file was deleted".into());
         }
-        let downloads =
-            check::fetches(job, mode.fetch) || job.counters.downloaded.load(Ordering::Relaxed) > 0;
         let files: Vec<Listed> = meta
             .files
             .iter()
-            .zip(check::recognized(config, id, meta, downloads))
-            .filter(|(file, _)| !file.padding)
-            .map(|(file, recognized)| Listed {
+            .enumerate()
+            .filter(|(_, file)| !file.padding)
+            .map(|(index, file)| Listed {
                 relative: folder.join(&file.path),
                 length: file.length,
-                recognized,
+                index,
             })
             .collect();
         let (used, bases) = self.used((config, index), jobs, id, &files)?;
@@ -212,7 +251,10 @@ impl Places {
             .filter_map(|root| fs::metadata(root).ok())
             .map(|root| (root.dev(), root.ino()))
             .collect();
+        let base = config.data_dir.join(folder);
+        let mut known = check::Known::of(config, id, meta, &base);
         let mut outcome = Outcome::default();
+        let mut doomed = Vec::new();
         let mut failure = None;
         let mut folders = BTreeSet::new();
         for (at, file) in files.iter().enumerate() {
@@ -237,19 +279,32 @@ impl Places {
                 outcome.shared += 1;
             } else if inside(&config.data_dir, relative, &library) {
                 outcome.library += 1;
-            } else if !file.recognized
-                || !found.is_file()
-                // A download that stopped early may have left a file empty.
-                || (found.len() != file.length && found.len() != 0)
-            {
-                outcome.unknown += 1;
+            } else if known.holds(file.index, &found) {
+                doomed.push((relative, check::Stamp::of(&found)));
             } else {
-                match fs::remove_file(&path) {
-                    Ok(()) => outcome.deleted += 1,
-                    Err(error) if gone(&error) => {}
-                    Err(error) => {
-                        failure.get_or_insert(error);
-                    }
+                outcome.unknown += 1;
+            }
+        }
+        // Only now: a file may be known by a piece it shares with another.
+        // Reading pieces takes a while, so each must still be the one judged.
+        for (relative, judged) in doomed {
+            let Ok(path) = confined(&config.data_dir, relative) else {
+                outcome.unknown += 1;
+                continue;
+            };
+            let result = match fs::symlink_metadata(&path) {
+                Ok(now) if check::Stamp::of(&now) != judged => {
+                    outcome.unknown += 1;
+                    continue;
+                }
+                Ok(_) => fs::remove_file(path),
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => outcome.deleted += 1,
+                Err(error) if gone(&error) => {}
+                Err(error) => {
+                    failure.get_or_insert(error);
                 }
             }
         }
@@ -269,8 +324,8 @@ impl Places {
     }
 }
 
-/// Whether nothing is at a path any more.
+/// Whether nothing is at a path, or can be, as at one too long.
 fn gone(error: &std::io::Error) -> bool {
-    use std::io::ErrorKind::{NotADirectory, NotFound};
-    matches!(error.kind(), NotFound | NotADirectory)
+    use std::io::ErrorKind::{InvalidFilename, NotADirectory, NotFound};
+    matches!(error.kind(), NotFound | NotADirectory | InvalidFilename)
 }
