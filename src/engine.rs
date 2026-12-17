@@ -1865,7 +1865,10 @@ impl Engine {
         if config.plex.enabled
             && job.imports.is_empty()
             && job.files.is_empty()
-            && job.acquisition_url.is_none()
+            // A pack gives its file to every episode of its season that waits,
+            // before Plex is asked whether it has them already.
+            && (job.acquisition_url.is_none()
+                || (job.pack_file.is_some() && job.download_id.is_none()))
             && job.request.source_path.is_none()
             && job.request.source_url.is_none()
             && if job.requester.is_some() {
@@ -1874,6 +1877,9 @@ impl Engine {
                 integrations::available(&config, &job.request)?
             }
         {
+            if job.pack_file.is_some() {
+                store::forget_release(job);
+            }
             job.state = "ready".into();
             job.progress = 1.0;
             job.next_attempt_at = 0;
@@ -1967,11 +1973,15 @@ impl Engine {
                 let client = self.downloads.get().ok_or("Downloads are disabled")?;
                 // An episode takes its file of a season pack, when one fits,
                 // before a release of its own is searched.
-                if let PackFirst::Busy = self.pack_first(&config, job)? {
-                    job.state = "queued".into();
-                    job.next_attempt_at = store::now().saturating_add(crate::pack::BUSY_SECS);
-                    return Ok(());
-                }
+                let after_packs = match self.pack_first(&config, job)? {
+                    PackFirst::Later(seconds) => {
+                        job.state = "queued".into();
+                        job.next_attempt_at = store::now().saturating_add(seconds);
+                        return Ok(());
+                    }
+                    PackFirst::Taken => false,
+                    PackFirst::Episode { after_packs } => after_packs,
+                };
                 if job.acquisition_url.is_none() {
                     // A film is not searched before it can be found.
                     if job.request.source_url.is_none() && self.film_waits(&config, job) {
@@ -1982,10 +1992,13 @@ impl Engine {
                         None => {
                             // Kept on the job, which is saved whatever the search finds.
                             integrations::learn_original_language(&config, &mut job.request);
+                            // Right after the search of its packs, it waits
+                            // for an indexer's minimum interval to run.
                             let (selected, search) = integrations::select_release_reporting(
                                 &config,
                                 &job.request,
                                 &job.rejected_releases,
+                                after_packs.then_some(&self.stopped),
                             );
                             // What it found is kept, the job saved whatever happens.
                             if search.is_some() {
@@ -2081,8 +2094,12 @@ impl Engine {
                         .filter(|_| source.starts_with("http://") || source.starts_with("https://"))
                     {
                         Some(indexer) => {
-                            let metainfo =
-                                crate::indexers::request_metainfo(indexer, source, &self.stopped)?;
+                            let metainfo = crate::indexers::request_metainfo(
+                                indexer,
+                                source,
+                                None,
+                                &self.stopped,
+                            )?;
                             client
                                 .ensure_acquisition_metainfo(&metainfo, paths, expected, policy)?
                         }

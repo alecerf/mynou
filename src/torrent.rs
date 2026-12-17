@@ -48,6 +48,7 @@ pub use cross_seed::{
     downloadable_extra,
 };
 pub use identity::ClientIdentity;
+pub(crate) use inspection::metainfo_metadata;
 pub use inspection::{MetadataFile, TorrentMetadata, inspect_metadata};
 pub use link::{LINK_OTHER_DISK, LINK_TAKEN};
 pub use selection::{FileSelection, SelectionUpdate};

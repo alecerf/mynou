@@ -386,6 +386,7 @@ impl Engine {
             ),
         );
         let plan_id = digest(json::stringify(&guard).as_bytes());
+        let mut retried = None;
         if query.apply {
             if self.read_only {
                 return Err("Requester application requires a running writable service".into());
@@ -406,7 +407,7 @@ impl Engine {
                     .ok_or("Requester: missing demand")?
                     .job_id
                     .ok_or("Requester: missing acquisition")?;
-                jobs.retry(&job_id)?;
+                retried = Some(jobs.retry(&job_id)?);
                 // Same previous-transfer handling as `Engine::retry`.
                 self.retire_previous_transfers(&mut jobs)?;
             }
@@ -433,6 +434,12 @@ impl Engine {
                     .as_ref()
                     .map_or(Value::Null, |demand| public_demand(demand, &excluded)),
             );
+        }
+        // As `Engine::retry` does; it reads the settings of the account.
+        drop(jobs);
+        drop(ledger);
+        if let Some(job) = retried {
+            self.forget_season_pack(&job)?;
         }
         Ok(result)
     }

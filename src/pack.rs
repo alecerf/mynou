@@ -1,11 +1,18 @@
 //! Explicit, bounded file-to-episode mappings for one native torrent acquisition.
 use crate::{
-    Result, date,
+    Result,
+    config::Config,
+    date,
     engine::{Engine, lock, public_job},
     json::Value,
     store::{PackFile, RecordedRelease},
+    torrent::TorrentMetadata,
 };
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    time::{Duration, Instant},
+};
 mod automatic;
 #[cfg(test)]
 mod automatic_tunnel_tests;
@@ -16,7 +23,7 @@ pub(crate) mod tunnel_tests;
 mod upgrade;
 pub(crate) use automatic::season_title_matches;
 pub use automatic::{AutoPackRequest, PackOrigin};
-pub(crate) use first::{BUSY_SECS, PackFirst, PackInFeed, SeasonPacks};
+pub(crate) use first::{PackFirst, PackInFeed, SeasonPacks};
 pub use shared::{SharedFile, SharedFileRequest};
 pub(crate) use upgrade::{Damaged, FeedPack, Inspected};
 
@@ -138,7 +145,61 @@ impl PackSubmission {
     }
 }
 
+/// Why the file list of a release could not be read, and whether it may be
+/// read later: its link was not refused, but did not answer with a torrent.
+pub(crate) struct Unread {
+    pub(crate) error: String,
+    pub(crate) again: bool,
+}
+
+impl Unread {
+    fn never(error: String) -> Self {
+        Self {
+            error,
+            again: false,
+        }
+    }
+    /// The download of a `.torrent` link failed.
+    fn link(error: String) -> Self {
+        let again = crate::torrent::rejected_status(&error)
+            .is_none_or(|status| status >= 500 || matches!(status, 408 | 429));
+        Self { error, again }
+    }
+}
+
 impl Engine {
+    /// Reads the file list of a release the indexer `source_id` published,
+    /// on the network of torrents. A `.torrent` link that opens only with the
+    /// session of its indexer is downloaded from it, as a request's link is.
+    pub(crate) fn read_release(
+        &self,
+        config: &Config,
+        source_id: Option<&str>,
+        url: &str,
+        deadline: Instant,
+    ) -> std::result::Result<TorrentMetadata, Unread> {
+        let again = |error| Unread { error, again: true };
+        self.torrent_publication().map_err(again)?;
+        let deadline = deadline.min(Instant::now() + upgrade::METADATA_WAIT);
+        let http = url.starts_with("http://") || url.starts_with("https://");
+        let indexer = config.sources.iter().find(|source| {
+            http && !matches!(
+                source.options.authentication,
+                crate::indexers::Authentication::None
+            ) && source_id == Some(&*crate::indexers::feed::source_id(source))
+        });
+        let Some(indexer) = indexer else {
+            let read = crate::torrent::inspect_metadata(&*self.torrent_network, url, deadline);
+            return read.map_err(if http { Unread::link } else { Unread::never });
+        };
+        // Its turn may come after the indexer's minimum interval.
+        let deadline = deadline + Duration::from_millis(indexer.options.min_interval_ms);
+        let metainfo =
+            crate::indexers::request_metainfo(indexer, url, Some(deadline), &self.stopped)
+                .map_err(Unread::link)?;
+        crate::torrent::metainfo_metadata(&metainfo, deadline).map_err(again)
+    }
+
     pub fn remap_pack(&self, id: &str, path: String) -> Result<Value> {
         if self.read_only {
             return Err("Pack mapping correction requires writable storage".into());
@@ -152,7 +213,7 @@ impl Engine {
         &self,
         id: &str,
         pack: &PackSubmission,
-        origin: Option<&PackOrigin>,
+        origin: Option<(&PackOrigin, &TorrentMetadata)>,
     ) -> Result<Value> {
         if self.read_only {
             return Err("Pack submission requires writable storage".into());
@@ -207,7 +268,7 @@ impl Engine {
             return Err(crate::exclusions::refusal(exclusion));
         }
         let mut store = lock(&self.store)?;
-        if let Some(origin) = origin {
+        if let Some((origin, _)) = origin {
             origin.validate()?;
             if origin.series_id != id
                 || origin.series_revision != record.revision
@@ -237,28 +298,32 @@ impl Engine {
             }
         }
         let mut submitted = 0_u32;
+        let mut given = Vec::new();
         let mut jobs = Vec::with_capacity(requests.len());
         for (request, path) in requests {
             let job = if let Some(job) = by_media.get(&request.media_key()) {
                 // A request that still waits for a release takes the pack.
-                let taken = store.take_pack_file(
-                    &job.id,
-                    None,
-                    PackFile {
-                        url: pack.source_url.clone(),
-                        file: path,
-                        origin: origin.cloned(),
-                        release: origin.map(|origin| RecordedRelease {
-                            // The size of the pack says nothing of the episode.
-                            size_bytes: None,
-                            ..origin.release.clone()
-                        }),
-                    },
-                )?;
-                submitted += u32::from(taken.is_some());
-                taken.unwrap_or_else(|| job.clone())
+                let release = origin.map(|(origin, metadata)| RecordedRelease {
+                    // The size of the pack says nothing of the episode.
+                    size_bytes: metadata.length(&path),
+                    ..origin.release.clone()
+                });
+                let file = PackFile {
+                    url: pack.source_url.clone(),
+                    file: path,
+                    origin: origin.map(|(origin, _)| origin.clone()),
+                    release,
+                };
+                match store.take_pack_file(&job.id, None, file)? {
+                    Some(taken) => {
+                        submitted += 1;
+                        given.push(taken.clone());
+                        taken
+                    }
+                    None => job.clone(),
+                }
             } else {
-                let job = if let Some(origin) = origin {
+                let job = if let Some((origin, _)) = origin {
                     store.submit_auto_pack(request, path, origin.clone())?
                 } else {
                     store.submit_pack(request, path)?
@@ -268,6 +333,11 @@ impl Engine {
             };
             jobs.push(public_job(&job));
         }
+        drop(store);
+        drop(series);
+        // The owner chose this pack: it stays when the account that asked for
+        // an episode no longer wants it, like any release chosen by hand.
+        self.requester_operator_interest(&given)?;
         let mut value = Value::object();
         value.insert("series_id", id.to_owned());
         value.insert("submitted", submitted);

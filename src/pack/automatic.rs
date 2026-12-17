@@ -10,7 +10,7 @@ use crate::{
     selection::tokens,
     series::{Episode, Record},
     store::{RecordedRelease, Request, Store},
-    torrent::{TorrentMetadata, inspect_metadata},
+    torrent::TorrentMetadata,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -174,6 +174,9 @@ pub(super) struct Scope {
     pub id: String,
     record: Record,
     episodes: Vec<Episode>,
+    /// Those a request already waits for: a pack that lacks one still serves
+    /// the others, as that request goes on searching.
+    waiting: BTreeSet<u32>,
 }
 
 /// Whether an episode of `season` is numbered otherwise by sources: file
@@ -274,14 +277,19 @@ pub(super) fn capture_scope(
         .collect();
     // Each candidate reads only its own media identity.
     let mut missing = Vec::with_capacity(episodes.len());
+    let mut waiting = BTreeSet::new();
     for episode in episodes {
         let request = record.episode_request(&episode);
-        if excluded.covering(&request).is_none()
-            && store
-                .current_media_job(&request.media_key())?
-                .is_none_or(|job| crate::wanted::awaits_release(&job))
-        {
-            missing.push(episode);
+        if excluded.covering(&request).is_some() {
+            continue;
+        }
+        match store.current_media_job(&request.media_key())? {
+            None => missing.push(episode),
+            Some(job) if crate::wanted::takes_pack(&job) => {
+                waiting.insert(episode.episode);
+                missing.push(episode);
+            }
+            Some(_) => {}
         }
     }
     let mut episodes = missing;
@@ -315,6 +323,7 @@ pub(super) fn capture_scope(
         id,
         record: record.clone(),
         episodes,
+        waiting,
     })
 }
 
@@ -397,7 +406,12 @@ fn map_metadata(
         .map(|episode| (episode.season, episode.episode))
         .collect();
     let mapped = map_files(&scope.record, &desired, metadata, season)?;
-    if mapped.len() != desired.len() {
+    let held: BTreeSet<_> = mapped.iter().map(|file| file.episode).collect();
+    if mapped.is_empty()
+        || desired
+            .iter()
+            .any(|(_, episode)| !held.contains(episode) && !scope.waiting.contains(episode))
+    {
         return Err("Pack is missing one or more requested aired episodes".into());
     }
     Ok(mapped)
@@ -636,27 +650,43 @@ impl Engine {
         self.torrent_publication()?;
         let mut metadata_cache = BTreeMap::<String, Result<TorrentMetadata>>::new();
         report.insert("metadata_candidate_limit", 8_u32);
-        for mut candidate in candidates {
+        // The first pack that holds every episode, else the one that lacks
+        // the fewest of those a request already waits for.
+        let mut results = Vec::with_capacity(candidates.len());
+        let mut fit: Option<(usize, usize)> = None;
+        for candidate in candidates {
             if self.stopped.load(Ordering::Acquire) || Instant::now() >= deadline {
                 return Err("Pack search stopped or exceeded its deadline".into());
             }
             let metadata = if let Some(cached) = metadata_cache.get(&candidate.url) {
                 cached.clone()
             } else {
-                let fetched = inspect_metadata(
-                    &*self.torrent_network,
-                    &candidate.url,
-                    deadline.min(Instant::now() + Duration::from_secs(10)),
-                );
+                let source = candidate.source_id.as_deref();
+                let fetched = self
+                    .read_release(&config, source, &candidate.url, deadline)
+                    .map_err(|unread| unread.error);
                 metadata_cache.insert(candidate.url.clone(), fetched.clone());
                 fetched
             };
             let result = metadata.and_then(|metadata| {
                 map_metadata(&scope, &metadata, query.season).map(|mapping| (metadata, mapping))
             });
+            let held = result.as_ref().map_or(0, |(_, mapping)| mapping.len());
+            if held > fit.map_or(0, |(_, best)| best) {
+                fit = Some((results.len(), held));
+            }
+            results.push((candidate, result));
+            if held == scope.episodes.len() {
+                break;
+            }
+        }
+        for (index, (mut candidate, result)) in results.into_iter().enumerate() {
             let mut decision = Value::object();
             decision.insert("candidate_id", candidate.id.clone());
             match result {
+                Ok(_) if fit.is_some_and(|(chosen, _)| chosen != index) => {
+                    decision.insert("status", "incomplete");
+                }
                 Ok((metadata, mappings)) => {
                     let mut bound = Value::object();
                     bound.insert("scope_id", scope.id.clone());
@@ -721,9 +751,6 @@ impl Engine {
                 }
             }
             decisions.push(decision);
-            if selected.is_some() {
-                break;
-            }
         }
         let _publication = self.torrent_publication()?;
         report.insert("metadata_decisions", Value::Array(decisions));
@@ -757,7 +784,7 @@ impl Engine {
                 season: query.season,
                 scope_id: scope.id,
                 candidate_id: candidate.id,
-                torrent_id: metadata.id,
+                torrent_id: metadata.id.clone(),
                 release: RecordedRelease {
                     source_id: candidate.source_id,
                     size_bytes: candidate.size_bytes,
@@ -771,7 +798,7 @@ impl Engine {
                     source_url: candidate.url,
                     episodes,
                 },
-                Some(&origin),
+                Some((&origin, &metadata)),
             )?;
             report.insert("submission", submission);
         }
@@ -841,6 +868,7 @@ mod tests {
                 next_check_at: 1,
                 last_error: None,
             },
+            waiting: BTreeSet::new(),
         }
     }
     fn metadata(names: &[&str]) -> TorrentMetadata {

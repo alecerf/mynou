@@ -232,6 +232,21 @@ pub(crate) fn awaits_release(job: &Job) -> bool {
             || (job.state == "failed" && job.next_attempt_at != 0))
 }
 
+/// Such a request, whose episode sources number as the catalog does: the file
+/// names of a season pack then tell which file is its own.
+pub(crate) fn takes_pack(job: &Job) -> bool {
+    use crate::numbering::{EpisodeNumber, SourceNumber};
+    let own = SourceNumber::SeasonEpisode(EpisodeNumber {
+        season: job.request.season,
+        episode: job.request.episode,
+    });
+    awaits_release(job)
+        && job
+            .request
+            .source_numbering
+            .is_none_or(|number| number == own)
+}
+
 /// Whether nothing holds a request back: a film that is out, or any episode.
 pub fn available(job: &Job, now: u64) -> bool {
     job.availability.as_ref().is_none_or(|a| a.at <= now)

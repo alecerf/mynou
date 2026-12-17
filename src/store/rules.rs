@@ -183,6 +183,7 @@ impl Db<'_> {
             && current.release != job.release
             && !fresh_search
             && !manual_choice
+            && !super::gave_pack_back(current, job)
         {
             return Err("recorded release is immutable".to_owned());
         }

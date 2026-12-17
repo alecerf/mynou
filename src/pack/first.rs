@@ -8,8 +8,13 @@
 //! the same profile. Each request stays what it was and takes only its file;
 //! one whose file or pack fails is free to search again. What a search found
 //! is kept for a while, so the other episodes of the season do not repeat it.
+//!
+//! "No pack" is believed only when every indexer and every link answered.
+//! Otherwise the season waits a minute and is searched once more before its
+//! episodes are searched on their own.
+use super::Unread;
 use super::automatic::{alternate_numbering, map_files, season_request, season_size};
-use super::upgrade::{MAX_INSPECTIONS, METADATA_WAIT, Offer};
+use super::upgrade::{MAX_INSPECTIONS, Offer};
 use crate::{
     Result,
     config::{Config, Source},
@@ -20,9 +25,9 @@ use crate::{
     json,
     series::Record,
     store::{self, Job, PackFile, RecordedRelease},
-    torrent::inspect_metadata,
 };
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
@@ -31,10 +36,15 @@ use std::{
 /// The time one season's pack search may take.
 const SEARCH: Duration = Duration::from_secs(90);
 /// When a request looks again at a season whose packs are being searched.
-pub(crate) const BUSY_SECS: u64 = 5;
+const BUSY_SECS: u64 = 5;
+/// When a season is searched once more because a source did not answer.
+const AGAIN_SECS: u64 = 60;
 /// A retry searches the packs of its season again, unless it did so within
-/// this time: retrying each episode of a season asks the indexers once.
+/// this time: retrying each episode of a season asks the indexers once. An
+/// answer some source is missing from is not kept longer either.
 const RETRY_SECS: u64 = 600;
+/// The file list of a pack is downloaded again after this long.
+const READ_SECS: u64 = 86_400;
 /// Seasons remembered, the oldest forgotten first.
 const MAX_SEASONS: usize = 256;
 
@@ -48,22 +58,73 @@ struct Pack {
 }
 
 impl Pack {
-    fn holds(&self, episodes: &BTreeSet<u32>) -> usize {
-        episodes
+    /// Whether it holds the episode of a request that passes over the
+    /// releases `refused`.
+    fn serves(&self, episode: u32, refused: &[String]) -> bool {
+        self.files.contains_key(&episode) && !integrations::refused(refused, &self.offer.title)
+    }
+    fn served(&self, wanted: &Wanted) -> usize {
+        wanted
             .iter()
-            .filter(|episode| self.files.contains_key(episode))
+            .filter(|(episode, refused)| self.serves(**episode, refused))
             .count()
     }
 }
 
-/// What the last pack search of a season found for a profile.
+/// The episodes that wait, each with the releases its request refused.
+type Wanted = BTreeMap<u32, Vec<String>>;
+
+/// A pack whose file list was read, by the digest of its link. `None` when
+/// the link is refused or its files are not the season's.
+#[derive(Clone)]
+struct Read {
+    at: u64,
+    pack: Option<Arc<Pack>>,
+}
+type Reads = BTreeMap<[u8; 32], Read>;
+
+/// How a pack search of a season ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Every pack on offer was read.
+    Complete,
+    /// At a pack that serves every episode that waited: others may exist.
+    Enough,
+    /// An indexer or a link did not answer.
+    Unsure,
+    /// The search after an unsure one was unsure too.
+    StillUnsure,
+}
+
+/// What a pack search of a season found.
+struct Found {
+    /// The season; `None` when it has no pack to look for.
+    record: Option<Arc<Record>>,
+    /// The packs read, the one that serves the most episodes first.
+    packs: Vec<Arc<Pack>>,
+    read: Reads,
+    end: End,
+}
+
+impl Found {
+    fn nothing(end: End) -> Self {
+        Self {
+            record: None,
+            packs: Vec::new(),
+            read: Reads::new(),
+            end,
+        }
+    }
+}
+
+/// The last pack search of a season for a profile.
 struct Search {
     at: u64,
     /// The search still runs.
     running: bool,
-    /// The episodes it looked for.
-    episodes: BTreeSet<u32>,
-    pack: Option<Arc<Pack>>,
+    /// A retry or a feed wants a new search.
+    stale: bool,
+    found: Found,
 }
 
 /// The last pack search of each season, by series, season and profile. Kept
@@ -72,11 +133,14 @@ struct Search {
 pub(crate) struct SeasonPacks(BTreeMap<Key, Search>);
 
 /// What is known of the packs of an episode's season.
+#[derive(Debug, PartialEq, Eq)]
 enum Known {
     /// Nothing recent, or not about this episode: a search starts.
     Nothing,
     Running,
-    Pack(Arc<Pack>),
+    /// The season is searched once more in this many seconds.
+    Later(u64),
+    Pack,
     /// No pack serves the episode.
     Missing,
 }
@@ -91,49 +155,54 @@ impl SeasonPacks {
         if search.running {
             return Known::Running;
         }
-        if now.abs_diff(search.at) >= keep {
+        let found = &search.found;
+        let keep = match found.end {
+            End::Complete | End::Enough => keep,
+            End::Unsure | End::StillUnsure => keep.min(RETRY_SECS),
+        };
+        let age = now.abs_diff(search.at);
+        if search.stale || age >= keep {
             return Known::Nothing;
         }
-        match &search.pack {
-            Some(pack) if pack.files.contains_key(&episode) => {
-                if integrations::refused(refused, &pack.offer.title) {
-                    Known::Nothing
-                } else {
-                    Known::Pack(pack.clone())
-                }
-            }
-            _ if search.episodes.contains(&episode) => Known::Missing,
-            _ => Known::Nothing,
+        if found.packs.iter().any(|pack| pack.serves(episode, refused)) {
+            return Known::Pack;
+        }
+        match found.end {
+            End::Complete | End::StillUnsure => Known::Missing,
+            End::Unsure if age < AGAIN_SECS => Known::Later(AGAIN_SECS - age),
+            End::Unsure | End::Enough => Known::Nothing,
         }
     }
 
-    fn insert(&mut self, key: Key, search: Search) {
+    fn insert(&mut self, key: Key, search: Search) -> Option<Search> {
         if self.0.len() >= MAX_SEASONS && !self.0.contains_key(&key) {
             let idle = self.0.iter().filter(|(_, search)| !search.running);
             if let Some((&oldest, _)) = idle.min_by_key(|(_, search)| search.at) {
                 self.0.remove(&oldest);
             }
         }
-        self.0.insert(key, search);
+        self.0.insert(key, search)
     }
 
-    /// Forgets a finished search at least `age` seconds old.
+    /// Has a season searched again when its last search is at least `age`
+    /// seconds old. The packs read stay known, but not those that did not fit:
+    /// their link may be granted now.
     fn forget(&mut self, key: &Key, now: u64, age: u64) {
-        if self
-            .0
-            .get(key)
-            .is_some_and(|search| !search.running && now.abs_diff(search.at) >= age)
+        if let Some(search) = self.0.get_mut(key)
+            && now.abs_diff(search.at) >= age
         {
-            self.0.remove(key);
+            search.stale = true;
+            search.found.read.retain(|_, read| read.pack.is_some());
         }
     }
 }
 
 /// Marks a season as being searched until its result is kept; a search that
-/// fails leaves nothing behind.
+/// stops half-way says nothing.
 struct Running<'a> {
     packs: &'a Mutex<SeasonPacks>,
     key: Key,
+    previous: Option<Search>,
 }
 
 impl<'a> Running<'a> {
@@ -143,29 +212,48 @@ impl<'a> Running<'a> {
         if held.0.get(&key).is_some_and(|search| search.running) {
             return Ok(None);
         }
-        held.insert(
-            key,
-            Search {
-                at: store::now(),
-                running: true,
-                episodes: BTreeSet::new(),
-                pack: None,
-            },
-        );
+        let search = Search {
+            at: store::now(),
+            running: true,
+            stale: false,
+            found: Found::nothing(End::Unsure),
+        };
+        let previous = held.insert(key, search);
         drop(held);
-        Ok(Some(Self { packs, key }))
+        Ok(Some(Self {
+            packs,
+            key,
+            previous,
+        }))
     }
 
-    fn finish(self, episodes: BTreeSet<u32>, pack: Option<Arc<Pack>>) -> Result<()> {
-        lock(self.packs)?.insert(
-            self.key,
-            Search {
-                at: store::now(),
-                running: false,
-                episodes,
-                pack,
-            },
-        );
+    /// The file lists read by earlier searches.
+    fn read(&self) -> Reads {
+        let now = store::now();
+        self.previous.as_ref().map_or_else(Reads::new, |search| {
+            let recent = |read: &Read| now.abs_diff(read.at) < READ_SECS;
+            let read = search.found.read.iter();
+            read.filter(|(_, read)| recent(read))
+                .map(|(link, read)| (*link, read.clone()))
+                .collect()
+        })
+    }
+
+    fn finish(self, mut found: Found) -> Result<()> {
+        let at = store::now();
+        let repeated = self.previous.as_ref().is_some_and(|search| {
+            search.found.end == End::Unsure && !search.stale && at.abs_diff(search.at) < RETRY_SECS
+        });
+        if found.end == End::Unsure && repeated {
+            found.end = End::StillUnsure;
+        }
+        let search = Search {
+            at,
+            running: false,
+            stale: false,
+            found,
+        };
+        lock(self.packs)?.insert(self.key, search);
         Ok(())
     }
 }
@@ -176,6 +264,10 @@ impl Drop for Running<'_> {
             && packs.0.get(&self.key).is_some_and(|search| search.running)
         {
             packs.0.remove(&self.key);
+            if let Some(mut previous) = self.previous.take() {
+                previous.stale = true;
+                packs.0.insert(self.key, previous);
+            }
         }
     }
 }
@@ -184,10 +276,12 @@ impl Drop for Running<'_> {
 pub(crate) enum PackFirst {
     /// The request took its file of a pack.
     Taken,
-    /// The packs of its season are being searched for another episode.
-    Busy,
-    /// No pack: the episode is searched on its own.
-    Episode,
+    /// The packs of its season are being searched, or will be again: the
+    /// request looks again in this many seconds.
+    Later(u64),
+    /// No pack: the episode is searched on its own. `after_packs` when its
+    /// season was searched for packs, perhaps just now.
+    Episode { after_packs: bool },
 }
 
 /// What a feed's new entries mean for an episode that waits for a release.
@@ -196,24 +290,46 @@ pub(crate) enum PackInFeed {
     Search,
     /// The feed holds a pack of the season: the episode is searched now.
     Offered,
+    /// No pack was looked for lately: should the feed hold a release of the
+    /// episode itself, the episode is searched now, its packs first.
+    Unsearched,
     /// No pack: the feed may serve the episode itself.
     Episode,
+}
+
+/// The season of an episode, as far as its packs go.
+enum Season {
+    /// It has finished airing, and sources number it as the catalog does.
+    Finished(Box<Record>),
+    /// No pack to look for, as the catalog just told.
+    Told,
+    /// No pack to look for, as far as Mynou knows without asking.
+    Other,
+    /// Only the catalog can tell.
+    Unknown,
 }
 
 /// The season, series and profile a pack search is about.
 fn key(config: &Config, request: &store::Request) -> Result<Key> {
     let (name, profile) = config.selection.profile("episode")?;
-    let mut season = request.clone();
-    season.kind = "series".into();
-    season.episode = 0;
-    season.source_path = None;
-    season.source_url = None;
     let text = format!(
         "{}\0{name}\0{}",
-        season.media_key(),
+        series_request(request).media_key(),
         json::stringify(&profile.to_json())
     );
     Ok(sha256(text.as_bytes()))
+}
+
+/// The series of an episode request, with its season.
+fn series_request(request: &store::Request) -> store::Request {
+    let mut series = request.clone();
+    series.kind = "series".into();
+    series.episode = 0;
+    series.source_path = None;
+    series.source_url = None;
+    series.runtime_minutes = None;
+    series.source_numbering = None;
+    series
 }
 
 impl Engine {
@@ -221,20 +337,17 @@ impl Engine {
     /// settings are `config`. A pack search that fails is no failure of the
     /// request: the episode is then searched on its own.
     pub(crate) fn pack_first(&self, config: &Config, job: &mut Job) -> Result<PackFirst> {
-        if !config.series_packs_enabled || !crate::wanted::awaits_release(job) {
-            return Ok(PackFirst::Episode);
+        if !config.series_packs_enabled || !crate::wanted::takes_pack(job) {
+            return Ok(PackFirst::Episode { after_packs: false });
         }
         match self.take_season_pack(config, job) {
             Err(error) if !self.stopped.load(Ordering::Acquire) => {
-                // The episode's own search tells when no indexer answers.
-                if crate::wanted::unfulfilled(&error).is_none() {
-                    crate::warn!(
-                        "{} season {}: the search of a season pack failed, the episode is searched on its own: {error}",
-                        job.request.title,
-                        job.request.season
-                    );
-                }
-                Ok(PackFirst::Episode)
+                crate::debug!(
+                    "{} season {}: no season pack was tried: {error}",
+                    job.request.title,
+                    job.request.season
+                );
+                Ok(PackFirst::Episode { after_packs: false })
             }
             other => other,
         }
@@ -242,82 +355,122 @@ impl Engine {
 
     fn take_season_pack(&self, config: &Config, job: &mut Job) -> Result<PackFirst> {
         let key = key(config, &job.request)?;
-        let episode = job.request.episode;
         // Shorter than the wait between two searches of a wanted episode:
         // each of its searches looks for a pack that appeared meanwhile.
         let keep = config.wanted.interval_secs / 2;
-        let known = lock(&self.season_packs)?.recall(
-            &key,
-            episode,
-            &job.rejected_releases,
-            store::now(),
-            keep,
-        );
-        let pack = match known {
-            Known::Running => return Ok(PackFirst::Busy),
-            Known::Missing => return Ok(PackFirst::Episode),
-            Known::Pack(pack) => Some(pack),
-            Known::Nothing => None,
+        let recall = || -> Result<Known> {
+            Ok(lock(&self.season_packs)?.recall(
+                &key,
+                job.request.episode,
+                &job.rejected_releases,
+                store::now(),
+                keep,
+            ))
         };
-        let Some(record) = self.finished_season(job, true)? else {
-            return Ok(PackFirst::Episode);
+        let mut known = recall()?;
+        let searched = known == Known::Nothing;
+        if searched {
+            let Some(running) = Running::start(&self.season_packs, key)? else {
+                return Ok(PackFirst::Later(BUSY_SECS));
+            };
+            let found = match self.search_season(config, job, &key, running.read()) {
+                Ok(Some(found)) => found,
+                Ok(None) => return Ok(PackFirst::Episode { after_packs: false }),
+                Err(error) if error == integrations::NO_INDEXER => {
+                    return Ok(PackFirst::Episode { after_packs: false });
+                }
+                // No network says nothing of the season.
+                Err(error) if self.stopped.load(Ordering::Acquire) || self.network_waiting() => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    // The episode's own search tells when no indexer answers.
+                    if crate::wanted::unfulfilled(&error).is_none() {
+                        crate::warn!(
+                            "{} season {}: the search of a season pack failed: {error}",
+                            job.request.title,
+                            job.request.season
+                        );
+                    }
+                    Found::nothing(End::Unsure)
+                }
+            };
+            running.finish(found)?;
+            known = recall()?;
+        }
+        // What a search finds goes to every episode that waits, the one that
+        // started it or not; later, it goes to those asked for since.
+        if (searched || known == Known::Pack) && self.give_files(config, job, &key)? {
+            return Ok(PackFirst::Taken);
+        }
+        Ok(match known {
+            Known::Running => PackFirst::Later(BUSY_SECS),
+            Known::Later(seconds) => PackFirst::Later(seconds),
+            _ => PackFirst::Episode { after_packs: true },
+        })
+    }
+
+    /// Gives `job` and the other episodes of its season that wait their files
+    /// of the packs found. Whether `job` took one.
+    fn give_files(&self, config: &Config, job: &mut Job, key: &Key) -> Result<bool> {
+        let (record, packs) = {
+            let known = lock(&self.season_packs)?;
+            let Some(search) = known.0.get(key).filter(|search| !search.running) else {
+                return Ok(false);
+            };
+            let Some(record) = search.found.record.clone() else {
+                return Ok(false);
+            };
+            (record, search.found.packs.clone())
         };
-        let others = self.waiting_episodes(&record, job, &key)?;
-        let pack = match pack {
-            Some(pack) => pack,
-            None => {
-                let Some(running) = Running::start(&self.season_packs, key)? else {
-                    return Ok(PackFirst::Busy);
-                };
-                let mut wanted: BTreeSet<_> =
-                    others.iter().map(|other| other.request.episode).collect();
-                wanted.insert(episode);
-                let found = self.find_season_pack(config, &record, job, &wanted)?;
-                let found = found.map(Arc::new);
-                running.finish(wanted, found.clone())?;
-                let Some(pack) = found else {
-                    return Ok(PackFirst::Episode);
-                };
-                pack
-            }
-        };
+        if packs.is_empty() {
+            return Ok(false);
+        }
+        let others = self.waiting_episodes(&record, job, key)?;
         let _publication = self.torrent_publication()?;
+        let mut given = BTreeMap::<&str, u32>::new();
+        let mut give = |job: &Job, lease: Option<&str>| -> Result<Option<Job>> {
+            for pack in &packs {
+                if let Some(taken) = self.take_file(&record, pack, job, lease)? {
+                    *given.entry(pack.offer.title.as_str()).or_default() += 1;
+                    return Ok(Some(taken));
+                }
+            }
+            Ok(None)
+        };
         let lease = job.lease_id.clone();
-        let taken = self.take_file(&record, &pack, job, lease.as_deref())?;
-        let mut count = u32::from(taken.is_some());
+        let taken = give(job, lease.as_deref())?;
         for other in &others {
             // One that cannot take its file now is searched in its own turn.
-            match self.take_file(&record, &pack, other, None) {
-                Ok(taken) => count += u32::from(taken.is_some()),
-                Err(error) => crate::debug!("Season pack not taken by job {}: {error}", other.id),
+            if let Err(error) = give(other, None) {
+                crate::debug!("Season pack not taken by job {}: {error}", other.id);
             }
         }
-        if count > 0 {
+        for (title, count) in given {
             crate::info!(
-                "{} season {}: season pack {} for {count} episode(s)",
+                "{} season {}: season pack {title} for {count} episode(s), profile {}",
                 job.request.title,
                 job.request.season,
-                pack.offer.title
+                config.selection.episode_profile
             );
         }
-        // The pack may lack this very episode.
         let Some(taken) = taken else {
-            return Ok(PackFirst::Episode);
+            return Ok(false);
         };
         job.acquisition_url = taken.acquisition_url;
         job.pack_file = taken.pack_file;
         job.pack_origin = taken.pack_origin;
         job.release = taken.release;
-        Ok(PackFirst::Taken)
+        Ok(true)
     }
 
-    /// The series of `job` when the season of its episode has finished
-    /// airing and sources number it as the catalog does. A series Mynou does
-    /// not know is read from the catalog, with `ask`.
-    fn finished_season(&self, job: &Job, ask: bool) -> Result<Option<Record>> {
+    /// The season of `job`, from the series Mynou keeps or, with `ask`, from
+    /// the catalog: for a series it does not keep, and for one it keeps but
+    /// does not follow, whose plan may be old.
+    fn pack_season_of(&self, job: &Job, ask: bool) -> Result<Season> {
         let number = job.request.season;
         let media = job.request.media_key();
-        let known = lock(&self.series_store)?
+        let kept = lock(&self.series_store)?
             .retained(job.request.tmdb_id)?
             .into_iter()
             .find(|record| {
@@ -329,39 +482,60 @@ impl Engine {
                         .iter()
                         .any(|ep| record.episode_request(ep).media_key() == media)
             });
-        let record = match known {
-            Some(record) => record,
-            None if ask && self.config().catalog.enabled && job.request.tmdb_id.is_some() => {
-                let mut identity = job.request.clone();
-                identity.kind = "series".into();
-                identity.episode = 0;
-                identity.runtime_minutes = None;
-                identity.source_numbering = None;
-                let deadline = Instant::now() + Duration::from_secs(20);
-                let plan = integrations::series_plan_before(
-                    &self.config(),
-                    &identity,
-                    number == 0,
-                    deadline,
-                )?;
-                Record::unfollowed(plan)
-            }
-            None => return Ok(None),
-        };
         let today = date::today();
-        let mut episodes = record
-            .plan
-            .episodes
-            .iter()
-            .filter(|ep| ep.season == number)
-            .peekable();
-        let finished = episodes.peek().is_some()
-            && episodes.all(|ep| {
-                ep.air_date
-                    .as_deref()
-                    .is_some_and(|day| day <= today.as_str())
-            });
-        Ok((finished && !alternate_numbering(&record, number)).then_some(record))
+        let finished = |record: &Record| {
+            let mut episodes = record
+                .plan
+                .episodes
+                .iter()
+                .filter(|ep| ep.season == number)
+                .peekable();
+            episodes.peek().is_some()
+                && episodes.all(|ep| {
+                    ep.air_date
+                        .as_deref()
+                        .is_some_and(|day| day <= today.as_str())
+                })
+        };
+        if let Some(record) = &kept
+            && (record.monitored || finished(record) || alternate_numbering(record, number))
+        {
+            let fit = finished(record) && !alternate_numbering(record, number);
+            return Ok(kept
+                .filter(|_| fit)
+                .map_or(Season::Other, |record| Season::Finished(Box::new(record))));
+        }
+        let settings = self.config();
+        if !settings.catalog.enabled || job.request.tmdb_id.is_none() {
+            return Ok(Season::Other);
+        }
+        if !ask {
+            return Ok(Season::Unknown);
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let series = series_request(&job.request);
+        let plan = integrations::series_plan_before(&settings, &series, number == 0, deadline)?;
+        let record = match kept {
+            Some(record) => Record { plan, ..record },
+            None => Record::unfollowed(plan),
+        };
+        Ok(
+            if finished(&record) && !alternate_numbering(&record, number) {
+                Season::Finished(Box::new(record))
+            } else {
+                Season::Told
+            },
+        )
+    }
+
+    /// Whether `job` is left to IRC announcements: it is never searched.
+    fn left_to_irc(&self, job: &Job) -> Result<bool> {
+        crate::irc::routing::selection_from_irc(
+            &self.config(),
+            job,
+            &*lock(&self.requester_store)?,
+            self.title_binding(&job.request)?.as_deref(),
+        )
     }
 
     /// The other episodes of `job`'s season that wait for a release and
@@ -378,7 +552,7 @@ impl Engine {
             {
                 let media = record.episode_request(ep).media_key();
                 if let Some(other) = jobs.current_media_job(&media)?
-                    && crate::wanted::awaits_release(&other)
+                    && crate::wanted::takes_pack(&other)
                     && excluded.job(&other).is_none()
                 {
                     found.push(other);
@@ -387,63 +561,115 @@ impl Engine {
         }
         let mut waiting = Vec::with_capacity(found.len());
         for other in found {
-            if self::key(&self.configuration_for(&other)?, &other.request)? == *key {
+            if self::key(&self.configuration_for(&other)?, &other.request)? == *key
+                && !self.left_to_irc(&other)?
+            {
                 waiting.push(other);
             }
         }
         Ok(waiting)
     }
 
-    /// Searches the indexers for the best pack of `job`'s season: the first
-    /// one that holds every `wanted` episode, else the one that holds the
-    /// most of them.
-    fn find_season_pack(
+    /// Searches the indexers for the packs of `job`'s season, up to one that
+    /// serves every episode that waits. `read` holds the packs already read.
+    /// `None` when the season, as Mynou knows it, has no pack to look for.
+    fn search_season(
         &self,
         config: &Config,
-        record: &Record,
         job: &Job,
-        wanted: &BTreeSet<u32>,
-    ) -> Result<Option<Pack>> {
+        key: &Key,
+        read: Reads,
+    ) -> Result<Option<Found>> {
         let number = job.request.season;
+        let record = match self.pack_season_of(job, true)? {
+            Season::Finished(record) => record,
+            Season::Told => return Ok(Some(Found::nothing(End::Complete))),
+            Season::Other | Season::Unknown => return Ok(None),
+        };
+        let mut wanted: Wanted = self
+            .waiting_episodes(&record, job, key)?
+            .into_iter()
+            .map(|other| (other.request.episode, other.rejected_releases))
+            .collect();
+        wanted.insert(job.request.episode, job.rejected_releases.clone());
         let deadline = Instant::now() + SEARCH;
-        let (_, found, _) = integrations::search_pack_candidates(
+        let (offers, answered) = integrations::search_season_packs(
             config,
-            &season_request(record, number),
-            Some(season_size(record, number)),
+            &season_request(&record, number),
+            season_size(&record, number),
             deadline,
+            &self.stopped,
         )?;
-        let mut offers: Vec<Offer> = found.into_iter().map(Offer::from).collect();
-        offers.retain(|offer| !integrations::refused(&job.rejected_releases, &offer.title));
+        let mut offers: Vec<Offer> = offers.into_iter().map(Offer::from).collect();
+        offers.retain(|offer| {
+            wanted
+                .values()
+                .any(|refused| !integrations::refused(refused, &offer.title))
+        });
         // A pack other episodes of the season came from serves this one too.
-        let used = self.packs_of(record, number)?;
+        let used = self.packs_of(&record, number)?;
         offers.sort_by_key(|offer| !used.contains(&offer.title));
-        let mut best: Option<Pack> = None;
-        for offer in offers.into_iter().take(MAX_INSPECTIONS) {
+        let mut found = Found::nothing(if answered { End::Complete } else { End::Unsure });
+        let mut inspected = 0;
+        for offer in offers {
             if self.stopped.load(Ordering::Acquire) {
                 return Err("Pack search stopped".into());
             }
-            if Instant::now() >= deadline {
-                break;
-            }
-            let title = offer.title.clone();
-            let pack = match self.read_pack(record, number, offer, deadline) {
-                Ok(pack) => pack,
-                // A pack no network could read says nothing of the season.
-                Err(error) if self.network_waiting() => return Err(error),
-                Err(error) => {
-                    crate::debug!("Season pack {title} is not used: {error}");
-                    continue;
-                }
-            };
-            let held = pack.holds(wanted);
-            if held > best.as_ref().map_or(0, |best| best.holds(wanted)) {
-                best = Some(pack);
-                if held == wanted.len() {
+            let link = sha256(offer.url.as_bytes());
+            let known = match read.get(&link) {
+                Some(known) => known.clone(),
+                None if inspected == MAX_INSPECTIONS => break,
+                None if Instant::now() >= deadline => {
+                    found.end = End::Unsure;
                     break;
                 }
+                None => {
+                    inspected += 1;
+                    let title = offer.title.clone();
+                    let pack = match self.read_pack(config, &record, number, offer, deadline) {
+                        Ok(pack) => Some(Arc::new(pack)),
+                        Err(Unread { error, again }) => {
+                            crate::debug!("Season pack {title} is not used: {error}");
+                            // A pack no network could read says nothing of the season.
+                            if again && self.network_waiting() {
+                                return Err(error);
+                            }
+                            if again {
+                                found.end = End::Unsure;
+                                continue;
+                            }
+                            None
+                        }
+                    };
+                    Read {
+                        at: store::now(),
+                        pack,
+                    }
+                }
+            };
+            found.packs.extend(known.pack.clone());
+            found.read.insert(link, known);
+            if found
+                .packs
+                .last()
+                .is_some_and(|pack| pack.served(&wanted) == wanted.len())
+            {
+                found.end = End::Enough;
+                break;
             }
         }
-        Ok(best)
+        // Stable: the best ranked of the packs that serve as many comes first.
+        found
+            .packs
+            .sort_by_key(|pack| Reverse(pack.served(&wanted)));
+        // What was read before and not looked at now stays known.
+        for (link, known) in read {
+            if found.read.len() < 2 * MAX_INSPECTIONS {
+                found.read.entry(link).or_insert(known);
+            }
+        }
+        found.record = Some(Arc::from(record));
+        Ok(Some(found))
     }
 
     /// The titles of the packs the episodes of a season came from.
@@ -453,7 +679,7 @@ impl Engine {
         for ep in record.plan.episodes.iter().filter(|ep| ep.season == number) {
             let media = record.episode_request(ep).media_key();
             if let Some(job) = jobs.current_media_job(&media)?
-                && job.state != "cancelled"
+                && !matches!(job.state.as_str(), "cancelled" | "failed")
                 && let Some(origin) = job.pack_origin
             {
                 titles.insert(origin.release.title);
@@ -465,14 +691,14 @@ impl Engine {
     /// Reads the file list of a pack and finds the file of each episode.
     fn read_pack(
         &self,
+        config: &Config,
         record: &Record,
         number: u32,
         offer: Offer,
         deadline: Instant,
-    ) -> Result<Pack> {
-        self.torrent_publication()?;
-        let deadline = deadline.min(Instant::now() + METADATA_WAIT);
-        let metadata = inspect_metadata(&*self.torrent_network, &offer.url, deadline)?;
+    ) -> std::result::Result<Pack, Unread> {
+        let source = offer.source_id.as_deref();
+        let metadata = self.read_release(config, source, &offer.url, deadline)?;
         let season: BTreeSet<_> = record
             .plan
             .episodes
@@ -480,14 +706,11 @@ impl Engine {
             .filter(|ep| ep.season == number)
             .map(|ep| (ep.season, ep.episode))
             .collect();
-        let files = map_files(record, &season, &metadata, number)?
+        let files = map_files(record, &season, &metadata, number)
+            .map_err(Unread::never)?
             .into_iter()
             .map(|file| {
-                let length = metadata
-                    .files
-                    .iter()
-                    .find(|known| known.path == file.file_path)
-                    .map_or(0, |known| known.length);
+                let length = metadata.length(&file.file_path).unwrap_or(0);
                 (file.episode, (file.file_path, length))
             })
             .collect();
@@ -507,12 +730,12 @@ impl Engine {
         job: &Job,
         lease: Option<&str>,
     ) -> Result<Option<Job>> {
+        if !pack.serves(job.request.episode, &job.rejected_releases) {
+            return Ok(None);
+        }
         let Some((file, length)) = pack.files.get(&job.request.episode) else {
             return Ok(None);
         };
-        if integrations::refused(&job.rejected_releases, &pack.offer.title) {
-            return Ok(None);
-        }
         let origin = pack.offer.origin(
             record,
             job.request.season,
@@ -536,7 +759,7 @@ impl Engine {
     }
 
     /// A retry searches the packs of its season again, as it searches the
-    /// episode again.
+    /// episode again. Takes no lock the caller may hold but the settings'.
     pub(crate) fn forget_season_pack(&self, job: &Job) -> Result<()> {
         if job.request.kind == "episode" && self.config().series_packs_enabled {
             let key = key(&self.configuration_for(job)?, &job.request)?;
@@ -554,40 +777,50 @@ impl Engine {
         job: &Job,
         entries: &[&FeedEntry],
     ) -> Result<PackInFeed> {
-        if !config.series_packs_enabled || !crate::wanted::awaits_release(job) {
+        if !config.series_packs_enabled || !crate::wanted::takes_pack(job) {
             return Ok(PackInFeed::Episode);
-        }
-        let Some(record) = self.finished_season(job, false)? else {
-            return Ok(PackInFeed::Episode);
-        };
-        // A request left to IRC announcements is never searched.
-        if crate::irc::routing::selection_from_irc(
-            &self.config(),
-            job,
-            &*lock(&self.requester_store)?,
-            self.title_binding(&job.request)?.as_deref(),
-        )? {
-            return Ok(PackInFeed::Episode);
-        }
-        // Its own search is still to come, and tries packs first.
-        if job.state != "wanted" {
-            return Ok(PackInFeed::Search);
         }
         let number = job.request.season;
-        let request = season_request(&record, number);
-        let episodes = season_size(&record, number);
+        let (request, episodes) = match self.pack_season_of(job, false)? {
+            Season::Finished(record) => (
+                season_request(&record, number),
+                Some(season_size(&record, number)),
+            ),
+            // Its search asks the catalog.
+            Season::Unknown => (series_request(&job.request), None),
+            Season::Told | Season::Other => return Ok(PackInFeed::Episode),
+        };
+        // A request left to IRC announcements is never searched.
+        if self.left_to_irc(job)? {
+            return Ok(PackInFeed::Episode);
+        }
+        // Its own search is about to come, and tries packs first.
+        let now = store::now();
+        if job.state == "queued" && job.next_attempt_at <= now.saturating_add(AGAIN_SECS) {
+            return Ok(PackInFeed::Search);
+        }
         let offered = entries.iter().any(|entry| {
             super::season_title_matches(&request, &entry.release.title)
                 && !integrations::refused(&job.rejected_releases, &entry.release.title)
                 && integrations::assess_feed_pack(config, &request, entry, source, episodes)
                     .is_some()
         });
-        if !offered {
-            return Ok(PackInFeed::Episode);
+        let key = key(config, &job.request)?;
+        let mut packs = lock(&self.season_packs)?;
+        if offered {
+            // The last search of the season did not know this pack.
+            packs.forget(&key, now, 0);
+            return Ok(PackInFeed::Offered);
         }
-        // The last search of the season did not know this pack.
-        lock(&self.season_packs)?.forget(&key(config, &job.request)?, store::now(), 0);
-        Ok(PackInFeed::Offered)
+        // A season only the catalog can tell of may well be airing: what a
+        // feed holds for its episodes does not wait for a search.
+        let keep = config.wanted.interval_secs / 2;
+        let known = packs.recall(&key, job.request.episode, &job.rejected_releases, now, keep);
+        Ok(if episodes.is_some() && known == Known::Nothing {
+            PackInFeed::Unsearched
+        } else {
+            PackInFeed::Episode
+        })
     }
 }
 
@@ -612,69 +845,113 @@ mod tests {
                 .collect(),
         })
     }
-    fn search(at: u64, episodes: &[u32], pack: Option<Arc<Pack>>) -> Search {
+    fn search(at: u64, end: End, packs: &[Arc<Pack>]) -> Search {
         Search {
             at,
             running: false,
-            episodes: episodes.iter().copied().collect(),
-            pack,
+            stale: false,
+            found: Found {
+                packs: packs.to_vec(),
+                ..Found::nothing(end)
+            },
         }
+    }
+    const SEASON: Key = [1; 32];
+    fn recall(packs: &SeasonPacks, episode: u32, refused: &[String], now: u64) -> Known {
+        packs.recall(&SEASON, episode, refused, now, 10_000)
     }
 
     #[test]
     fn a_season_search_answers_for_its_episodes_until_it_is_old_or_its_pack_refused() {
         let mut packs = SeasonPacks::default();
-        let season = [1; 32];
-        let recall = |packs: &SeasonPacks, episode, refused: &[String], now| match packs
-            .recall(&season, episode, refused, now, 100)
-        {
-            Known::Nothing => "nothing",
-            Known::Running => "running",
-            Known::Pack(_) => "pack",
-            Known::Missing => "missing",
-        };
-        assert_eq!(recall(&packs, 1, &[], 0), "nothing");
-        packs.insert(
-            season,
-            search(50, &[1, 2, 3], Some(pack("Pack", &[1, 2, 4]))),
-        );
-        assert_eq!(recall(&packs, 1, &[], 149), "pack");
-        assert_eq!(recall(&packs, 1, &[], 150), "nothing");
-        // It was looked for, and the pack lacks it.
-        assert_eq!(recall(&packs, 3, &[], 60), "missing");
+        assert_eq!(recall(&packs, 1, &[], 0), Known::Nothing);
+        let two = [pack("Pack", &[1, 2, 4]), pack("Other", &[1, 3])];
+        packs.insert(SEASON, search(50, End::Complete, &two));
+        assert_eq!(recall(&packs, 1, &[], 10_049), Known::Pack);
+        assert_eq!(recall(&packs, 1, &[], 10_050), Known::Nothing);
         // The pack holds an episode nobody asked for then.
-        assert_eq!(recall(&packs, 4, &[], 60), "pack");
-        assert_eq!(recall(&packs, 5, &[], 60), "nothing");
-        // A request that refused the pack looks for another one.
-        assert_eq!(recall(&packs, 1, &["Pack".into()], 60), "nothing");
-        packs.insert(season, search(50, &[1], None));
-        assert_eq!(recall(&packs, 1, &[], 60), "missing");
-        assert_eq!(recall(&packs, 2, &[], 60), "nothing");
+        assert_eq!(recall(&packs, 4, &[], 60), Known::Pack);
+        assert_eq!(recall(&packs, 5, &[], 60), Known::Missing);
+        // A request that refused one of them may take the other.
+        let refused = ["Pack".to_owned()];
+        assert_eq!(recall(&packs, 1, &refused, 60), Known::Pack);
+        assert_eq!(recall(&packs, 2, &refused, 60), Known::Missing);
+        // After a search that stopped at a good pack, others may exist.
+        packs.insert(SEASON, search(50, End::Enough, &two[..1]));
+        assert_eq!(recall(&packs, 3, &[], 60), Known::Nothing);
+        assert_eq!(recall(&packs, 1, &refused, 60), Known::Nothing);
         // A clock set back does not keep an answer for ever.
-        packs.insert(season, search(500, &[1], None));
-        assert_eq!(recall(&packs, 1, &[], 60), "nothing");
-        packs.insert(season, search(50, &[1], None));
-        packs.forget(&season, 60, 20);
-        assert_eq!(recall(&packs, 1, &[], 60), "missing");
-        packs.forget(&season, 70, 20);
-        assert_eq!(recall(&packs, 1, &[], 70), "nothing");
+        packs.insert(SEASON, search(50_000, End::Complete, &[]));
+        assert_eq!(recall(&packs, 1, &[], 60), Known::Nothing);
+        packs.insert(SEASON, search(50, End::Complete, &[]));
+        packs.forget(&SEASON, 60, 20);
+        assert_eq!(recall(&packs, 1, &[], 60), Known::Missing);
+        packs.forget(&SEASON, 70, 20);
+        assert_eq!(recall(&packs, 1, &[], 70), Known::Nothing);
     }
 
     #[test]
-    fn one_search_of_a_season_runs_at_a_time_and_a_failed_one_leaves_nothing() {
+    fn a_search_some_source_is_missing_from_is_made_once_more_before_it_is_believed() {
+        let mut packs = SeasonPacks::default();
+        let found = [pack("Pack", &[1])];
+        packs.insert(SEASON, search(100, End::Unsure, &found));
+        assert_eq!(recall(&packs, 1, &[], 100), Known::Pack);
+        assert_eq!(recall(&packs, 2, &[], 100), Known::Later(60));
+        assert_eq!(recall(&packs, 2, &[], 159), Known::Later(1));
+        assert_eq!(recall(&packs, 2, &[], 160), Known::Nothing);
+
         let packs = Mutex::new(SeasonPacks::default());
-        let season = [1; 32];
-        let running = Running::start(&packs, season).unwrap().unwrap();
-        assert!(Running::start(&packs, season).unwrap().is_none());
+        let unsure = || {
+            let running = Running::start(&packs, SEASON).unwrap().unwrap();
+            running.finish(Found::nothing(End::Unsure)).unwrap();
+            lock(&packs).unwrap().0[&SEASON].found.end
+        };
+        assert!(unsure() == End::Unsure);
+        assert!(unsure() == End::StillUnsure);
+        let now = store::now();
+        let held = || lock(&packs).unwrap();
+        assert_eq!(recall(&held(), 2, &[], now), Known::Missing);
+        // Not for as long as a sure answer.
+        assert_eq!(recall(&held(), 2, &[], now + 700), Known::Nothing);
+        assert!(unsure() == End::Unsure);
+        // A retry starts over.
+        held().forget(&SEASON, now, 0);
+        assert!(unsure() == End::Unsure);
+    }
+
+    #[test]
+    fn one_search_of_a_season_runs_at_a_time_and_a_stopped_one_says_nothing() {
+        let packs = Mutex::new(SeasonPacks::default());
+        let held = || lock(&packs).unwrap();
+        let running = Running::start(&packs, SEASON).unwrap().unwrap();
+        assert!(Running::start(&packs, SEASON).unwrap().is_none());
         assert!(Running::start(&packs, [2; 32]).unwrap().is_some());
         // A retry does not stop it.
-        lock(&packs).unwrap().forget(&season, u64::MAX, 0);
-        assert!(Running::start(&packs, season).unwrap().is_none());
+        held().forget(&SEASON, u64::MAX, 0);
+        assert!(Running::start(&packs, SEASON).unwrap().is_none());
         drop(running);
-        assert!(lock(&packs).unwrap().0.is_empty());
-        let running = Running::start(&packs, season).unwrap().unwrap();
-        running.finish(BTreeSet::from([1]), None).unwrap();
-        assert!(!lock(&packs).unwrap().0[&season].running);
+        assert!(held().0.is_empty());
+
+        // The file lists it read stay known for a day, unlike its answer.
+        let mut found = Found::nothing(End::Complete);
+        let now = store::now();
+        for (link, at) in [(1, now), (2, now - READ_SECS)] {
+            found.read.insert([link; 32], Read { at, pack: None });
+        }
+        let running = Running::start(&packs, SEASON).unwrap().unwrap();
+        running.finish(found).unwrap();
+        assert_eq!(recall(&held(), 1, &[], now), Known::Missing);
+        let running = Running::start(&packs, SEASON).unwrap().unwrap();
+        assert_eq!(running.read().keys().collect::<Vec<_>>(), [&[1; 32]]);
+        drop(running);
+        assert_eq!(recall(&held(), 1, &[], now), Known::Nothing);
+        let running = Running::start(&packs, SEASON).unwrap().unwrap();
+        assert_eq!(running.read().len(), 1);
+        drop(running);
+        // A retry reads a pack that did not fit again.
+        held().forget(&SEASON, now, 0);
+        let running = Running::start(&packs, SEASON).unwrap().unwrap();
+        assert!(running.read().is_empty());
     }
 
     #[test]
@@ -685,11 +962,11 @@ mod tests {
             key[..8].copy_from_slice(&n.to_be_bytes());
             key
         };
-        let mut running = search(0, &[], None);
+        let mut running = search(0, End::Unsure, &[]);
         running.running = true;
         packs.insert(key(0), running);
         for n in 1..=MAX_SEASONS {
-            packs.insert(key(n), search(n as u64, &[], None));
+            packs.insert(key(n), search(n as u64, End::Complete, &[]));
         }
         assert_eq!(packs.0.len(), MAX_SEASONS);
         assert!(packs.0.contains_key(&key(0)));

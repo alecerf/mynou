@@ -16,7 +16,6 @@ use crate::{
     selection::{Assessment, Profile},
     series::Record,
     store::{self, Job, PackChild, RecordedRelease},
-    torrent::inspect_metadata,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -348,9 +347,10 @@ impl Engine {
     /// Reads the file list of the pack and finds the file of each target it
     /// holds. Holds no lock during network I/O.
     fn map_pack(&self, season: &Season, offer: &Offer, deadline: Instant) -> Result<Plan> {
-        self.torrent_publication()?;
-        let deadline = deadline.min(Instant::now() + METADATA_WAIT);
-        let metadata = inspect_metadata(&*self.torrent_network, &offer.url, deadline)?;
+        let source = offer.source_id.as_deref();
+        let metadata = self
+            .read_release(&self.config(), source, &offer.url, deadline)
+            .map_err(|unread| unread.error)?;
         let wanted: BTreeMap<_, _> = season
             .targets
             .iter()
@@ -709,7 +709,7 @@ impl Engine {
                     &season.request,
                     entry,
                     source,
-                    season.episodes,
+                    Some(season.episodes),
                 )
             })
             .collect();

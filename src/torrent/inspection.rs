@@ -29,6 +29,14 @@ pub struct TorrentMetadata {
     pub files: Vec<MetadataFile>,
 }
 
+impl TorrentMetadata {
+    /// The length of the file at `path`.
+    pub(crate) fn length(&self, path: &str) -> Option<u64> {
+        let file = self.files.iter().find(|file| file.path == path)?;
+        Some(file.length)
+    }
+}
+
 fn remaining(deadline: Instant) -> Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
@@ -66,6 +74,23 @@ fn report(meta: Meta, id: String, deadline: Instant) -> Result<TorrentMetadata> 
     }
     remaining(deadline)?;
     Ok(TorrentMetadata { id, aliases, files })
+}
+
+/// The file list of a `.torrent` file already downloaded.
+pub(crate) fn metainfo_metadata(metainfo: &[u8], deadline: Instant) -> Result<TorrentMetadata> {
+    let meta = Meta::parse(metainfo)?;
+    let source = Source {
+        original: String::new(),
+        v1: meta.v1,
+        v2: meta.v2,
+        trackers: Vec::new(),
+        peers: Vec::new(),
+        meta: None,
+    };
+    if source.v1.is_some_and(|h| h == [0; 20]) || source.v2.is_some_and(|h| h[..20] == [0; 20]) {
+        return Err("Zero torrent hash is not allowed".into());
+    }
+    report(meta, source.id(), deadline)
 }
 
 /// Inspect a local/HTTP torrent or authenticate magnet metadata from bounded peers.

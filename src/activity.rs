@@ -235,7 +235,11 @@ pub fn origin_of(job: &Job) -> (Origin, bool) {
         Some("replacement")
     } else if job.upgrade_parent.is_some() || job.shared_upgrade.is_some() {
         Some("upgrade")
-    } else if job.pack_file.is_some() || job.shared_file.is_some() || job.pack_origin.is_some() {
+    } else if job.shared_file.is_some()
+        // Without the pack's own link, the request was there before the pack.
+        || (job.request.source_url.is_some()
+            && (job.pack_file.is_some() || job.pack_origin.is_some()))
+    {
         Some("pack")
     } else if job.request.source_path.is_some() {
         Some("import")
