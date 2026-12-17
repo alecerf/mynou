@@ -668,6 +668,8 @@ pub struct Row {
     pub origin: Origin,
     pub derived: bool,
     pub requester: Option<String>,
+    /// The profile its requester's account gave it.
+    pub profile: Option<String>,
     /// An adopted file, or a bookkeeping step of a shared file: shown only
     /// when asked for.
     pub internal: bool,
@@ -711,6 +713,10 @@ impl Row {
             group,
             internal,
             requester: job.requester.as_ref().map(|p| p.account_id.clone()),
+            profile: job
+                .requester
+                .as_ref()
+                .map(|p| p.capture.profile_name.clone()),
             created_at: job.created_at,
             updated_at: job.updated_at,
             // A file adopted into the library arrived when it was adopted;

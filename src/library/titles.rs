@@ -1,12 +1,14 @@
 //! The library title by title: each film, and each series with its
 //! episodes, with what a page needs to sort, filter and search them all and
-//! to tell how each one is doing. The rows are built from the stores when
+//! to tell how each one is doing. A film is there from the moment it is asked
+//! for, as a followed series is: until its file comes in, its row tells where
+//! its request stands. The rows are built from the stores when
 //! one of them changed and kept in memory, so a page costs no disk read;
 //! what the damage check and the replacements found is laid over them for
 //! each answer.
 use super::{adopted, assess_current, regular_file};
 use crate::{
-    Result, disk,
+    Result, activity, disk,
     engine::{Engine, lock, public_job},
     exclusions::{self, Exclusion, Scope, Set},
     integrations::{self, report_text},
@@ -37,8 +39,8 @@ const MAX_MEDIA_FILES: usize = 8;
 
 const KINDS: [&str; 3] = ["movie", "series", "file"];
 const SORTS: [&str; 6] = ["title", "year", "added", "imported", "size", "quality"];
-const STATES: [&str; 6] = [
-    "complete", "missing", "upgrade", "damaged", "excluded", "busy",
+const STATES: [&str; 7] = [
+    "complete", "missing", "upgrade", "damaged", "excluded", "busy", "wanted",
 ];
 const RESOLUTIONS: [&str; 5] = ["2160", "1080", "720", "sd", "unknown"];
 
@@ -195,6 +197,79 @@ struct Version {
     pending: Option<(String, bool)>,
 }
 
+/// A film asked for that the library lacks: the request furthest along.
+struct Sought {
+    job_id: String,
+    request: Request,
+    /// `importing`, `downloading`, `waiting` for disk space, `wanted`,
+    /// `upcoming` while the film is not out yet, or `failed`.
+    state: &'static str,
+    /// The state of the job itself.
+    job_state: String,
+    /// The profile its requester's account gave it.
+    profile: Option<String>,
+    created_at: u64,
+    /// When a film that is not out yet can be found; 0 otherwise.
+    available_at: u64,
+}
+
+impl Sought {
+    /// What an open request for a film tells; `None` for any other job: a
+    /// film in the library, an upgrade, a request given up.
+    fn of(row: &activity::Row) -> Option<Self> {
+        if row.request.kind != "movie" || row.parent.is_some() || row.internal {
+            return None;
+        }
+        let grabbed = row.release.is_some() || row.download_id.is_some();
+        let state = match row.state.as_str() {
+            // Its file is in the library's folders from `imported` on.
+            "importing" | "imported" | "scanning" => "importing",
+            "downloading" => "downloading",
+            "queued" if row.group == "disk" => "waiting",
+            "queued" | "processing" if grabbed => "downloading",
+            "wanted" if row.available_at > 0 => "upcoming",
+            "queued" | "processing" | "wanted" => "wanted",
+            "failed" if row.next_attempt_at > 0 => "wanted",
+            "failed" => "failed",
+            _ => return None,
+        };
+        Some(Self {
+            job_id: row.id.clone(),
+            request: row.request.clone(),
+            state,
+            job_state: row.state.clone(),
+            profile: row.profile.clone(),
+            created_at: row.created_at,
+            available_at: row.available_at,
+        })
+    }
+
+    fn rank(&self) -> u8 {
+        match self.state {
+            "importing" => 5,
+            "downloading" => 4,
+            "waiting" => 3,
+            "wanted" => 2,
+            "upcoming" => 1,
+            _ => 0,
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut value = Value::object();
+        value.insert("job_id", self.job_id.clone());
+        value.insert("state", self.state);
+        value.insert(
+            "available_at",
+            match self.available_at {
+                0 => Value::Null,
+                at => at.to_string().into(),
+            },
+        );
+        value
+    }
+}
+
 /// How many episodes of a season, or of a series, are in each state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Tally {
@@ -249,6 +324,8 @@ struct Row {
     /// Each followed episode the library lacks, and the state of the job
     /// that seeks it.
     seeking: BTreeMap<(u32, u32), &'static str>,
+    /// The request of a film the library lacks.
+    sought: Option<Sought>,
     seasons: BTreeMap<u32, Tally>,
     excluded: Option<&'static str>,
     profile: Option<String>,
@@ -272,6 +349,7 @@ impl Row {
             versions: Vec::new(),
             records: Vec::new(),
             seeking: BTreeMap::new(),
+            sought: None,
             seasons: BTreeMap::new(),
             excluded: None,
             profile: None,
@@ -282,13 +360,25 @@ impl Row {
         }
     }
 
-    /// Whether Mynou follows it: a series' new episodes, a film's upgrades.
+    /// Whether Mynou follows it: a series' new episodes, a film's upgrades
+    /// or a film it still looks for.
     fn followed(&self) -> bool {
-        if self.records.is_empty() {
+        if let Some(sought) = &self.sought {
+            sought.state != "failed"
+        } else if self.records.is_empty() {
             self.versions.iter().any(|version| version.job.monitored)
         } else {
             self.records.iter().any(|record| record.monitored)
         }
+    }
+
+    /// The request that names it: of its version, of the series it tracks or
+    /// of the film still sought.
+    fn request(&self) -> Option<&Request> {
+        let version = self.versions.first().map(|version| &version.job.request);
+        let record = || self.records.first().map(|record| &record.plan.request);
+        let sought = || self.sought.as_ref().map(|sought| &sought.request);
+        version.or_else(record).or_else(sought)
     }
 
     /// Which episodes of a tracked series are fetched.
@@ -327,6 +417,9 @@ impl Row {
         for tally in self.seasons.values() {
             health.episodes.add(tally);
         }
+        // Nothing is looked for or imported for a title that is excluded.
+        let sought = self.sought.as_ref().map(|sought| sought.state);
+        health.sought = sought.filter(|_| self.excluded != Some("title"));
         health
     }
 
@@ -352,6 +445,8 @@ impl Row {
             "job_id",
             newest.map_or(Value::Null, |version| version.job.id.clone().into()),
         );
+        let sought = self.sought.as_ref().map(Sought::to_json);
+        value.insert("requested", sought.unwrap_or(Value::Null));
         let profile = self.profile.clone().map_or(Value::Null, Value::String);
         value.insert("profile", profile);
         value.insert("cutoff", health.cutoff());
@@ -397,6 +492,8 @@ struct Health {
     replacing: u32,
     damaged: u32,
     episodes: Tally,
+    /// Where the request of a film the library lacks stands.
+    sought: Option<&'static str>,
 }
 
 impl Health {
@@ -416,7 +513,9 @@ impl Health {
             Some("replacement")
         } else if self.pending > 0 {
             Some("upgrade")
-        } else if self.episodes.downloading > 0 {
+        } else if self.episodes.downloading > 0
+            || matches!(self.sought, Some("downloading" | "importing" | "waiting"))
+        {
             Some("download")
         } else {
             None
@@ -433,9 +532,16 @@ impl Health {
             "missing_episodes"
         } else if self.below > 0 {
             "upgrade"
+        } else if self.sought.is_some() {
+            "requested"
         } else {
             "ok"
         }
+    }
+
+    /// Whether something asked for has not been found yet.
+    fn wanted(&self) -> bool {
+        self.episodes.wanted > 0 || matches!(self.sought, Some("wanted" | "upcoming" | "failed"))
     }
 
     fn on_disk(&self) -> bool {
@@ -581,6 +687,7 @@ fn keeps(row: &Row, health: &Health, query: &TitleQuery) -> bool {
         "upgrade" => health.below > 0,
         "damaged" => health.damaged > 0,
         "excluded" => row.excluded.is_some(),
+        "wanted" => health.wanted(),
         _ => health.busy().is_some(),
     };
     query.kind.as_deref().is_none_or(|kind| kind == row.kind)
@@ -707,6 +814,7 @@ impl Titles {
             count("upgradable", u32::from(health.below > 0));
             count("excluded", u32::from(row.excluded.is_some()));
             count("busy", u32::from(health.busy().is_some()));
+            count("wanted", u32::from(health.wanted()));
         }
         let mut value = Value::object();
         for name in [
@@ -724,6 +832,7 @@ impl Titles {
             "upgradable",
             "excluded",
             "busy",
+            "wanted",
         ] {
             let count = counts.get(name).copied().unwrap_or(0);
             value.insert(name, Value::Number(count as f64));
@@ -817,6 +926,9 @@ impl Engine {
         let bindings = self.title_bindings()?;
         let records = self.series_records()?;
         let excluded = self.exclusion_set()?;
+        // The requests come first: a film imported in between is then found
+        // among the versions, which win.
+        let sought = self.sought_films(jobs)?;
         // The current versions, the new version each awaits, and when each
         // came in; the files are looked at once the journal is released.
         let mut read = Vec::new();
@@ -864,6 +976,17 @@ impl Engine {
                 rows.len() - 1
             });
             rows[row].records.push(record);
+        }
+        for film in sought {
+            let (kind, id) = row_identity(&film.request);
+            let row = *keys.entry((kind, id)).or_insert_with_key(|(kind, id)| {
+                rows.push(Row::new(kind, id.clone(), &film.request));
+                rows.len() - 1
+            });
+            let row = &mut rows[row];
+            if row.versions.is_empty() {
+                row.sought = Some(film);
+            }
         }
         let today = crate::date::today();
         let mut sought = BTreeMap::new();
@@ -915,6 +1038,25 @@ impl Engine {
         Ok(())
     }
 
+    /// The films asked for that are neither in the library nor given up, one
+    /// request each: the one furthest along, then the newest.
+    fn sought_films(&self, sequence: u64) -> Result<Vec<Sought>> {
+        let mut films: BTreeMap<String, Sought> = BTreeMap::new();
+        for row in self.job_rows(sequence)?.rows() {
+            let Some(film) = Sought::of(row) else {
+                continue;
+            };
+            let newer = |known: &Sought| {
+                (film.rank(), film.created_at, &film.job_id)
+                    > (known.rank(), known.created_at, &known.job_id)
+            };
+            if films.get(&row.media).is_none_or(newer) {
+                films.insert(row.media.clone(), film);
+            }
+        }
+        Ok(films.into_values().collect())
+    }
+
     /// Sorts a row's versions, counts its episodes and sums its files. It
     /// returns the media key of each followed episode that aired and that
     /// the library lacks, with its number, to look for the job seeking it.
@@ -942,7 +1084,8 @@ impl Engine {
             .unwrap_or(0);
         let created = row.versions.iter().map(|version| version.job.created_at);
         let tracked = row.records.iter().map(|record| record.created_at);
-        row.added_at = created.chain(tracked).min().unwrap_or(0);
+        let asked = row.sought.iter().map(|sought| sought.created_at);
+        row.added_at = created.chain(tracked).chain(asked).min().unwrap_or(0);
         row.resolution = most_common(row.versions.iter().filter_map(|v| v.facts.resolution));
         row.profile = row
             .versions
@@ -968,6 +1111,10 @@ impl Engine {
                     tmdb_id: row.tmdb_id,
                 });
                 let binding = title.and_then(|title| bindings.get(&title));
+                let captured = row.sought.as_ref().and_then(|film| film.profile.clone());
+                if binding.is_none() && captured.is_some() {
+                    return captured;
+                }
                 profiles::resolve(&self.config(), kind, None, binding.map(String::as_str))
                     .ok()
                     .map(|(name, _)| name.to_owned())
@@ -1135,8 +1282,7 @@ impl Engine {
         // The film or episode whose history is told.
         let told = match (kind, episode) {
             ("movie", _) => found
-                .and_then(|row| titles.rows[row].versions.first())
-                .map(|version| version.job.request.clone())
+                .and_then(|row| titles.rows[row].request().cloned())
                 .or_else(|| tmdb_id.map(|tmdb_id| synthetic("movie", tmdb_id, (0, 0)))),
             ("series", Some(number)) => found
                 .and_then(|row| episode_version(&titles.rows[row], number))
@@ -1149,7 +1295,7 @@ impl Engine {
             None => Vec::new(),
         };
         let Some(index) = found else {
-            // A film still sought, or never found: its jobs tell its state.
+            // A film given up: its jobs tell its state.
             let Some(newest) = history.first().filter(|_| kind == "movie") else {
                 return Ok(None);
             };
@@ -1180,17 +1326,13 @@ impl Engine {
         value.insert("kind", kind);
         value.insert("id", id);
         value.insert("title", row.json(&healths[index]));
-        let request = match row.versions.first() {
-            Some(version) => Some(&version.job.request),
-            None => row.records.first().map(|record| &record.plan.request),
-        };
-        value.insert("request", request.map_or(Value::Null, title_request));
+        value.insert("request", row.request().map_or(Value::Null, title_request));
         value.insert(
             "state",
-            if row.versions.is_empty() {
-                "tracked"
-            } else {
-                "library"
+            match &row.sought {
+                Some(sought) => sought.job_state.as_str(),
+                None if row.versions.is_empty() => "tracked",
+                None => "library",
             },
         );
         let versions = row.versions.iter().map(|version| {
@@ -1666,6 +1808,7 @@ mod tests {
             (health.label(), health.busy()),
             ("missing_episodes", Some("download"))
         );
+        assert!(!health.wanted());
         health.missing_files = 1;
         assert!(!health.on_disk());
         assert_eq!(health.label(), "missing_files");

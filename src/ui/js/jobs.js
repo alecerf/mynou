@@ -4,7 +4,7 @@ import { Motion, progressBar, setProgress, setWorking } from './motion.js';
 import { quality, toast, openDetail, act, skeleton, sheetPoster, sheetTabs, sheetSection, sheetFacts, copyButton, catalogEntry, artFor } from './components.js';
 import { link } from './link.js';
 import { data, views, itemsOf, titleOf, transferOf, transferSizes, rateOf, jobsLoaded, currentView, currentParam } from './store.js';
-import { openReleases, requestSearch } from './releases.js';
+import { openReleases, requestSearch, searchable } from './releases.js';
 import { titleQuality } from './quality.js';
 import { exclusionButton, titleExclusions } from './exclusions.js';
 import { replaceButton } from './damaged.js';
@@ -204,10 +204,6 @@ function settled(button) {
 
 /** The full record of a job, for its sheet and the release picker. */
 const fullJob = (id) => link.call('GET', `/api/jobs/${encodeURIComponent(id)}`);
-
-/** Whether the operator may pick a release for this request by hand. */
-const searchable = (job) => ['movie', 'episode'].includes(job.request?.kind) && !job.request?.source_url && !job.request?.source_path
-  && !job.pack_file && !itemsOf(job.imports).length && job.state !== 'ready';
 
 /** What can be done from a row: search now, pick a release, give up, exclude, and see its story. */
 function rowActions(item) {

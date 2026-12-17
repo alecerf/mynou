@@ -9,6 +9,10 @@ import { lostText, sizeFacts, originalLanguageText, originalAudioLine } from './
 // the one the operator picks. Mynou would choose the first acceptable release
 // by itself; a rejected one can still be taken after a second click.
 
+/** Whether the operator may pick a release for this request by hand. */
+export const searchable = (job) => ['movie', 'episode'].includes(job.request?.kind) && !job.request?.source_url && !job.request?.source_path
+  && !job.pack_file && !itemsOf(job.imports).length && job.state !== 'ready';
+
 /** Searches with a film or episode request, as a job holds it. */
 export const requestSearch = (request, profile = null) => ({
   // A profile being chosen for a new title ranks the list without being saved.
