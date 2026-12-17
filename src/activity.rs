@@ -83,6 +83,11 @@ pub const STEPS: [&str; 13] = [
 pub const MANUAL_RELEASE: &str = "release chosen manually";
 /// The history message of a release a feed routed to a wanted request.
 pub const FEED_RELEASE: &str = "release routed from a feed";
+/// The history message of an episode searched now because a feed offers a
+/// pack of its season.
+pub const FEED_PACK: &str = "season pack seen in a feed";
+/// The history message of a request that takes its file of a season pack.
+pub const PACK_RELEASE: &str = "season pack chosen";
 const IRC_RELEASE: &str = "verified IRC candidate routed";
 const RETRIED: &str = "request retried";
 const EXCLUDED: &str = "request excluded";

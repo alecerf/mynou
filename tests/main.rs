@@ -70,6 +70,7 @@ mod requester_retry_transfers;
 mod requester_sweeps;
 mod retained_imports;
 mod schedule_api;
+mod season_packs_first;
 mod selection_api;
 mod selection_config;
 mod selection_search;

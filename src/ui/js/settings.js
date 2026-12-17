@@ -80,7 +80,7 @@ const SETTING_GROUPS = [
     ['monitoring.enabled', 'Look for better versions', 'check', { hint: 'Replaces a film or episode when a better release appears.' }],
     ['monitoring.interval_secs', 'Check every', 'number', { when: 'monitoring.enabled', scale: 60, unit: 'min', range: [60, 86_400] }],
     ['monitoring.search', 'Search indexers for them', 'check', { when: 'monitoring.enabled', hint: 'Each title is searched once per check. Off, only feeds and IRC announces bring better versions.' }],
-    ['series_packs.enabled', 'Prefer season packs', 'check'],
+    ['series_packs.enabled', 'Prefer season packs', 'check', { hint: 'Once a season has finished airing, its episodes come from one pack when a good one exists, whoever asked for them. Otherwise each comes on its own.' }],
     ['updates.automatic', 'Update Mynou automatically', 'check', { hint: 'Checked once a day.' }],
   ]],
 ];

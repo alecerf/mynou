@@ -749,6 +749,33 @@ Through the API:
 </details>
 
 <details>
+<summary><strong>When does Mynou download a season pack?</strong></summary>
+
+With **Settings → Automation → Prefer season packs** on (`series_packs`),
+each time it searches for an episode of a season that has finished airing,
+whoever asked for it: you, a watchlist, a followed series or a retry. While a
+season airs, its episodes come one by one.
+
+The pack must pass the quality profile the episode is searched with. Mynou
+reads its file list first, up to 8 packs per search, and takes the first one
+that holds every episode of the season still waiting under that profile, else
+the one that holds the most of them. Each of these requests then downloads
+only its own file and goes where it was going; episodes you already have stay
+as they are. Without a fitting pack, and for an episode the pack lacks, the
+episode is searched on its own. If the pack's link is refused, its episodes are
+free again and look for another release.
+
+What a pack search found serves the whole season for half the time set in
+**Search each title every**, so indexers are not asked again for each episode;
+a retry asks them again after 10 minutes. A pack that shows up in a feed sends
+the wanted episodes of its season back to search at once. A release you choose
+by hand is always taken as it is, and a request an IRC rule serves waits for
+its announces. **Search a season pack**, on a season of a series page, looks
+for one at any time, also with the setting off, for the episodes that are
+missing or still wanted.
+</details>
+
+<details>
 <summary><strong>Can a season pack upgrade episodes I already have?</strong></summary>
 
 Yes, for a tracked series. With `series_packs` on, a season pack from a feed,

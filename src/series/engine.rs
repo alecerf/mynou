@@ -22,9 +22,6 @@ const SCAN_PAGE: usize = 50;
 const MAX_SCANNED: usize = 400;
 const MAX_UNREADABLE: usize = 1024;
 const UNREADABLE_RETRY: Duration = Duration::from_secs(3600);
-/// Time kept back from pack searches, so the episodes they do not cover are
-/// still requested in the same pass.
-const PACK_RESERVE: Duration = Duration::from_secs(20);
 
 impl Engine {
     /// One page of summaries ordered by identifier. `next` is the `after`
@@ -330,107 +327,10 @@ impl Engine {
         deadline: Instant,
     ) -> Result<(Record, Vec<Job>)> {
         let mut submitted = Vec::new();
-        let mut pack_errors = Vec::new();
-        // Excluded seasons and episodes are neither counted for a pack nor
-        // requested; a series exclusion leaves nothing to request.
+        // Excluded seasons and episodes are not requested; a series exclusion
+        // leaves nothing to request.
         let excluded = self.exclusion_set()?;
-        // A pack search reads indexers and torrent metadata from peers: not
-        // while downloads are off.
-        let pack_plan = if self.config().series_packs_enabled && self.config().downloads_enabled {
-            let mut series = lock(&self.series_store)?;
-            let record = series.get(id)?.ok_or("Unknown monitored series")?;
-            if record.revision != revision {
-                return Err("Series settings changed; submission discarded".into());
-            }
-            Some(record)
-        } else {
-            None
-        };
-        if let Some(record) = &pack_plan
-            && record.monitored
-        {
-            let today = date::today();
-            let mut seasons = BTreeMap::<u32, usize>::new();
-            for episode in &record.plan.episodes {
-                let request = record.episode_request(episode);
-                if record.episode_monitored(episode)
-                    && episode.catalog_id.is_some()
-                    && episode
-                        .air_date
-                        .as_deref()
-                        .is_some_and(|day| day <= today.as_str())
-                    && excluded.covering(&request).is_none()
-                    && !lock(&self.store)?.media_exists(&request.media_key())?
-                {
-                    *seasons.entry(episode.season).or_default() += 1;
-                }
-            }
-            // As in Sonarr, a pack is for a season that has finished airing: while
-            // a season airs, its new episodes come one by one.
-            seasons.retain(|season, _| {
-                record
-                    .plan
-                    .episodes
-                    .iter()
-                    .filter(|episode| episode.season == *season)
-                    .all(|episode| {
-                        episode
-                            .air_date
-                            .as_deref()
-                            .is_some_and(|day| day <= today.as_str())
-                    })
-            });
-            let packs_until = deadline.checked_sub(PACK_RESERVE).unwrap_or(deadline);
-            let seasons: Vec<_> = seasons.into_iter().take(4).collect();
-            for (index, (season, count)) in seasons.iter().copied().enumerate() {
-                let now = Instant::now();
-                if self.stopped.load(Ordering::Acquire) || now >= packs_until {
-                    break;
-                }
-                if count > MAX_SUBMISSIONS.saturating_sub(submitted.len()) {
-                    continue;
-                }
-                // Each season left gets its share of the time, so one slow
-                // season leaves the others a chance; unused time carries over.
-                let share = (packs_until - now) / (seasons.len() - index) as u32;
-                let query = crate::pack::AutoPackRequest {
-                    season,
-                    apply: true,
-                    scope_id: None,
-                    candidate_id: None,
-                };
-                let found = self.search_packs_before(id, &query, now + share);
-                if let Err(error) = &found
-                    // No fitting pack is not a problem: the episodes follow.
-                    && error != crate::pack::NO_PACK
-                {
-                    pack_errors.push(format!("Season {season} pack: {error}"));
-                }
-                if let Ok(report) = found {
-                    let mut jobs = lock(&self.store)?;
-                    if let Some(rows) = report
-                        .get("submission")
-                        .and_then(|submission| submission.get("jobs"))
-                        .and_then(Value::as_array)
-                    {
-                        for row in rows {
-                            if let Some(job) = row
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .map(|id| jobs.get(id))
-                                .transpose()?
-                                .flatten()
-                            {
-                                submitted.push(job);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Pack searches keep time back, and what follows is local: the
-        // episodes no pack covers are requested even when the packs ran late.
-        if pack_plan.is_none() && Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err("Series acquisition exceeded its shared deadline".into());
         }
         // Lock order is series then requests. This bounded commit batch contains no network I/O.
@@ -439,12 +339,6 @@ impl Engine {
         let mut record = series.get(id)?.ok_or("Unknown monitored series")?;
         if record.revision != revision {
             return Err("Series settings changed; submission discarded".into());
-        }
-        if pack_plan
-            .as_ref()
-            .is_some_and(|previous| previous.plan != record.plan)
-        {
-            return Err("Series catalog changed; submission discarded".into());
         }
         let today = date::today();
         let mut jobs = lock(&self.store)?;
@@ -467,9 +361,8 @@ impl Engine {
         }
         candidates
             .sort_by(|a, b| (&a.0, a.1.season, a.1.episode).cmp(&(&b.0, b.1.season, b.1.episode)));
-        let remaining = MAX_SUBMISSIONS.saturating_sub(submitted.len());
-        let limited = candidates.len() > remaining;
-        for (_, request) in candidates.into_iter().take(remaining) {
+        let limited = candidates.len() > MAX_SUBMISSIONS;
+        for (_, request) in candidates.into_iter().take(MAX_SUBMISSIONS) {
             if self.stopped.load(Ordering::Acquire) {
                 break;
             }
@@ -477,18 +370,7 @@ impl Engine {
             submitted.push(jobs.submit_from(request, origin)?);
         }
         drop(jobs);
-        // The catalog refresh cleared the series problem; a failed pack
-        // search is the one left to show, with the episodes requested anyway.
-        if !pack_errors.is_empty() {
-            record.last_error = Some(integrations::report_text(
-                &format!(
-                    "{}; the episodes were requested one by one",
-                    pack_errors.join("; ")
-                ),
-                2048,
-            ));
-        }
-        if submitted.is_empty() && !schedule && pack_errors.is_empty() {
+        if submitted.is_empty() && !schedule {
             return Ok((record, submitted));
         }
         let next = store::now().saturating_add(if limited { 60 } else { INTERVAL });

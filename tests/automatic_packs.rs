@@ -549,7 +549,7 @@ fn torznab_pack_search_queries_a_season_without_an_episode_parameter() {
 }
 
 #[test]
-fn opt_in_series_monitoring_prefers_a_resolved_pack_and_defaults_keep_individual_requests() {
+fn following_a_series_requests_its_episodes_and_leaves_packs_to_their_search() {
     let directory = Directory::new();
     let catalog = catalog();
     let provider = Provider::open();
@@ -573,13 +573,8 @@ fn opt_in_series_monitoring_prefers_a_resolved_pack_and_defaults_keep_individual
             .all(|job| job.pack_origin.is_none() && job.request.source_url.is_none())
     );
     assert!(provider.calls.lock().unwrap().is_empty());
-    // While downloads are off, preferring packs searches nothing.
-    let mut paused = configure(catalog.config(&directory.0.join("paused")), &provider, "{}");
-    paused.series_packs_enabled = true;
-    let paused = Engine::open_for_management(paused).unwrap();
-    let record = paused.track_series(&request(), false, false).unwrap();
-    assert_eq!(record.get("submitted"), Some(&Value::Number(2.0)));
-    assert!(provider.calls.lock().unwrap().is_empty());
+    // Season packs change nothing here: a request tries one when a worker
+    // searches it, whoever made it.
     let mut cfg = configure(catalog.config(&directory.0.join("packs")), &provider, "{}");
     cfg.series_packs_enabled = true;
     cfg.downloads_enabled = true;
@@ -592,158 +587,9 @@ fn opt_in_series_monitoring_prefers_a_resolved_pack_and_defaults_keep_individual
             .list()
             .unwrap()
             .iter()
-            .all(|job| job.pack_origin.is_some()
-                && job.request.source_url.as_deref() == Some(url.as_str()))
+            .all(|job| job.state == "queued" && job.pack_origin.is_none())
     );
-}
-
-#[test]
-fn monitored_pack_preference_waits_for_a_finished_season_and_falls_back_for_unresolved_packs() {
-    let directory = Directory::new();
-    let provider = Provider::open();
-    let catalog = Catalog::open(vec![
-        episode(1, 1, Some("2100-01-01"), "Future first"),
-        episode(1, 2, Some("2100-01-02"), "Future second"),
-    ]);
-    let torrent = torrent(&directory, "media", &[1, 2]);
-    let url = provider.metadata_url("newly-aired", fs::read(&torrent.path).unwrap());
-    provider.releases(vec![release("Fixture.Series.S01.1080p", &url, 1)]);
-    let mut cfg = configure(catalog.config(&directory.0.join("engine")), &provider, "{}");
-    cfg.series_packs_enabled = true;
-    cfg.downloads_enabled = true;
-    let engine = Engine::open_for_management(cfg.clone()).unwrap();
-    let record = engine.track_series(&request(), false, false).unwrap();
-    let series = id(&record).to_owned();
-    assert!(lock(&engine.store).unwrap().list().unwrap().is_empty());
     assert!(provider.calls.lock().unwrap().is_empty());
-    catalog.episodes(
-        1,
-        vec![
-            episode(1, 1, Some("2024-01-01"), "Aired first"),
-            episode(1, 2, Some("2100-01-02"), "Future second"),
-        ],
-    );
-    // The season still airs: its first episode comes on its own, without a pack search.
-    let refreshed = engine.refresh_series(&series).unwrap();
-    assert_eq!(refreshed.get("submitted"), Some(&Value::Number(1.0)));
-    let job = lock(&engine.store).unwrap().list().unwrap().remove(0);
-    assert_eq!(job.request.episode, 1);
-    assert!(job.pack_origin.is_none());
-    assert!(
-        !provider
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|call| call.contains("metadata-newly-aired"))
-    );
-    let calls = provider.calls.lock().unwrap().len();
-    assert_eq!(
-        engine.refresh_series(&series).unwrap().get("submitted"),
-        Some(&Value::Number(0.0))
-    );
-    assert_eq!(provider.calls.lock().unwrap().len(), calls);
-    let absolute = Torrent::multiple(
-        &directory.0.join("absolute"),
-        "Pack",
-        vec![("001.mp4".into(), vec![1]), ("002.mp4".into(), vec![1])],
-    );
-    let bad = provider.metadata_url("absolute", fs::read(&absolute.path).unwrap());
-    provider.releases(vec![release("Fixture.Series.S01.1080p", &bad, 1)]);
-    // Once the season has aired, a pack is tried; one that does not resolve falls back.
-    catalog.episodes(
-        1,
-        vec![
-            episode(1, 1, Some("2024-01-01"), "Aired first"),
-            episode(1, 2, Some("2024-01-02"), "Aired second"),
-        ],
-    );
-    cfg.store_dir = directory.0.join("fallback");
-    let fallback = Engine::open_for_management(cfg).unwrap();
-    fallback.track_series(&request(), false, false).unwrap();
-    assert!(
-        lock(&fallback.store)
-            .unwrap()
-            .list()
-            .unwrap()
-            .iter()
-            .all(|job| job.pack_origin.is_none() && job.request.source_url.is_none())
-    );
-    assert_eq!(lock(&fallback.store).unwrap().list().unwrap().len(), 2);
-    assert!(
-        provider
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|call| call.contains("metadata-absolute"))
-    );
-}
-
-#[test]
-fn monitoring_bounds_combined_pack_and_episode_submissions_to_sixty_four_per_pass() {
-    let directory = Directory::new();
-    let provider = Provider::open();
-    let catalog = Catalog::open(
-        (1..=40)
-            .map(|n| episode(1, n, Some("2024-01-01"), "First season"))
-            .collect(),
-    );
-    catalog.response("/3/tv/42",200,mynou::json::parse(r#"{"id":42,"name":"Fixture Series","first_air_date":"2024-01-01","seasons":[{"season_number":1},{"season_number":2}]}"#).unwrap());
-    catalog.episodes(
-        2,
-        (1..=40)
-            .map(|n| episode(2, n, Some("2024-01-01"), "Second season"))
-            .collect(),
-    );
-    let first = Torrent::multiple(
-        &directory.0.join("season1"),
-        "Fixture.Series.S01",
-        (1..=40)
-            .map(|n| (format!("S01E{n:02}.mp4").into(), vec![1]))
-            .collect(),
-    );
-    let second = Torrent::multiple(
-        &directory.0.join("season2"),
-        "Fixture.Series.S02",
-        (1..=40)
-            .map(|n| (format!("S02E{n:02}.mp4").into(), vec![1]))
-            .collect(),
-    );
-    let first_url = provider.metadata_url("season1", fs::read(&first.path).unwrap());
-    let second_url = provider.metadata_url("season2", fs::read(&second.path).unwrap());
-    provider.releases(vec![
-        release("Fixture.Series.S01.1080p", &first_url, 1),
-        release("Fixture.Series.S02.1080p", &second_url, 1),
-    ]);
-    let mut cfg = configure(catalog.config(&directory.0.join("engine")), &provider, "{}");
-    cfg.series_packs_enabled = true;
-    cfg.downloads_enabled = true;
-    let engine = Engine::open_for_management(cfg).unwrap();
-    let record = engine.track_series(&request(), false, false).unwrap();
-    assert_eq!(record.get("submitted"), Some(&Value::Number(64.0)));
-    let jobs = lock(&engine.store).unwrap().list().unwrap();
-    assert_eq!(jobs.len(), 64);
-    assert_eq!(
-        jobs.iter().filter(|job| job.pack_origin.is_some()).count(),
-        40
-    );
-    assert!(
-        !provider
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|call| call.contains("metadata-season2"))
-    );
-    let refreshed = engine.refresh_series(id(&record)).unwrap();
-    assert_eq!(refreshed.get("submitted"), Some(&Value::Number(16.0)));
-    let jobs = lock(&engine.store).unwrap().list().unwrap();
-    assert_eq!(jobs.len(), 80);
-    assert_eq!(
-        jobs.iter().filter(|job| job.pack_origin.is_some()).count(),
-        56
-    );
 }
 
 #[test]
@@ -833,46 +679,6 @@ fn automatic_pack_candidate_cannot_authorize_apply_in_a_replacement_torrent_gene
             .contains("candidate changed")
     );
     assert_eq!(snapshot(&cfg.store_dir), before);
-}
-
-#[test]
-fn unresolvable_packs_leave_time_to_request_every_missing_episode() {
-    let directory = Directory::new();
-    let catalog = Catalog::open(vec![episode(1, 1, Some("2024-01-01"), "One")]);
-    catalog.response("/3/tv/42",200,mynou::json::parse(r#"{"id":42,"name":"Fixture Series","first_air_date":"2024-01-01","seasons":[{"season_number":1},{"season_number":2}]}"#).unwrap());
-    catalog.episodes(2, vec![episode(2, 1, Some("2024-01-01"), "Two")]);
-    let provider = Provider::open();
-    // Peers that accept and never answer: every pack's metadata times out.
-    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = silent.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        let mut held = Vec::new();
-        for stream in silent.incoming() {
-            held.push(stream);
-        }
-    });
-    provider.releases(
-        (0..8)
-            .flat_map(|n| {
-                [1, 2].map(|season| {
-                    release(
-                        &format!("Fixture.Series.S0{season}.1080p.v{n}"),
-                        &format!("http://127.0.0.1:{port}/s{season}-{n}.torrent"),
-                        1,
-                    )
-                })
-            })
-            .collect(),
-    );
-    let mut cfg = configure(catalog.config(&directory.0.join("engine")), &provider, "{}");
-    cfg.series_packs_enabled = true;
-    cfg.downloads_enabled = true;
-    let engine = Engine::open_for_management(cfg).unwrap();
-    let record = engine.track_series(&request(), false, false).unwrap();
-    assert_eq!(record.get("submitted"), Some(&Value::Number(2.0)));
-    let jobs = lock(&engine.store).unwrap().list().unwrap();
-    assert_eq!(jobs.len(), 2);
-    assert!(jobs.iter().all(|job| job.pack_origin.is_none()));
 }
 
 #[test]

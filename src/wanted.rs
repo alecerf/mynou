@@ -222,6 +222,16 @@ pub(crate) fn searchable(job: &Job) -> bool {
         && job.irc_origin.is_none()
 }
 
+/// An episode request, whoever made it, that still waits for a release: it
+/// can take its file of a season pack. One that failed for good waits for its
+/// owner, so it is not one.
+pub(crate) fn awaits_release(job: &Job) -> bool {
+    job.request.kind == "episode"
+        && searchable(job)
+        && (matches!(job.state.as_str(), "queued" | "processing" | "wanted")
+            || (job.state == "failed" && job.next_attempt_at != 0))
+}
+
 /// Whether nothing holds a request back: a film that is out, or any episode.
 pub fn available(job: &Job, now: u64) -> bool {
     job.availability.as_ref().is_none_or(|a| a.at <= now)

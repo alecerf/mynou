@@ -24,15 +24,15 @@ use std::{
 };
 
 /// Time to read the file list of a pack.
-const METADATA_WAIT: Duration = Duration::from_secs(10);
+pub(super) const METADATA_WAIT: Duration = Duration::from_secs(10);
 /// Packs whose file list is read for one season at most.
-const MAX_INSPECTIONS: usize = 8;
+pub(super) const MAX_INSPECTIONS: usize = 8;
 /// Feeds and monitoring read the file list of one pack once in this time.
 const INSPECTION_RETRY_SECS: u64 = 6 * 3_600;
 /// Packs remembered as read, the oldest forgotten first.
 const MAX_INSPECTED: usize = 256;
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -93,12 +93,46 @@ pub(crate) struct Damaged {
 
 /// A season pack a feed or a search offers.
 #[derive(Clone)]
-struct Offer {
-    url: String,
-    title: String,
-    profile: String,
-    source_id: Option<String>,
-    size_bytes: Option<u64>,
+pub(super) struct Offer {
+    pub(super) url: String,
+    pub(super) title: String,
+    pub(super) profile: String,
+    pub(super) source_id: Option<String>,
+    pub(super) size_bytes: Option<u64>,
+}
+
+impl Offer {
+    /// The provenance of the files this pack gives to episodes of season
+    /// `number` of `record`; `members` names what takes them.
+    pub(super) fn origin(
+        &self,
+        record: &Record,
+        number: u32,
+        torrent_id: &str,
+        members: (&str, Vec<Value>),
+    ) -> PackOrigin {
+        let mut scope = Value::object();
+        scope.insert("series_id", record.id.clone());
+        scope.insert("series_revision", record.revision.to_string());
+        scope.insert("season", number);
+        scope.insert("torrent_id", torrent_id.to_owned());
+        scope.insert(members.0, Value::Array(members.1));
+        let candidate = format!("{}\0{}", self.url, self.title);
+        PackOrigin {
+            series_id: record.id.clone(),
+            series_revision: record.revision,
+            season: number,
+            scope_id: hex(&sha256(json::stringify(&scope).as_bytes())),
+            candidate_id: hex(&sha256(candidate.as_bytes())),
+            torrent_id: torrent_id.to_owned(),
+            release: RecordedRelease {
+                source_id: self.source_id.clone(),
+                size_bytes: self.size_bytes,
+                title: self.title.clone(),
+                profile: self.profile.clone(),
+            },
+        }
+    }
 }
 
 impl From<SelectedRelease> for Offer {
@@ -406,27 +440,12 @@ impl Engine {
             .iter()
             .map(|(index, _, _)| Value::from(season.targets[*index].parent.id.clone()))
             .collect();
-        let mut scope = Value::object();
-        scope.insert("series_id", season.record.id.clone());
-        scope.insert("series_revision", season.record.revision.to_string());
-        scope.insert("season", season.number);
-        scope.insert("torrent_id", plan.torrent_id.clone());
-        scope.insert("parents", Value::Array(parents));
-        let candidate = format!("{}\0{}", plan.offer.url, plan.offer.title);
-        let origin = PackOrigin {
-            series_id: season.record.id.clone(),
-            series_revision: season.record.revision,
-            season: season.number,
-            scope_id: hex(&sha256(json::stringify(&scope).as_bytes())),
-            candidate_id: hex(&sha256(candidate.as_bytes())),
-            torrent_id: plan.torrent_id.clone(),
-            release: RecordedRelease {
-                source_id: plan.offer.source_id.clone(),
-                size_bytes: plan.offer.size_bytes,
-                title: plan.offer.title.clone(),
-                profile: plan.offer.profile.clone(),
-            },
-        };
+        let origin = plan.offer.origin(
+            &season.record,
+            season.number,
+            &plan.torrent_id,
+            ("parents", parents),
+        );
         let children: Vec<_> = plan
             .files
             .iter()

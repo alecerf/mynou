@@ -166,6 +166,27 @@ pub struct Record {
 }
 
 impl Record {
+    /// The catalog plan of a series Mynou does not follow, as a record that
+    /// is never saved. Its identity follows from the series.
+    pub(crate) fn unfollowed(plan: Plan) -> Self {
+        let identity = crate::crypto::sha256(plan.request.media_key().as_bytes());
+        Self {
+            id: identity[..16].iter().map(|b| format!("{b:02x}")).collect(),
+            anchors: numbering::initial_anchors(&plan),
+            numbering: BTreeMap::new(),
+            plan,
+            monitored: false,
+            include_specials: false,
+            start_date: None,
+            excluded: BTreeSet::new(),
+            revision: 1,
+            created_at: 0,
+            updated_at: 0,
+            checked_at: 0,
+            next_check_at: 0,
+            last_error: None,
+        }
+    }
     pub fn episode_monitored(&self, episode: &Episode) -> bool {
         self.monitored
             && (episode.season != 0 || self.include_specials)
