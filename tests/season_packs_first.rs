@@ -671,9 +671,7 @@ fn episodes_plex_already_has_give_their_file_of_the_pack_back() {
     for n in 1..=3 {
         engine.submit(single(n)).unwrap();
     }
-    for _ in 0..3 {
-        assert!(engine.tick().unwrap());
-    }
+    run_queued(&engine);
     let found = jobs(&engine);
     assert_eq!(taken(&found[0]), (Some(PACK), Some(file(1).as_str())));
     for job in &found[1..] {
