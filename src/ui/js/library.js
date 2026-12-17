@@ -1,4 +1,4 @@
-import { label, formatBytes, toneOf } from './format.js';
+import { label, formatBytes, releaseDate, toneOf } from './format.js';
 import { $, h, icon, reconcile } from './dom.js';
 import { Motion } from './motion.js';
 import { openDetail, act, toast, factList, skeleton } from './components.js';
@@ -176,8 +176,17 @@ function changed() {
 
 // -------------------------------------------------------------- painting --
 
+/** Where the request of a film the library lacks stands: [text, tone]. */
+function requested({ state, available_at: at }) {
+  if (state === 'upcoming') return [at ? `Out ${releaseDate(at)}` : 'Not out yet', 'idle'];
+  if (state === 'failed') return [label('job', 'failed'), 'bad'];
+  if (state === 'waiting') return ['Waiting for disk space', 'warn'];
+  return [label('job', state), state === 'wanted' ? 'warn' : 'accent'];
+}
+
 /** What a title needs first, in a few words: [text, tone]. */
 function health(row) {
+  if (row.requested) return row.excluded === 'title' ? ['Excluded', 'idle'] : requested(row.requested);
   if (row.damaged) return [plural(row.damaged, 'damaged file'), 'bad'];
   if (row.missing_files) return [row.missing_files === row.files ? 'File missing' : `${plural(row.missing_files, 'file')} missing`, 'bad'];
   if (row.busy === 'replacement') return ['Replacement on its way', 'accent'];
@@ -244,6 +253,7 @@ function createCard() {
 
 function updateCard(el, row) {
   el._row = row;
+  el.classList.toggle('is-requested', Boolean(row.requested));
   const name = row.title || 'Untitled';
   $('.title-open', el).href = titleHref(row.kind, row.id) ?? '#library';
   paintArt($('.cover', el), row, 'cover-art');
@@ -252,7 +262,10 @@ function updateCard(el, row) {
   $('.name', el).textContent = name;
   $('.year', el).textContent = Number(row.year) ? String(row.year) : '';
   const bar = row.kind === 'series' ? seasonBar(row) : null;
-  $('.media-info', el).replaceChildren(h('span', { class: 'quality' }, facts(row).map((t) => h('span', {}, t))), ...(bar ? [bar] : []));
+  const told = facts(row);
+  const info = $('.media-info', el);
+  info.replaceChildren(h('span', { class: 'quality' }, told.map((t) => h('span', {}, t))), ...(bar ? [bar] : []));
+  info.hidden = !told.length && !bar;
   const [text, tone] = health(row);
   const state = $('.media-state', el);
   state.textContent = text;
@@ -327,6 +340,7 @@ function paintSummary() {
     ['missing', 'Missing', s.missing, [s.missing_files && plural(s.missing_files, 'file'), s.missing_episodes && plural(s.missing_episodes, 'episode')].filter(Boolean).join(' · ') || 'Nothing'],
     ['upgrade', 'Below goal', s.upgradable, 'Upgrades are looked for'],
     ['busy', 'In progress', s.busy, 'Downloads and upgrades'],
+    ['wanted', 'Wanted', s.wanted, 'Not found or not out yet'],
   ];
   strip.replaceChildren(...tiles.map(([state, term, value, note]) => {
     const tone = (state === 'damaged' || state === 'missing') && Number(value) ? 'bad' : '';
@@ -387,7 +401,7 @@ function paintList() {
     } else {
       const nothing = !list.total;
       empty.replaceChildren(h('div', { class: 'empty' },
-        h('p', {}, list.error ?? (nothing ? 'Nothing in the library yet. Requests land here once they are ready.' : 'No title matches these filters.')),
+        h('p', {}, list.error ?? (nothing ? 'Nothing in the library yet. A title shows here as soon as it is requested.' : 'No title matches these filters.')),
         nothing ? h('a', { class: 'secondary', href: '#requests' }, icon('requests'), 'Request a title')
           : h('button', { type: 'button', class: 'secondary', onclick: clearFilters }, 'Clear the filters')));
     }

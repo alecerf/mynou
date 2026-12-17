@@ -388,3 +388,25 @@ fn a_retry_interrupted_before_its_job_was_requeued_resumes_at_admission() {
     assert_eq!(resumed.job_id.as_deref(), Some(job_id.as_str()));
     assert_eq!(jobs.list().unwrap().len(), 1);
 }
+
+#[test]
+fn a_film_asked_for_by_an_account_shows_the_profile_of_that_account() {
+    let directory = Directory::new();
+    let mut config = config(&directory);
+    let own = config.selection.profiles.values().next().unwrap().clone();
+    let profiles = &mut config.selection.profiles;
+    profiles.insert("theirs".into(), own);
+    let engine = Engine::open_for_management(config.clone()).unwrap();
+    let mut record = demand(&config, "source", 81);
+    record.capture.profile_name = "theirs".into();
+    lock(&engine.store)
+        .unwrap()
+        .submit_requester(record.request.clone(), provenance(&record))
+        .unwrap();
+    let query = crate::library::TitleQuery::parse("").unwrap();
+    let page = engine.library_titles(&query).unwrap();
+    let rows = page.get("titles").unwrap().as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let profile = rows[0].get("profile").and_then(|name| name.as_str());
+    assert_eq!(profile, Some("theirs"));
+}

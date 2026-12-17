@@ -489,6 +489,7 @@
   .media-state[data-tone="warn"] { --dot: var(--warn); }
   .media-state[data-tone="bad"] { --dot: var(--bad); }
   .media-state[data-tone="accent"] { --dot: var(--accent); }
+  .media-state[data-tone="idle"] { --dot: var(--subtle); }
   .collection-grid.list-mode { grid-template-columns: 1fr; gap: 0; border-top: 1px solid var(--line); }
   .list-mode .media-card { display: grid; grid-template-columns: 2.6rem minmax(0, 1fr) auto; align-items: center; gap: 0 1.4rem; padding: 1rem 0; border-bottom: 1px solid var(--line); }
 
@@ -2156,10 +2157,10 @@
 @layer components {
   /* ----------------------------------------------------------- library -- */
   /* The whole library at a glance: figures that filter when they name a state. */
-  /* The figures on one row, or on two of three where they would not fit; a
+  /* The figures on one row, or on two of four where they would not fit; a
      rule before and above each, the frame clips those on its edges. */
   .library-summary {
-    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); margin-bottom: 1.25rem;
+    display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); margin-bottom: 1.25rem;
     border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); overflow: hidden;
   }
   .library-stat {
@@ -2190,7 +2191,9 @@
   .title-card .name { font-size: 0.9375rem; font-weight: 500; line-height: 1.35; letter-spacing: -0.01em; overflow-wrap: anywhere; }
   .title-card .media-info { flex-direction: column; align-items: stretch; gap: 0.4rem; }
   .title-card .media-info .quality { gap: 0.2rem; }
-  .title-card .media-state[hidden] { display: none; }
+  .title-card :is(.media-info, .media-state)[hidden] { display: none; }
+  /* Asked for, not in the library yet: the poster steps back. */
+  .title-card.is-requested .cover { opacity: 0.6; }
   .title-card .pick {
     position: absolute; top: 0.55rem; left: 0.55rem; z-index: 3; display: grid; place-items: center;
     width: 1.9rem; height: 1.9rem; border-radius: 8px; background: #0009; backdrop-filter: blur(8px);
@@ -2338,7 +2341,7 @@
 }
 @layer responsive {
   @media (max-width: 66rem) {
-    .library-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .library-summary { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   }
   @media (max-width: 75rem) {
     .episode-line { grid-template-columns: auto minmax(0, 1fr) 6.5rem 4.5rem auto; }

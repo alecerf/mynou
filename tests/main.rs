@@ -48,6 +48,7 @@ mod irc_routing;
 mod json_mapping;
 mod library_api;
 mod library_automation;
+mod library_requests;
 mod library_store;
 mod logs_api;
 mod media_formats;

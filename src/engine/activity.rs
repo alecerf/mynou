@@ -43,6 +43,12 @@ pub(crate) struct Cache {
     arrivals: BTreeMap<String, u64>,
 }
 
+impl Cache {
+    pub(crate) fn rows(&self) -> &[Row] {
+        &self.digest.rows
+    }
+}
+
 impl Engine {
     /// `GET /api/activity`.
     pub fn activity(&self, query: &Query) -> Result<Value> {
@@ -283,12 +289,24 @@ impl Engine {
         Ok(names)
     }
 
+    /// The rows of every job as the store was at `sequence` or later.
+    pub(crate) fn job_rows(&self, sequence: u64) -> Result<MutexGuard<'_, Cache>> {
+        self.activity_rows_since(Some(sequence))
+    }
+
     /// The rows of every job, read again when they are old and the store
     /// changed since.
     fn activity_rows(&self) -> Result<MutexGuard<'_, Cache>> {
+        self.activity_rows_since(None)
+    }
+
+    /// The same, however lately they were read when they are older than the
+    /// change `least` names.
+    fn activity_rows_since(&self, least: Option<u64>) -> Result<MutexGuard<'_, Cache>> {
         let mut cache = lock(&self.activity)?;
         let age = cache.read_at.map(|at| at.elapsed());
-        if age.is_some_and(|age| age < FRESH) {
+        let behind = least.is_some_and(|least| cache.sequence < least);
+        if !behind && age.is_some_and(|age| age < FRESH) {
             return Ok(cache);
         }
         let sequence = lock(&self.store)?.sequence()?;

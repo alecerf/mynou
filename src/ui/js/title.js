@@ -1,9 +1,9 @@
-import { label, formatBytes, dateTime, toneOf, mediaLabel, JOB_ICONS, jobTone } from './format.js';
+import { jobLabel, notYetAvailable, availableOn, formatBytes, dateTime, toneOf, mediaLabel, JOB_ICONS, jobTone } from './format.js';
 import { $, h, icon } from './dom.js';
 import { Motion } from './motion.js';
 import { quality, openDetail, act, toast, skeleton, copyButton, catalogEntry } from './components.js';
 import { link } from './link.js';
-import { openReleases, requestSearch, episodeSearch } from './releases.js';
+import { openReleases, requestSearch, episodeSearch, searchable } from './releases.js';
 import { titleQuality } from './quality.js';
 import { keyOf, exclusionButton } from './exclusions.js';
 import { replaceButton, startCheck } from './damaged.js';
@@ -30,6 +30,8 @@ const airDate = (day) => (day ? airDay.format(new Date(`${day}T00:00:00Z`)) : ''
 const dayFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
 const dayOf = (seconds) => (Number(seconds) ? dayFormat.format(Number(seconds) * 1000) : '–');
 const film = () => page.detail?.kind !== 'series';
+/** The job of a film the library lacks: the request it shows, else the newest. */
+const requestOf = (d) => d.history.find((job) => job.id === d.title?.requested?.job_id) ?? d.history[0];
 const nameOf = (detail) => detail?.title?.title ?? detail?.request?.title ?? 'Untitled';
 const tmdbOf = (detail) => detail?.title?.tmdb_id ?? detail?.request?.tmdb_id ?? null;
 
@@ -186,9 +188,9 @@ function paint(first) {
     Motion.arrive?.([...parts.main.children]);
   }
   part('meta', [d.title, d.request], () => paintMeta(d));
-  part('status', [d.state, d.title, d.exclusions.length, d.replacements.length, d.history[0]?.state], () => paintStatus(d));
-  part('actions', [d.state, d.title, d.exclusions, d.versions.map((v) => [v.id, v.damaged]), d.series.map((s) => s.id), d.history[0]?.id, d.history[0]?.state], () => paintActions(d));
-  part('alerts', [d.series.map((s) => s.last_error), d.history[0]?.last_error, d.state], () => paintAlerts(d));
+  part('status', [d.state, d.title, d.exclusions.length, d.replacements.length, requestOf(d)?.state], () => paintStatus(d));
+  part('actions', [d.state, d.title, d.exclusions, d.versions.map((v) => [v.id, v.damaged]), d.series.map((s) => s.id), requestOf(d)?.id, requestOf(d)?.state, requestOf(d)?.download_id], () => paintActions(d));
+  part('alerts', [d.series.map((s) => s.last_error), requestOf(d)?.last_error, d.state], () => paintAlerts(d));
   part('figures', [d.title, d.versions.length], () => paintFigures(d));
   if (film()) part('files', [d.versions, d.replacements, d.damaged], () => paintFiles(d));
   else part('seasons', [d.episodes, d.versions, d.series, d.exclusions, d.damaged, d.title?.seasons], () => paintSeasons(d));
@@ -224,10 +226,16 @@ function paintMeta(d) {
 /** What a page says of a title first: [text, tone, icon]. */
 function statuses(d) {
   const row = d.title;
-  if (!row) {
-    const job = d.history[0];
-    const state = d.state ?? job?.state;
-    return [[label('job', state), state === 'failed' ? 'bad' : jobTone(state), JOB_ICONS[state] ?? 'clock']];
+  if (!row || row.requested) {
+    if (row?.excluded === 'title') return [['Excluded', '', 'block']];
+    let job = requestOf(d) ?? { state: d.state };
+    if (row?.requested?.state === 'waiting') return [['Waiting for disk space', 'warn', 'clock']];
+    // As the library says: a failure that is tried again is still looked for,
+    // and a file that Plex has yet to list is being added.
+    const told = row?.requested?.state;
+    if ((told === 'wanted' && job.state === 'failed') || told === 'importing') job = { ...job, state: told };
+    const out = notYetAvailable(job) ? `: out ${availableOn(job)}` : '';
+    return [[`${jobLabel(job)}${out}`, jobTone(job.state), JOB_ICONS[job.state] ?? 'clock']];
   }
   const list = [d.state === 'tracked' ? ['Followed: nothing downloaded yet', 'accent', 'clock'] : ['In your library', 'ok', 'check']];
   if (row.damaged) list.push([`${plural(row.damaged, 'damaged file')}`, 'bad', 'alert']);
@@ -256,16 +264,16 @@ function paintStatus(d) {
 function paintAlerts(d) {
   const notes = [];
   for (const record of d.series) if (record.last_error) notes.push(record.last_error);
-  const job = d.history[0];
-  if (!d.title && job?.last_error) notes.push(job.last_error);
+  const job = requestOf(d);
+  if ((!d.title || d.title.requested) && job?.last_error) notes.push(job.last_error);
   page.parts.alerts.replaceChildren(...notes.map((note) => h('p', { class: 'alert' }, icon('alert'), h('span', {}, note))));
 }
 
 function paintFigures(d) {
   const row = d.title;
   const strip = page.parts.figures;
-  strip.hidden = !row;
-  if (!row) return;
+  strip.hidden = !row || Boolean(row.requested);
+  if (strip.hidden) return;
   const tiles = d.kind === 'series'
     ? [['Episodes', row.episodes ? `${row.episodes.have} / ${row.episodes.total}` : '–'], ['Missing', row.episodes?.missing ?? 0],
       ['Upcoming', row.episodes?.upcoming ?? 0], ['On disk', formatBytes(row.size_bytes)], ['Profile', row.profile ?? 'Default']]
@@ -330,12 +338,14 @@ function paintActions(d) {
       }
       if (tmdb != null) list.push(button('secondary', 'shield', 'Check for damage', () => startCheck(titleScope(d))));
     } else {
-      const job = d.history[0];
-      if (job && !job.imports?.length && !job.request?.source_path && !job.pack_file) {
+      const job = requestOf(d);
+      const idle = job && ['failed', 'cancelled', 'wanted'].includes(job.state);
+      // A download under way keeps its release until the request is given up.
+      if (job && searchable(job) && (idle || !job.download_id)) {
         list.push(h('button', { type: 'button', class: 'primary', onclick: () => openReleases(mediaLabel(job.request), requestSearch(job.request)) },
           icon('search'), h('span', {}, 'Choose a release')));
       }
-      if (job && ['failed', 'cancelled', 'wanted'].includes(job.state)) {
+      if (idle) {
         list.push(button('secondary', 'retry', job.state === 'wanted' ? 'Search now' : 'Search again', async () => {
           await link.call('POST', `/api/jobs/${encodeURIComponent(job.id)}/retry`, {});
           toast('Search queued');

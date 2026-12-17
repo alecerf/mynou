@@ -70,10 +70,12 @@ export const jobTone = (state) => (state === 'downloading' || state === 'importi
 
 // Release dates are days; they read the same in every time zone.
 const releaseDay = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: 'UTC' });
+/** The day of a release, from its time in seconds. */
+export const releaseDate = (at) => releaseDay.format(timeOf(at));
 /** A wanted film that cannot be found before its release date. */
 export const notYetAvailable = (job) => job.state === 'wanted' && timeOf(job.availability?.at) > Date.now();
 /** The day a wanted film can be found from, in words. */
-export const availableOn = (job) => releaseDay.format(timeOf(job.availability?.at));
+export const availableOn = (job) => releaseDate(job.availability?.at);
 /** A job's state in words; a wanted film not out yet says so. */
 export const jobLabel = (job) => (notYetAvailable(job) ? 'Not yet available' : label('job', job.state));
 /** What a wanted title waits for: its release, or its next search. */
