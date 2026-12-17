@@ -190,7 +190,7 @@ impl Engine {
         });
         let Some(indexer) = indexer else {
             let read = crate::torrent::inspect_metadata(&*self.torrent_network, url, deadline);
-            return read.map_err(if http { Unread::link } else { Unread::never });
+            return read.map_err(if http { Unread::link } else { again });
         };
         // Its turn may come after the indexer's minimum interval.
         let deadline = deadline + Duration::from_millis(indexer.options.min_interval_ms);

@@ -4272,7 +4272,7 @@ fn json_offers_before(
 }
 
 /// A watched release that satisfies the request's identity and profile gates.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct WatchCandidate {
     pub(crate) url: String,
     pub(crate) title: String,

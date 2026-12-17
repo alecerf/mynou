@@ -2004,16 +2004,30 @@ impl Engine {
                             if search.is_some() {
                                 job.search = search;
                             }
-                            let selected = selected?;
-                            (
-                                selected.url,
-                                Some(RecordedRelease {
-                                    source_id: selected.source_id,
-                                    size_bytes: selected.size_bytes,
-                                    title: selected.title,
-                                    profile: selected.profile,
-                                }),
-                            )
+                            let aside = self.release_aside(&config, job, selected.as_ref().ok())?;
+                            match aside {
+                                Some(aside) => (
+                                    aside.url,
+                                    Some(RecordedRelease {
+                                        source_id: aside.source_id,
+                                        size_bytes: aside.size_bytes,
+                                        title: aside.title,
+                                        profile: aside.profile,
+                                    }),
+                                ),
+                                None => {
+                                    let selected = selected?;
+                                    (
+                                        selected.url,
+                                        Some(RecordedRelease {
+                                            source_id: selected.source_id,
+                                            size_bytes: selected.size_bytes,
+                                            title: selected.title,
+                                            profile: selected.profile,
+                                        }),
+                                    )
+                                }
+                            }
                         }
                     };
                     // Fence before mutating even the worker's copy: its error path is saved too.
