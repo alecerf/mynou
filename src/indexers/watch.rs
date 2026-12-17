@@ -12,7 +12,7 @@ use crate::{
     },
     integrations::{self, FeedEntry, WatchCandidate},
     json::Value,
-    pack::FeedPack,
+    pack::{FeedPack, PackInFeed},
     requesters::engine::interest,
     store::{self, Job, RecordedRelease},
 };
@@ -803,19 +803,26 @@ impl Engine {
                 )?
             } else if eligible {
                 let config = self.configuration_for(job)?;
-                match best(
-                    &config,
-                    &job.request,
-                    &job.rejected_releases,
-                    &fresh,
-                    source,
-                ) {
+                // `Some(None)` searches the episode now, for its season pack.
+                let offer = match self.pack_in_feed(&config, source, job, &fresh)? {
+                    PackInFeed::Search => None,
+                    PackInFeed::Offered => Some(None),
+                    PackInFeed::Episode => best(
+                        &config,
+                        &job.request,
+                        &job.rejected_releases,
+                        &fresh,
+                        source,
+                    )
+                    .map(Some),
+                };
+                match offer {
                     Some(candidate) => self.attach_release(
                         source,
                         header.policy_revision,
                         job,
                         &config,
-                        &candidate,
+                        candidate.as_ref(),
                     )?,
                     None => Attach::Changed,
                 }
@@ -874,13 +881,15 @@ impl Engine {
         Ok(())
     }
 
+    /// Gives a waiting request the release a feed offers; without one, the
+    /// request is searched now.
     fn attach_release(
         &self,
         source: &Source,
         policy_revision: u64,
         job: &Job,
         config: &Config,
-        candidate: &WatchCandidate,
+        candidate: Option<&WatchCandidate>,
     ) -> Result<Attach> {
         // Existing media is verified outside storage locks, as the search path does.
         if config.plex.enabled {
@@ -922,6 +931,10 @@ impl Engine {
         next.state = "queued".into();
         next.last_error = None;
         next.next_attempt_at = 0;
+        let Some(candidate) = candidate else {
+            jobs.update_as(next, crate::activity::FEED_PACK)?;
+            return Ok(Attach::Routed);
+        };
         next.acquisition_url = Some(candidate.url.clone());
         next.release = Some(RecordedRelease {
             source_id: candidate.source_id.clone(),

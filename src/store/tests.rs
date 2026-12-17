@@ -3635,3 +3635,117 @@ fn a_job_keeps_its_origin_and_a_folded_story() {
     assert_eq!(steps, ["requested", "grabbed"]);
     assert_eq!(story[1].via.as_deref(), Some("manual"));
 }
+
+#[test]
+fn a_waiting_episode_takes_its_file_of_a_pack_and_can_give_it_back() {
+    let directory = Directory::new();
+    let mut store = Store::open(&directory.0).unwrap();
+    let episode = |number| {
+        let mut request = pack_episode(number, 1).request;
+        request.tmdb_id = Some(42);
+        request.source_url = None;
+        request
+    };
+    let url = "http://127.0.0.1/season.torrent";
+    let origin = crate::pack::PackOrigin {
+        series_id: "a".repeat(32),
+        series_revision: 1,
+        season: 1,
+        scope_id: "b".repeat(64),
+        candidate_id: "c".repeat(64),
+        torrent_id: "d".repeat(40),
+        release: RecordedRelease {
+            source_id: None,
+            size_bytes: Some(10),
+            title: "Show.S01.1080p".into(),
+            profile: "any".into(),
+        },
+    };
+    let pack = |number: u64| PackFile {
+        url: url.into(),
+        file: format!("Show/S01E{number:02}.mkv"),
+        origin: Some(origin.clone()),
+        release: Some(origin.release.clone()),
+    };
+    let first = store.submit(episode(1)).unwrap();
+    let held = store.claim(now(), 60).unwrap().unwrap();
+    assert_eq!(held.id, first.id);
+    let second = store.submit(episode(2)).unwrap();
+    // Only the worker that holds a request gives it a file.
+    assert!(
+        store
+            .take_pack_file(&first.id, None, pack(1))
+            .unwrap()
+            .is_none()
+    );
+    let stranger = "0".repeat(32);
+    let wrong = store.take_pack_file(&first.id, Some(&stranger), pack(1));
+    assert!(wrong.unwrap().is_none());
+    let wrong = store.take_pack_file(&second.id, Some(&stranger), pack(2));
+    assert!(wrong.unwrap().is_none());
+    // Nor a pack of another season.
+    let mut other = pack(2);
+    other.origin.as_mut().unwrap().season = 2;
+    assert!(
+        store
+            .take_pack_file(&second.id, None, other)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.get(&second.id).unwrap().unwrap(), second);
+
+    let lease = held.lease_id.as_deref();
+    let taken = store
+        .take_pack_file(&first.id, lease, pack(1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (taken.state.as_str(), &taken.lease_id),
+        ("processing", &held.lease_id)
+    );
+    let mut wanted = second.clone();
+    wanted.state = "wanted".into();
+    wanted.next_attempt_at = now() + 3_600;
+    store.update(wanted).unwrap();
+    let queued = store
+        .take_pack_file(&second.id, None, pack(2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (queued.state.as_str(), queued.next_attempt_at),
+        ("queued", 0)
+    );
+    for (before, job) in [(&first, &taken), (&second, &queued)] {
+        assert_eq!((&job.request, &job.key), (&before.request, &before.key));
+        assert_eq!(job.acquisition_url.as_deref(), Some(url));
+        assert_eq!(job.pack_origin.as_ref(), Some(&origin));
+        assert_eq!(Job::from_json(&job.to_json()).unwrap(), *job);
+    }
+    // Neither waits any more.
+    assert!(
+        store
+            .take_pack_file(&second.id, None, pack(2))
+            .unwrap()
+            .is_none()
+    );
+
+    // The index knows both mappings, also after a restart: no file of the
+    // pack can serve two episodes.
+    let mut failed = taken;
+    failed.state = "failed".into();
+    failed.last_error = Some("fixture".into());
+    store.update(failed).unwrap();
+    drop(store);
+    let mut store = Store::open(&directory.0).unwrap();
+    let error = store.remap_pack(&first.id, pack(2).file).unwrap_err();
+    assert!(error.contains("already belongs"), "{error}");
+    // A retry gives the file back, and the request is a plain one again.
+    let retried = store.retry(&second.id);
+    assert!(retried.is_err(), "a queued request is not retried");
+    store.cancel(&second.id).unwrap();
+    let retried = store.retry(&second.id).unwrap();
+    assert!(retried.pack_file.is_none() && retried.pack_origin.is_none());
+    assert!(retried.release.is_none() && retried.acquisition_url.is_none());
+    let remapped = store.remap_pack(&first.id, pack(2).file).unwrap();
+    assert_eq!(remapped.pack_file.as_deref(), Some("Show/S01E02.mkv"));
+}

@@ -3,18 +3,20 @@ use crate::{
     Result, date,
     engine::{Engine, lock, public_job},
     json::Value,
+    store::{PackFile, RecordedRelease},
 };
 use std::{collections::BTreeSet, path::Path};
 mod automatic;
 #[cfg(test)]
 mod automatic_tunnel_tests;
+mod first;
 mod shared;
 #[cfg(test)]
 pub(crate) mod tunnel_tests;
 mod upgrade;
-pub(crate) use automatic::NO_PACK;
 pub(crate) use automatic::season_title_matches;
 pub use automatic::{AutoPackRequest, PackOrigin};
+pub(crate) use first::{BUSY_SECS, PackFirst, PackInFeed, SeasonPacks};
 pub use shared::{SharedFile, SharedFileRequest};
 pub(crate) use upgrade::{Damaged, FeedPack, Inspected};
 
@@ -238,7 +240,23 @@ impl Engine {
         let mut jobs = Vec::with_capacity(requests.len());
         for (request, path) in requests {
             let job = if let Some(job) = by_media.get(&request.media_key()) {
-                job.clone()
+                // A request that still waits for a release takes the pack.
+                let taken = store.take_pack_file(
+                    &job.id,
+                    None,
+                    PackFile {
+                        url: pack.source_url.clone(),
+                        file: path,
+                        origin: origin.cloned(),
+                        release: origin.map(|origin| RecordedRelease {
+                            // The size of the pack says nothing of the episode.
+                            size_bytes: None,
+                            ..origin.release.clone()
+                        }),
+                    },
+                )?;
+                submitted += u32::from(taken.is_some());
+                taken.unwrap_or_else(|| job.clone())
             } else {
                 let job = if let Some(origin) = origin {
                     store.submit_auto_pack(request, path, origin.clone())?

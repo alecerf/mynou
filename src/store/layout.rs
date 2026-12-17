@@ -358,14 +358,20 @@ pub(super) fn pack_lookups<'a>(
     lookups
 }
 
+/// The link of the pack a job maps a file of: its own source, or the release
+/// a request that waited for one took.
+pub(super) fn pack_source(job: &Job) -> Option<&str> {
+    job.request
+        .source_url
+        .as_deref()
+        .or(job.acquisition_url.as_deref())
+}
+
 fn pack_mappings(job: &Job) -> Vec<(&'static str, &str)> {
     if job.pack_file.is_none() {
         return Vec::new();
     }
-    pack_lookups(
-        job.request.source_url.as_deref(),
-        job.download_id.as_deref(),
-    )
+    pack_lookups(pack_source(job), job.download_id.as_deref())
 }
 
 /// Ready versions of a media identity in creation order.
@@ -687,7 +693,7 @@ pub(super) fn owned(job: &Job, root: &Root) -> Result<BTreeMap<Key, Entry>> {
         for transfer in pack_transfers(job) {
             inline(packref_key(path, "t", transfer, &id), &[]);
         }
-        if let Some(url) = &job.request.source_url {
+        if let Some(url) = pack_source(job) {
             inline(packref_key(path, "u", url, &id), &[]);
         }
     }

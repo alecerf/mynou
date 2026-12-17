@@ -162,9 +162,28 @@ pub fn refuse_release(refused: &mut Vec<String>, title: &str) {
 /// again.
 pub(crate) fn searches_again(job: &Job) -> bool {
     let mut fresh = job.clone();
-    fresh.release = None;
-    fresh.acquisition_url = None;
+    forget_release(&mut fresh);
     job.release.is_some() && crate::wanted::searchable(&fresh)
+}
+
+/// Takes back the release of a request Mynou searches for, with the file of
+/// the season pack it came from, if any: the next search starts afresh.
+fn forget_release(job: &mut Job) {
+    job.release = None;
+    job.acquisition_url = None;
+    if job.request.source_url.is_none() {
+        job.pack_file = None;
+        job.pack_origin = None;
+    }
+}
+
+/// An episode's file of a season pack: the link of the pack, the file, and
+/// for a pack Mynou found, what it read of it and the episode's release.
+pub(crate) struct PackFile {
+    pub url: String,
+    pub file: String,
+    pub origin: Option<crate::pack::PackOrigin>,
+    pub release: Option<RecordedRelease>,
 }
 
 /// Bounds the retirements one request can owe at the same time.
@@ -812,8 +831,9 @@ impl Job {
         }
         if let Some(path) = &job.pack_file {
             crate::pack::validate_file_path(path)?;
+            // The pack is the request's own source, or the release it took.
             if job.request.kind != "episode"
-                || job.request.source_url.is_none()
+                || (job.request.source_url.is_none() && job.acquisition_url.is_none())
                 || job.request.source_path.is_some()
             {
                 return Err("Pack mapping requires an episode torrent request".into());
@@ -2831,7 +2851,7 @@ impl Store {
             if job.upgrade_parent.is_some()
                 || job.shared_upgrade.is_some()
                 || job.shared_file.is_some()
-                || job.pack_file.is_some()
+                || (job.pack_file.is_some() && job.request.source_url.is_some())
                 || job.irc_origin.is_some()
             {
                 return Err("This request is bound to another source; Mynou cannot replace it".into());
@@ -2858,6 +2878,7 @@ impl Store {
             job.last_error = None;
             job.attempts = 0;
             job.next_attempt_at = 0;
+            forget_release(&mut job);
             job.acquisition_url = Some(url);
             job.release = Some(release);
             job.files.clear();
@@ -2916,6 +2937,52 @@ impl Store {
             return Err("Automatic pack provenance requires its mapped catalog season".into());
         }
         self.submit_with_mapping(request, Some(path), Some(origin), None, None)
+    }
+
+    /// Gives an episode request that still waits for a release its file of a
+    /// season pack. The request stays the same: who asked for it, where it
+    /// goes and the releases it refused. The worker that holds it names its
+    /// `lease`; without one the request is queued. `None` when it no longer
+    /// waits, or when another worker holds it.
+    pub(crate) fn take_pack_file(
+        &mut self,
+        id: &str,
+        lease: Option<&str>,
+        pack: PackFile,
+    ) -> Result<Option<Job>> {
+        crate::pack::validate_file_path(&pack.file)?;
+        if let Some(origin) = &pack.origin {
+            origin.validate()?;
+        }
+        self.mutate(|db| {
+            let at = now();
+            let Some(mut job) = db.get(id)?.filter(crate::wanted::awaits_release) else {
+                return Ok(None);
+            };
+            let holder = job.lease_id.as_deref().filter(|_| job.lease_until > at);
+            if holder != lease
+                || pack
+                    .origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.season != job.request.season)
+            {
+                return Ok(None);
+            }
+            if lease.is_none() {
+                job.state = "queued".into();
+                job.lease_id = None;
+                job.lease_until = 0;
+                job.next_attempt_at = 0;
+            }
+            job.last_error = None;
+            job.acquisition_url = Some(pack.url);
+            job.pack_file = Some(pack.file);
+            job.pack_origin = pack.origin;
+            job.release = pack.release;
+            job.updated_at = at;
+            db.commit_jobs(vec![job.clone()], crate::activity::PACK_RELEASE)?;
+            Ok(Some(job))
+        })
     }
 
     fn submit_with_mapping(
@@ -3422,8 +3489,7 @@ impl Store {
                     }
                     job.retiring_transfers.push(previous);
                 }
-                job.release = None;
-                job.acquisition_url = None;
+                forget_release(&mut job);
                 job.files.clear();
                 job.progress = 0.0;
             }
@@ -3454,8 +3520,7 @@ impl Store {
                 );
             }
             job.state = "queued".to_owned();
-            job.release = None;
-            job.acquisition_url = None;
+            forget_release(&mut job);
             job.progress = 0.0;
             job.updated_at = now();
             db.commit_jobs(vec![job.clone()], "release refused; searching for another")?;

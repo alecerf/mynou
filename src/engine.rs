@@ -25,7 +25,9 @@ use crate::{
     config::Config,
     integrations::{self, SweepCursor},
     json::Value,
-    media, organizer, stopping, storage,
+    media, organizer,
+    pack::PackFirst,
+    stopping, storage,
     store::{self, Job, RecordedRelease, Request, Store},
     torrent::{Client, FilePriority, SelectionUpdate, TransferPolicy},
 };
@@ -133,6 +135,8 @@ pub struct Engine {
     pub(crate) upgrade_lock: Mutex<()>,
     /// Leaf lock: the season packs feeds and monitoring read lately.
     pub(crate) packs_read: Mutex<crate::pack::Inspected>,
+    /// Leaf lock: what the last pack search of each season found.
+    pub(crate) season_packs: Mutex<crate::pack::SeasonPacks>,
     /// Leaf lock: per-title profile bindings, read while other locks are held.
     pub(crate) title_profiles: Mutex<crate::profiles::TitleProfiles>,
     /// Leaf lock: the titles Mynou never acquires, read while other locks are held.
@@ -549,6 +553,7 @@ impl Engine {
             cross_seed_lock: Mutex::new(()),
             upgrade_lock: Mutex::new(()),
             packs_read: Mutex::new(crate::pack::Inspected::default()),
+            season_packs: Mutex::new(crate::pack::SeasonPacks::default()),
             title_profiles: Mutex::new(title_profiles),
             exclusions: Mutex::new(exclusions),
             exclusion_sweep: Mutex::new(()),
@@ -810,6 +815,7 @@ impl Engine {
             return Err(crate::exclusions::refusal(&exclusion));
         }
         self.requester_retry_allowed(id)?;
+        self.forget_season_pack(&job)?;
         let mut store = lock(&self.store)?;
         store.get(id)?.ok_or("Unknown job")?;
         let job = store.retry(id)?;
@@ -1959,6 +1965,13 @@ impl Engine {
                 job.files.push(path.clone());
             } else {
                 let client = self.downloads.get().ok_or("Downloads are disabled")?;
+                // An episode takes its file of a season pack, when one fits,
+                // before a release of its own is searched.
+                if let PackFirst::Busy = self.pack_first(&config, job)? {
+                    job.state = "queued".into();
+                    job.next_attempt_at = store::now().saturating_add(crate::pack::BUSY_SECS);
+                    return Ok(());
+                }
                 if job.acquisition_url.is_none() {
                     // A film is not searched before it can be found.
                     if job.request.source_url.is_none() && self.film_waits(&config, job) {

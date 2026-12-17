@@ -561,10 +561,7 @@ impl Db<'_> {
     /// this job's source URL or download, shared or not.
     pub(super) fn pack_mapping_conflict(&mut self, job: &Job, path: &str) -> Result<bool> {
         let tmdb = job.request.tmdb_id;
-        for (class, value) in pack_lookups(
-            job.request.source_url.as_deref(),
-            job.download_id.as_deref(),
-        ) {
+        for (class, value) in pack_lookups(pack_source(job), job.download_id.as_deref()) {
             for shared in [false, true] {
                 let prefix = pack_mapping_scope(path, class, value, shared, tmdb);
                 if self.other_derived(&prefix, PACK_MAPPING_ID_AT, Some(&job.id))? {

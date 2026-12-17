@@ -229,9 +229,10 @@ pub(super) fn season_size(record: &Record, season: u32) -> u32 {
         .count() as u32
 }
 
-/// The aired, missing episodes a season pack should bring. Excluded
-/// episodes are left out: a pack serves only the others, and the scope
-/// changes, discarding earlier previews, when an exclusion changes.
+/// The aired, missing episodes a season pack should bring, those already
+/// requested that still wait for a release included. Excluded episodes are
+/// left out: a pack serves only the others, and the scope changes, discarding
+/// earlier previews, when an exclusion changes.
 pub(super) fn capture_scope(
     record: &Record,
     store: &mut Store,
@@ -275,7 +276,11 @@ pub(super) fn capture_scope(
     let mut missing = Vec::with_capacity(episodes.len());
     for episode in episodes {
         let request = record.episode_request(&episode);
-        if excluded.covering(&request).is_none() && !store.media_exists(&request.media_key())? {
+        if excluded.covering(&request).is_none()
+            && store
+                .current_media_job(&request.media_key())?
+                .is_none_or(|job| crate::wanted::awaits_release(&job))
+        {
             missing.push(episode);
         }
     }
@@ -502,8 +507,7 @@ pub(super) fn map_files(
 }
 
 /// The search found no pack holding every requested episode in time.
-pub(crate) const NO_PACK: &str =
-    "No pack resolves every requested episode within the metadata limits";
+const NO_PACK: &str = "No pack resolves every requested episode within the metadata limits";
 
 impl Engine {
     /// Maps a season pack added by hand onto the missing aired episodes of the
