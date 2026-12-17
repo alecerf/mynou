@@ -26,6 +26,7 @@ use crate::{
     engine::{Engine, lock},
     integrations::{self, FeedEntry, SelectedRelease, WatchCandidate},
     json,
+    selection::Assessment,
     series::Record,
     store::{self, Job, PackFile, RecordedRelease},
 };
@@ -143,6 +144,15 @@ struct Search {
     found: Found,
 }
 
+/// A pack a feed offered for a season, and how the profile judged it.
+#[derive(Clone)]
+struct Offered {
+    at: u64,
+    key: Key,
+    offer: Offer,
+    assessment: Assessment,
+}
+
 /// A release a feed offered for an episode whose packs come first.
 struct Aside {
     at: u64,
@@ -156,7 +166,7 @@ struct Aside {
 pub(crate) struct SeasonPacks {
     searches: BTreeMap<Key, Search>,
     /// The packs feeds offered, oldest first.
-    packs: Vec<(u64, Key, Offer)>,
+    packs: Vec<Offered>,
     /// The best release feeds offered for each request, by its ID.
     releases: BTreeMap<String, Aside>,
 }
@@ -213,35 +223,37 @@ impl SeasonPacks {
         self.searches.insert(key, search)
     }
 
-    /// Sets aside the packs a feed offers for a season.
-    fn offer_packs(&mut self, key: &Key, now: u64, offers: Vec<Offer>) {
-        for offer in offers {
-            self.packs
-                .retain(|(at, _, known)| now.abs_diff(*at) < OFFER_SECS && known.url != offer.url);
-            if self.packs.len() >= MAX_SEASONS {
-                self.packs.remove(0);
-            }
-            self.packs.push((now, *key, offer));
+    /// Sets a pack a feed offers aside for its season.
+    fn offer_pack(&mut self, pack: Offered) {
+        self.packs.retain(|known| {
+            pack.at.abs_diff(known.at) < OFFER_SECS
+                && (known.key != pack.key || known.offer.url != pack.offer.url)
+        });
+        if self.packs.len() >= MAX_SEASONS {
+            self.packs.remove(0);
         }
+        self.packs.push(pack);
     }
 
     /// The packs feeds offered for a season, the latest first.
-    fn offered(&self, key: &Key, now: u64) -> Vec<Offer> {
+    fn offered(&self, key: &Key, now: u64) -> Vec<Offered> {
         let packs = self.packs.iter().rev();
         packs
-            .filter(|(at, known, _)| known == key && now.abs_diff(*at) < OFFER_SECS)
+            .filter(|known| known.key == *key && now.abs_diff(known.at) < OFFER_SECS)
             .take(MAX_INSPECTIONS)
-            .map(|(_, _, offer)| offer.clone())
+            .cloned()
             .collect()
     }
 
-    /// Sets aside the best release feeds offer for the request `id`.
-    fn offer_release(&mut self, id: &str, aside: Aside) {
+    /// Sets aside the best release feeds offer for the request `id`, among
+    /// those it may still take: `usable` tells.
+    fn offer_release(&mut self, id: &str, aside: Aside, usable: impl Fn(&WatchCandidate) -> bool) {
         let now = aside.at;
         self.releases
             .retain(|_, known| now.abs_diff(known.at) < OFFER_SECS);
         if let Some(known) = self.releases.get(id)
             && known.key == aside.key
+            && usable(&known.release)
             && !aside.release.beats(&known.release)
         {
             return;
@@ -412,6 +424,12 @@ fn acquires(config: &Config, source_id: Option<&str>) -> bool {
     config.sources.iter().any(|source| {
         source.options.acquires() && source_id == Some(&*crate::indexers::feed::source_id(source))
     })
+}
+
+/// Whether `job` may still take a release a feed offered earlier.
+fn usable(config: &Config, job: &Job, release: &WatchCandidate) -> bool {
+    acquires(config, release.source_id.as_deref())
+        && !integrations::refused(&job.rejected_releases, &release.title)
 }
 
 /// The series of an episode request, with its season.
@@ -704,15 +722,30 @@ impl Engine {
             Err(_) if !aside.is_empty() && !self.network_waiting() => (Vec::new(), false),
             Err(error) => return Err(error),
         };
-        let mut offers: Vec<Offer> = offers.into_iter().map(Offer::from).collect();
-        // What a feed offered and the search does not list yet.
-        for offer in aside {
+        let mut offers: Vec<_> = offers
+            .into_iter()
+            .map(|found| (found.assessment.clone(), Offer::from(found)))
+            .collect();
+        // What feeds offered and the search does not list yet: before the
+        // packs it improves on, and among those that are read. The latest
+        // goes in last, ahead of the others.
+        let profile = config.selection.profile("episode")?.1;
+        for Offered {
+            offer, assessment, ..
+        } in aside.into_iter().rev()
+        {
             if acquires(config, offer.source_id.as_deref())
-                && offers.iter().all(|known| known.url != offer.url)
+                && offers.iter().all(|(_, known)| known.url != offer.url)
             {
-                offers.push(offer);
+                let better = offers.iter().position(|(known, pack)| {
+                    profile.is_upgrade(&assessment, known, &offer.title, &pack.title)
+                });
+                let last = offers.len().min(MAX_INSPECTIONS - 1);
+                let at = better.map_or(last, |better| better.min(last));
+                offers.insert(at, (assessment, offer));
             }
         }
+        let mut offers: Vec<Offer> = offers.into_iter().map(|(_, offer)| offer).collect();
         offers.retain(|offer| {
             wanted
                 .values()
@@ -893,7 +926,8 @@ impl Engine {
     ) -> Result<()> {
         let at = store::now();
         let key = key(config, &job.request)?;
-        lock(&self.season_packs)?.offer_release(&job.id, Aside { at, key, release });
+        let aside = Aside { at, key, release };
+        lock(&self.season_packs)?.offer_release(&job.id, aside, |known| usable(config, job, known));
         Ok(())
     }
 
@@ -912,8 +946,7 @@ impl Engine {
         let aside = lock(&self.season_packs)?.aside(&job.id, &key, store::now());
         let profile = config.selection.profile("episode")?.1;
         Ok(aside.filter(|aside| {
-            acquires(config, aside.source_id.as_deref())
-                && !integrations::refused(&job.rejected_releases, &aside.title)
+            usable(config, job, aside)
                 && found.is_none_or(|found| {
                     let (new, old) = (&aside.assessment, &found.assessment);
                     profile.is_upgrade(new, old, &aside.title, &found.title)
@@ -956,7 +989,6 @@ impl Engine {
             .filter_map(|entry| {
                 integrations::assess_feed_pack(config, &request, entry, source, episodes)
             })
-            .map(Offer::from)
             .collect();
         let now = store::now();
         let key = key(config, &job.request)?;
@@ -964,7 +996,14 @@ impl Engine {
         let offered = !offers.is_empty();
         if offered {
             // The last search of the season did not know this pack.
-            packs.offer_packs(&key, now, offers);
+            for pack in offers {
+                packs.offer_pack(Offered {
+                    at: now,
+                    key,
+                    assessment: pack.assessment.clone(),
+                    offer: pack.into(),
+                });
+            }
             packs.forget(&key, now, 0);
         }
         // Its own search is about to come, and tries packs first.
@@ -1139,18 +1178,26 @@ mod tests {
     #[test]
     fn the_packs_feeds_offer_are_set_aside_for_their_season_and_bounded() {
         let mut packs = SeasonPacks::default();
-        let offer = |title: &str| pack(title, &[1]).offer.clone();
+        let offer = |key: Key, at, title: &str| Offered {
+            at,
+            key,
+            offer: pack(title, &[1]).offer.clone(),
+            assessment: crate::selection::Profile::default().assess(title, title),
+        };
         let titles = |packs: &SeasonPacks, key: &Key, now| -> Vec<String> {
             let offers = packs.offered(key, now).into_iter();
-            offers.map(|offer| offer.title).collect()
+            offers.map(|known| known.offer.title).collect()
         };
-        packs.offer_packs(&SEASON, 100, vec![offer("A"), offer("B")]);
-        packs.offer_packs(&SEASON, 200, vec![offer("A")]);
-        packs.offer_packs(&[2; 32], 200, vec![offer("C")]);
+        for (at, title) in [(100, "A"), (100, "B"), (200, "A")] {
+            packs.offer_pack(offer(SEASON, at, title));
+        }
+        // The same pack for another profile leaves this one as it is.
+        packs.offer_pack(offer([2; 32], 200, "A"));
+        assert_eq!(titles(&packs, &[2; 32], 200), ["A"]);
         assert_eq!(titles(&packs, &SEASON, 200), ["A", "B"]);
         assert_eq!(titles(&packs, &SEASON, 100 + OFFER_SECS), ["A"]);
         for n in 0..MAX_SEASONS {
-            packs.offer_packs(&[3; 32], 300, vec![offer(&n.to_string())]);
+            packs.offer_pack(offer([3; 32], 300, &n.to_string()));
         }
         assert_eq!(packs.packs.len(), MAX_SEASONS);
         assert_eq!(titles(&packs, &[3; 32], 300).len(), MAX_INSPECTIONS);
