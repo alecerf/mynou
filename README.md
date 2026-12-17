@@ -775,8 +775,8 @@ retry asks them again after 10 minutes.
 
 A pack that shows up in a feed sends the wanted episodes of its season back to
 search at once. So does a release of a single wanted episode of a series Mynou
-keeps, when no pack was looked for lately. What the feed offered is taken even
-if the indexer's search does not list it yet.
+keeps, when no pack was looked for lately. What the feed offered is kept for
+that search, which may not list it yet.
 
 A release you choose by hand for an episode is always taken as it is. A request
 an IRC rule serves waits for its announces, and one with its own episode

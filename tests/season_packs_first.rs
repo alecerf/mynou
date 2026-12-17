@@ -1223,3 +1223,71 @@ fn a_pack_that_cannot_be_read_yet_is_tried_again_and_delays_the_season_once() {
     assert!(engine.tick().unwrap());
     assert_eq!(taken(&job(&engine, &id)).0, Some(PACK));
 }
+
+#[test]
+fn a_release_refused_since_does_not_hide_what_a_feed_offers_next() {
+    let stage = Stage::open(2, 0);
+    let lists = Lists::default();
+    let mut cfg = lists.watched(&stage);
+    cfg.wanted.interval_secs = 2;
+    let engine = Engine::open(cfg).unwrap();
+    engine.feeds_poll(None, true).unwrap();
+    let series = engine.track_series(&request(), false, false).unwrap();
+    assert!(!id(&series).is_empty());
+    let first = jobs(&engine)[0].id.clone();
+    let dead = format!("{}/metadata-dead", stage.provider.url);
+    let next = "Fixture.Series.S01E01.720p.WEB-DL";
+    let lone = stage.pack("lone", &[1]);
+    *lists.feed.lock().unwrap() = vec![release(&own(1), &dead, 900)];
+    engine.feeds_poll(None, true).unwrap();
+    while job(&engine, &first).rejected_releases.is_empty() {
+        due(&engine, &first);
+        assert!(engine.tick().unwrap());
+    }
+    assert_eq!(job(&engine, &first).rejected_releases, [own(1)]);
+    due(&engine, &first);
+    *lists.feed.lock().unwrap() = vec![release(next, &lone, 5)];
+    engine.feeds_poll(None, true).unwrap();
+    assert_eq!(taken(&job(&engine, &first)).0, None);
+    thread::sleep(Duration::from_millis(1_100));
+    while job(&engine, &first).state == "queued" {
+        due(&engine, &first);
+        assert!(engine.tick().unwrap());
+    }
+    assert_eq!(taken(&job(&engine, &first)).0, Some(next));
+}
+
+#[test]
+fn a_pack_a_feed_offers_takes_its_place_among_those_the_search_lists() {
+    let pack = |stage: &Stage, title: &str, episodes: &[u32]| {
+        let link = stage.pack(&title.replace('.', "-"), episodes);
+        release(title, &link, 5)
+    };
+    let low = "Fixture.Series.S01.720p.WEB-DL";
+    // It is better than the one listed; then it comes after eight others, none
+    // of which holds the second episode.
+    for listed in [1, 8] {
+        let stage = Stage::open(2, 0);
+        let lists = Lists::default();
+        let engine = Engine::open(lists.watched(&stage)).unwrap();
+        engine.feeds_poll(None, true).unwrap();
+        engine.track_series(&request(), false, false).unwrap();
+        run_queued(&engine);
+        *lists.search.lock().unwrap() = match listed {
+            1 => vec![pack(&stage, low, &[1, 2])],
+            _ => (0..listed)
+                .map(|n| {
+                    pack(
+                        &stage,
+                        &format!("Fixture.Series.S01.V{n}.1080p.WEB-DL"),
+                        &[1],
+                    )
+                })
+                .collect(),
+        };
+        *lists.feed.lock().unwrap() = vec![pack(&stage, PACK, &[1, 2])];
+        engine.feeds_poll(None, true).unwrap();
+        run_queued(&engine);
+        assert_eq!(taken(&jobs(&engine)[1]).0, Some(PACK), "{listed}");
+    }
+}
