@@ -137,6 +137,9 @@ fn older_jobs_get_an_origin_from_their_provenance() {
     assert_eq!(origin_of(&upgrade), (Origin::new("replacement"), false));
     let mut packed = job("episode", 4);
     packed.pack_file = Some("Season 01/Synthetic.S01E04.mkv".into());
+    // A request that took its file of a pack was there before it.
+    assert_eq!(origin_of(&packed), (Origin::new("series"), true));
+    packed.request.source_url = Some("http://127.0.0.1/season.torrent".into());
     assert_eq!(origin_of(&packed), (Origin::new("pack"), false));
     let mut adopted = job("movie", 5);
     adopted.request.source_path = Some("/library/movies/Synthetic.mkv".into());

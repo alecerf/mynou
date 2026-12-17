@@ -754,25 +754,35 @@ Through the API:
 With **Settings → Automation → Prefer season packs** on (`series_packs`),
 each time it searches for an episode of a season that has finished airing,
 whoever asked for it: you, a watchlist, a followed series or a retry. While a
-season airs, its episodes come one by one.
+season airs, its episodes come one by one. The catalog says which it is, so
+the request needs its TMDB identity.
 
 The pack must pass the quality profile the episode is searched with. Mynou
-reads its file list first, up to 8 packs per search, and takes the first one
-that holds every episode of the season still waiting under that profile, else
-the one that holds the most of them. Each of these requests then downloads
-only its own file and goes where it was going; episodes you already have stay
-as they are. Without a fitting pack, and for an episode the pack lacks, the
-episode is searched on its own. If the pack's link is refused, its episodes are
-free again and look for another release.
+reads the file lists of up to 8 packs per search, and takes the first one that
+holds every episode of the season still waiting under that profile, else the
+one that holds the most of them. Each of these requests then downloads only
+its own file and goes where it was going; an episode you already have, in Mynou
+or in Plex, stays as it is. Without a fitting pack, and for an episode the
+packs lack, the episode is searched on its own. If the pack's link is refused,
+its episodes are free again and look for another release.
 
-What a pack search found serves the whole season for half the time set in
-**Search each title every**, so indexers are not asked again for each episode;
-a retry asks them again after 10 minutes. A pack that shows up in a feed sends
-the wanted episodes of its season back to search at once. A release you choose
-by hand is always taken as it is, and a request an IRC rule serves waits for
-its announces. **Search a season pack**, on a season of a series page, looks
-for one at any time, also with the setting off, for the episodes that are
-missing or still wanted.
+"No fitting pack" counts only when every indexer and every `.torrent` link
+answered. Otherwise the season waits a minute and is searched once more; then
+its episodes no longer wait. What a search found serves the whole season for
+half the time set in **Search each title every**, so indexers are not asked
+again for each episode; a retry asks them again after 10 minutes.
+
+A pack that shows up in a feed sends the wanted episodes of its season back to
+search at once. So does a release of a single wanted episode of a followed
+series, when no pack was looked for lately. A release you choose by hand is
+always taken as it is. A request an IRC rule serves waits for its announces,
+and one with its own episode numbering never takes a file of a pack, whose
+names follow the catalog's.
+
+**Search a season pack**, on a season of a series page, looks for one at any
+time, also with the setting off, for the episodes that are missing or still
+wanted. The pack must hold the missing ones; a wanted one it lacks goes on
+searching.
 </details>
 
 <details>

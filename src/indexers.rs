@@ -585,11 +585,60 @@ pub(crate) fn fetch_link(
         .map_err(|error| (error, outcome.refused))
 }
 
+/// [`fetch`], which waits for its turn: while another request holds the
+/// source or its minimum interval runs, for that interval and
+/// [`REQUEST_LINK_TIMEOUT`] more, or until `stopped`. It leaves at least
+/// [`REQUEST_LINK_TIMEOUT`] of `deadline` to what follows.
+pub(crate) fn fetch_in_turn(
+    source: &Source,
+    url: &str,
+    accept: &str,
+    deadline: Instant,
+    stopped: &AtomicBool,
+) -> Result<Response> {
+    let patience = deadline
+        .checked_sub(REQUEST_LINK_TIMEOUT)
+        .map_or_else(Instant::now, |end| end.min(turn_patience(source)));
+    in_turn(stopped, patience, &mut Outcome::default(), |outcome| {
+        fetch_scoped(source, url, accept, deadline, Scope::Source, outcome)
+    })
+}
+
 /// How long the download of a request's `.torrent` link may take once its
 /// source takes it: as long as the torrent client gave such a link.
 const REQUEST_LINK_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a request waiting for a busy source waits before it asks again.
 const TURN_STEP: Duration = Duration::from_millis(25);
+/// How long a request sleeps at a time while a minimum interval runs.
+const PACE_STEP: Duration = Duration::from_millis(250);
+
+/// How long a request waits for its turn at `source` by default.
+fn turn_patience(source: &Source) -> Instant {
+    Instant::now() + Duration::from_millis(source.options.min_interval_ms) + REQUEST_LINK_TIMEOUT
+}
+
+/// Sends a request again until the source takes it, up to `patience` or
+/// until `stopped`. A 429 cooldown is never waited out.
+fn in_turn(
+    stopped: &AtomicBool,
+    patience: Instant,
+    outcome: &mut Outcome,
+    send: impl Fn(&mut Outcome) -> Result<Response>,
+) -> Result<Response> {
+    loop {
+        *outcome = Outcome::default();
+        let error = match send(outcome) {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        match outcome.turn_in {
+            Some(wait) if !stopped.load(Ordering::Acquire) && Instant::now() + wait < patience => {
+                std::thread::sleep(wait.min(PACE_STEP));
+            }
+            _ => return Err(error),
+        }
+    }
+}
 
 /// Downloads the `.torrent` link of a request's release from the source that
 /// published it, as [`fetch_link`] does: on the source's network, with its
@@ -597,42 +646,32 @@ const TURN_STEP: Duration = Duration::from_millis(25);
 /// holds the source or its minimum interval runs, it waits for its turn, up
 /// to that interval and [`REQUEST_LINK_TIMEOUT`] more, or until `stopped`;
 /// never through a 429 cooldown. The download then has
-/// [`REQUEST_LINK_TIMEOUT`] at most. An answer that refused it with a status
-/// other than 429 makes a [`crate::torrent::METADATA_REJECTED`] error.
+/// [`REQUEST_LINK_TIMEOUT`] at most. All of it ends by `deadline`, if any.
+/// An answer that refused it with a status other than 429 makes a
+/// [`crate::torrent::METADATA_REJECTED`] error.
 pub(crate) fn request_metainfo(
     source: &Source,
     url: &str,
+    deadline: Option<Instant>,
     stopped: &AtomicBool,
 ) -> Result<Vec<u8>> {
-    let interval = Duration::from_millis(source.options.min_interval_ms);
-    let patience = Instant::now() + interval + REQUEST_LINK_TIMEOUT;
-    loop {
-        let mut outcome = Outcome::default();
-        let deadline = Instant::now() + REQUEST_LINK_TIMEOUT;
-        let error = match fetch_scoped(
-            source,
-            url,
-            ACCEPT_METAINFO,
-            deadline,
-            Scope::Link,
-            &mut outcome,
-        ) {
-            Ok(response) => return Ok(response.body),
-            Err(error) => error,
+    let by = |end: Instant| deadline.map_or(end, |deadline| end.min(deadline));
+    let mut outcome = Outcome::default();
+    let patience = by(turn_patience(source));
+    in_turn(stopped, patience, &mut outcome, |outcome| {
+        let end = by(Instant::now() + REQUEST_LINK_TIMEOUT);
+        fetch_scoped(source, url, ACCEPT_METAINFO, end, Scope::Link, outcome)
+    })
+    .map(|response| response.body)
+    .map_err(|error| {
+        let Some(status) = outcome.refused else {
+            return error;
         };
-        if let Some(status) = outcome.refused {
-            let error = format!("{} (HTTP {status})", crate::torrent::METADATA_REJECTED);
-            // The job's retries read the status back from it.
-            debug_assert_eq!(crate::torrent::rejected_status(&error), Some(status));
-            return Err(error);
-        }
-        match outcome.turn_in {
-            Some(wait) if !stopped.load(Ordering::Acquire) && Instant::now() + wait < patience => {
-                std::thread::sleep(wait);
-            }
-            _ => return Err(error),
-        }
-    }
+        let error = format!("{} (HTTP {status})", crate::torrent::METADATA_REJECTED);
+        // The job's retries read the status back from it.
+        debug_assert_eq!(crate::torrent::rejected_status(&error), Some(status));
+        error
+    })
 }
 
 const AUTHENTICATION_REJECTED: &str = "Indexer: authentication rejected";
@@ -1241,7 +1280,7 @@ mod tests {
             let (url, heads) = site(vec![answer(status, "", "<html>denied</html>")]);
             let source = tracker(&url, 0);
             let link = format!("{url}/download/7?passkey=fixture-passkey");
-            let error = request_metainfo(&source, &link, &never).unwrap_err();
+            let error = request_metainfo(&source, &link, None, &never).unwrap_err();
             // The status only: neither the link, with its key, nor the body.
             assert_eq!(
                 error,
@@ -1271,7 +1310,8 @@ mod tests {
         let url = format!("http://{}", closed.local_addr().unwrap());
         drop(closed);
         let source = tracker(&url, 0);
-        let error = request_metainfo(&source, &format!("{url}/download/7"), &never).unwrap_err();
+        let error =
+            request_metainfo(&source, &format!("{url}/download/7"), None, &never).unwrap_err();
         assert_eq!(error, NETWORK_FAILED);
         assert_eq!(crate::torrent::rejected_status(&error), None);
         let row = health(&source);
@@ -1286,7 +1326,7 @@ mod tests {
         let source = tracker(&url, 0);
         let link = format!("{url}/download/7");
         let never = AtomicBool::new(false);
-        let error = request_metainfo(&source, &link, &never).unwrap_err();
+        let error = request_metainfo(&source, &link, None, &never).unwrap_err();
         assert_eq!(error, "Indexer: source rate limit reached");
         assert_eq!(crate::torrent::rejected_status(&error), None);
         let wait = cooldown(&source).unwrap();
@@ -1304,7 +1344,7 @@ mod tests {
         assert_eq!(row.get("cooldown_secs").and_then(Value::as_u64), Some(120));
         // Asked again, it is refused at once, without a request.
         let started = Instant::now();
-        let again = request_metainfo(&source, &link, &never).unwrap_err();
+        let again = request_metainfo(&source, &link, None, &never).unwrap_err();
         assert_eq!(again, "Indexer: source rate limit reached");
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(heads.lock().unwrap().len(), 1);
@@ -1321,7 +1361,7 @@ mod tests {
         let paced = tracker(&url, 400);
         let started = Instant::now();
         assert_eq!(
-            request_metainfo(&paced, &link, &never).unwrap(),
+            request_metainfo(&paced, &link, None, &never).unwrap(),
             body.as_bytes()
         );
         // Another request is refused within the minimum interval...
@@ -1333,11 +1373,11 @@ mod tests {
         // ...while a request's link waits for it to pass, unless Mynou stops.
         let stopping = AtomicBool::new(true);
         assert_eq!(
-            request_metainfo(&paced, &link, &stopping).unwrap_err(),
+            request_metainfo(&paced, &link, None, &stopping).unwrap_err(),
             "Indexer: source rate limit reached"
         );
         assert_eq!(
-            request_metainfo(&paced, &link, &never).unwrap(),
+            request_metainfo(&paced, &link, None, &never).unwrap(),
             body.as_bytes()
         );
         assert!(started.elapsed() >= Duration::from_millis(400));
@@ -1353,7 +1393,7 @@ mod tests {
             ("Indexer: source is busy".to_owned(), None)
         );
         std::thread::scope(|scope| {
-            let waiting = scope.spawn(|| request_metainfo(&busy, &link, &never));
+            let waiting = scope.spawn(|| request_metainfo(&busy, &link, None, &never));
             std::thread::sleep(Duration::from_millis(100));
             drop(held);
             assert_eq!(waiting.join().unwrap().unwrap(), body.as_bytes());

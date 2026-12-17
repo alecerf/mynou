@@ -3,7 +3,7 @@
 //! or an API key.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, atomic::AtomicBool};
 use std::time::{Duration, Instant};
 
 use crate::Result;
@@ -2141,10 +2141,17 @@ fn json_release(item: &Value, base: &str, mapping: &Mapping) -> Option<Release> 
 }
 
 pub(crate) fn probe_source(source: &Source, request: &Request, deadline: Instant) -> bool {
-    source_releases(source, request, deadline).is_ok()
+    source_releases(source, request, deadline, None).is_ok()
 }
 
-fn source_releases(source: &Source, request: &Request, deadline: Instant) -> Result<Vec<Release>> {
+/// What `source` offers for `request`. With `patient`, the stop flag, it
+/// waits for its turn at the source instead of passing over a busy one.
+fn source_releases(
+    source: &Source,
+    request: &Request,
+    deadline: Instant,
+    patient: Option<&AtomicBool>,
+) -> Result<Vec<Release>> {
     let mut pairs = vec![("q", request.title.clone())];
     let numbering =
         request
@@ -2237,7 +2244,10 @@ fn source_releases(source: &Source, request: &Request, deadline: Instant) -> Res
     } else {
         crate::indexers::ACCEPT_FEED
     };
-    let response = crate::indexers::fetch(source, &url, accept, deadline)?;
+    let response = match patient {
+        Some(stopped) => crate::indexers::fetch_in_turn(source, &url, accept, deadline, stopped),
+        None => crate::indexers::fetch(source, &url, accept, deadline),
+    }?;
     remaining_search_time(deadline)?;
     let releases = (|| {
         let text = std::str::from_utf8(&response.body).map_err(|_| "Indexer: invalid UTF-8")?;
@@ -2546,6 +2556,24 @@ struct SearchResult {
 }
 
 impl SearchResult {
+    /// The best accepted season packs, best first.
+    fn into_packs(self) -> Vec<SelectedRelease> {
+        let profile = self.profile;
+        self.packs
+            .into_values()
+            .map(|candidate| SelectedRelease {
+                url: candidate.release.url,
+                title: candidate.release.title,
+                profile: profile.clone(),
+                source_id: Some(candidate.source_id),
+                // Pack provenance describes the whole release; it is not copied
+                // into an individual episode's upgrade baseline.
+                size_bytes: candidate.release.size,
+                assessment: candidate.assessment,
+                id: candidate.id,
+            })
+            .collect()
+    }
     fn offer(&mut self, position: Position, candidate: Candidate) {
         self.total = self.total.saturating_add(1);
         if self.pick.as_deref() == Some(candidate.id.as_str()) {
@@ -2763,6 +2791,9 @@ struct SearchChoice<'a> {
     refused: &'a [String],
     /// The search replaces a damaged file.
     replacing: Option<Replacing<'a>>,
+    /// The search waits for its turn at a busy or paced indexer, until this
+    /// stop flag is set.
+    patient: Option<&'a AtomicBool>,
 }
 
 /// What the replacement of a damaged file keeps and avoids.
@@ -2860,7 +2891,7 @@ fn search_candidates_mode(
             continue;
         }
         result.configured += 1;
-        if let Ok(releases) = source_releases(source, request, deadline) {
+        if let Ok(releases) = source_releases(source, request, deadline, choice.patient) {
             used_sources.push(source);
             result.successful += 1;
             // Hash and bound source metadata once, rather than duplicating an
@@ -3136,23 +3167,27 @@ pub(crate) fn search_pack_candidates(
             })
             .collect(),
     );
-    let profile = result.profile;
-    let candidates = result
-        .packs
-        .into_values()
-        .map(|candidate| SelectedRelease {
-            url: candidate.release.url,
-            title: candidate.release.title,
-            profile: profile.clone(),
-            source_id: Some(candidate.source_id),
-            // Pack provenance describes the whole release; it is not copied
-            // into an individual episode's upgrade baseline.
-            size_bytes: candidate.release.size,
-            assessment: candidate.assessment,
-            id: candidate.id,
-        })
-        .collect();
-    Ok((report, candidates, ranking))
+    Ok((report, result.into_packs(), ranking))
+}
+
+/// The packs a request's worker finds for a season, best first, and whether
+/// every indexer answered. It waits for its turn at each of them, until
+/// `stopped`: another search going on does not hide what an indexer has.
+pub(crate) fn search_season_packs(
+    config: &Config,
+    request: &Request,
+    episodes: u32,
+    deadline: Instant,
+    stopped: &AtomicBool,
+) -> Result<(Vec<SelectedRelease>, bool)> {
+    let choice = SearchChoice {
+        patient: Some(stopped),
+        ..SearchChoice::default()
+    };
+    let episodes = Some(Some(episodes));
+    let result = search_candidates_mode(config, request, deadline, episodes, None, 0, choice)?;
+    let complete = result.successful == result.configured;
+    Ok((result.into_packs(), complete))
 }
 
 /// Selects the same accepted, ranked candidate as search and search_report,
@@ -3167,7 +3202,7 @@ pub(crate) fn select_release_refusing(
     request: &Request,
     refused: &[String],
 ) -> Result<SelectedRelease> {
-    select_release_reporting(config, request, refused).0
+    select_release_reporting(config, request, refused, None).0
 }
 
 /// [`select_release_refusing`] with what the search found: how many
@@ -3177,11 +3212,12 @@ pub(crate) fn select_release_reporting(
     config: &Config,
     request: &Request,
     refused: &[String],
+    patient: Option<&AtomicBool>,
 ) -> (
     Result<SelectedRelease>,
     Option<crate::activity::SearchSummary>,
 ) {
-    match search_for(config, request, refused) {
+    match search_for(config, request, refused, patient) {
         Ok(result) => {
             let summary = result.summary();
             (selected_release(result), Some(summary))
@@ -3190,7 +3226,12 @@ pub(crate) fn select_release_reporting(
     }
 }
 
-fn search_for(config: &Config, request: &Request, refused: &[String]) -> Result<SearchResult> {
+fn search_for(
+    config: &Config,
+    request: &Request,
+    refused: &[String],
+    patient: Option<&AtomicBool>,
+) -> Result<SearchResult> {
     let deadline = Instant::now()
         .checked_add(SEARCH_BUDGET)
         .ok_or("Search: invalid search time budget")?;
@@ -3208,6 +3249,7 @@ fn search_for(config: &Config, request: &Request, refused: &[String]) -> Result<
         0,
         SearchChoice {
             refused,
+            patient,
             ..SearchChoice::default()
         },
     )
@@ -4266,19 +4308,19 @@ pub(crate) fn assess_feed_entry(
 }
 
 /// [`assess_feed_entry`] for a season pack: `request` is the series with
-/// the season, whose catalog counts `episodes`, judged with the episode
-/// profile as a pack search judges it.
+/// the season, whose catalog counts `episodes` when that is known, judged
+/// with the episode profile as a pack search judges it.
 pub(crate) fn assess_feed_pack(
     config: &Config,
     request: &Request,
     entry: &FeedEntry,
     source: &Source,
-    episodes: u32,
+    episodes: Option<u32>,
 ) -> Option<WatchCandidate> {
     if request.kind != "series" || request.source_path.is_some() || request.source_url.is_some() {
         return None;
     }
-    watch_candidate(config, request, entry, source, Some(Some(episodes)))
+    watch_candidate(config, request, entry, source, Some(episodes))
 }
 
 fn watch_candidate(

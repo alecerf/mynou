@@ -168,13 +168,29 @@ pub(crate) fn searches_again(job: &Job) -> bool {
 
 /// Takes back the release of a request Mynou searches for, with the file of
 /// the season pack it came from, if any: the next search starts afresh.
-fn forget_release(job: &mut Job) {
+pub(crate) fn forget_release(job: &mut Job) {
     job.release = None;
     job.acquisition_url = None;
     if job.request.source_url.is_none() {
         job.pack_file = None;
         job.pack_origin = None;
     }
+}
+
+/// Whether a worker found that the title of `current` is in the library
+/// already, and gave its file of a season pack back before anything was
+/// downloaded for it.
+fn gave_pack_back(current: &Job, job: &Job) -> bool {
+    let mut free = current.clone();
+    forget_release(&mut free);
+    current.request.source_url.is_none()
+        && current.pack_file.is_some()
+        && current.download_id.is_none()
+        && job.state == "ready"
+        && job.download_id.is_none()
+        && job.imports.is_empty()
+        && (&job.pack_file, &job.pack_origin) == (&free.pack_file, &free.pack_origin)
+        && (&job.acquisition_url, &job.release) == (&free.acquisition_url, &free.release)
 }
 
 /// An episode's file of a season pack: the link of the pack, the file, and
@@ -2943,7 +2959,8 @@ impl Store {
     /// season pack. The request stays the same: who asked for it, where it
     /// goes and the releases it refused. The worker that holds it names its
     /// `lease`; without one the request is queued. `None` when it no longer
-    /// waits, or when another worker holds it.
+    /// waits, when another worker holds it, or when another episode has the
+    /// file.
     pub(crate) fn take_pack_file(
         &mut self,
         id: &str,
@@ -2956,7 +2973,7 @@ impl Store {
         }
         self.mutate(|db| {
             let at = now();
-            let Some(mut job) = db.get(id)?.filter(crate::wanted::awaits_release) else {
+            let Some(mut job) = db.get(id)?.filter(crate::wanted::takes_pack) else {
                 return Ok(None);
             };
             let holder = job.lease_id.as_deref().filter(|_| job.lease_until > at);
@@ -2976,6 +2993,10 @@ impl Store {
             }
             job.last_error = None;
             job.acquisition_url = Some(pack.url);
+            // Another episode may have been given this file by hand.
+            if db.pack_mapping_conflict(&job, &pack.file)? {
+                return Ok(None);
+            }
             job.pack_file = Some(pack.file);
             job.pack_origin = pack.origin;
             job.release = pack.release;
@@ -3195,12 +3216,14 @@ impl Store {
             if job.request.original_language.is_none() {
                 job.request.original_language = current.request.original_language.clone();
             }
+            let gave_back = gave_pack_back(&current, &job);
             if current.key != job.key
                 || !current.request.same_or_learnt(&job.request)
                 || current.created_at != job.created_at
                 || current.upgrade_parent != job.upgrade_parent
-                || current.pack_file != job.pack_file
-                || current.pack_origin != job.pack_origin
+                || (!gave_back
+                    && (&current.pack_file, &current.pack_origin)
+                        != (&job.pack_file, &job.pack_origin))
                 || current.shared_file != job.shared_file
                 || current.shared_upgrade != job.shared_upgrade
                 || current.requester != job.requester
@@ -3231,7 +3254,7 @@ impl Store {
             }
             if (!ready_upgrade && current.monitored != job.monitored)
                 || current.monitor_checked_at != job.monitor_checked_at
-                || (current.release.is_some() && current.release != job.release)
+                || (!gave_back && current.release.is_some() && current.release != job.release)
                 || (current.state == "ready" && current.release != job.release)
             {
                 return Err("library metadata cannot be changed by a worker".to_owned());

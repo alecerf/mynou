@@ -804,17 +804,20 @@ impl Engine {
             } else if eligible {
                 let config = self.configuration_for(job)?;
                 // `Some(None)` searches the episode now, for its season pack.
-                let offer = match self.pack_in_feed(&config, source, job, &fresh)? {
-                    PackInFeed::Search => None,
-                    PackInFeed::Offered => Some(None),
-                    PackInFeed::Episode => best(
+                let own = || {
+                    best(
                         &config,
                         &job.request,
                         &job.rejected_releases,
                         &fresh,
                         source,
                     )
-                    .map(Some),
+                };
+                let offer = match self.pack_in_feed(&config, source, job, &fresh)? {
+                    PackInFeed::Search => None,
+                    PackInFeed::Offered => Some(None),
+                    PackInFeed::Unsearched => own().map(|_| None),
+                    PackInFeed::Episode => own().map(Some),
                 };
                 match offer {
                     Some(candidate) => self.attach_release(
