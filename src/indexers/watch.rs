@@ -813,11 +813,19 @@ impl Engine {
                         source,
                     )
                 };
-                let offer = match self.pack_in_feed(&config, source, job, &fresh)? {
+                let packs = self.pack_in_feed(&config, source, job, &fresh)?;
+                let mut own = own();
+                let found = own.is_some();
+                if !matches!(packs, PackInFeed::Episode)
+                    && let Some(release) = own.take()
+                {
+                    self.set_release_aside(&config, job, release)?;
+                }
+                let offer = match packs {
                     PackInFeed::Search => None,
                     PackInFeed::Offered => Some(None),
-                    PackInFeed::Unsearched => own().map(|_| None),
-                    PackInFeed::Episode => own().map(Some),
+                    PackInFeed::Unsearched => found.then_some(None),
+                    PackInFeed::Episode => own.map(Some),
                 };
                 match offer {
                     Some(candidate) => self.attach_release(

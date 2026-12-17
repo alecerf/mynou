@@ -766,23 +766,26 @@ or in Plex, stays as it is. Without a fitting pack, and for an episode the
 packs lack, the episode is searched on its own. If the pack's link is refused,
 its episodes are free again and look for another release.
 
-"No fitting pack" counts only when every indexer and every `.torrent` link
-answered. Otherwise the season waits a minute and is searched once more; then
-its episodes no longer wait. What a search found serves the whole season for
-half the time set in **Search each title every**, so indexers are not asked
-again for each episode; a retry asks them again after 10 minutes.
+"No fitting pack" counts only when TMDB, every indexer and the link of every
+pack answered. Otherwise the season waits a minute and is searched once more;
+then its episodes no longer wait. What a search found serves the whole season
+for half the time set in **Search each title every**, or 10 minutes when an
+indexer did not answer, so indexers are not asked again for each episode. A
+retry asks them again after 10 minutes.
 
 A pack that shows up in a feed sends the wanted episodes of its season back to
-search at once. So does a release of a single wanted episode of a followed
-series, when no pack was looked for lately. A release you choose by hand is
-always taken as it is. A request an IRC rule serves waits for its announces,
-and one with its own episode numbering never takes a file of a pack, whose
-names follow the catalog's.
+search at once. So does a release of a single wanted episode of a series Mynou
+keeps, when no pack was looked for lately. What the feed offered is taken even
+if the indexer's search does not list it yet.
+
+A release you choose by hand for an episode is always taken as it is. A request
+an IRC rule serves waits for its announces, and one with its own episode
+numbering never takes a file of a pack, whose names follow the catalog's.
 
 **Search a season pack**, on a season of a series page, looks for one at any
 time, also with the setting off, for the episodes that are missing or still
 wanted. The pack must hold the missing ones; a wanted one it lacks goes on
-searching.
+searching, and one Plex has meanwhile is left as it is.
 </details>
 
 <details>

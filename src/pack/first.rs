@@ -12,6 +12,9 @@
 //! "No pack" is believed only when every indexer and every link answered.
 //! Otherwise the season waits a minute and is searched once more before its
 //! episodes are searched on their own.
+//!
+//! What a feed offers meanwhile is set aside, not lost: an indexer's search
+//! may not list yet what its feed just published.
 use super::Unread;
 use super::automatic::{alternate_numbering, map_files, season_request, season_size};
 use super::upgrade::{MAX_INSPECTIONS, Offer};
@@ -21,7 +24,7 @@ use crate::{
     crypto::sha256,
     date,
     engine::{Engine, lock},
-    integrations::{self, FeedEntry},
+    integrations::{self, FeedEntry, SelectedRelease, WatchCandidate},
     json,
     series::Record,
     store::{self, Job, PackFile, RecordedRelease},
@@ -45,7 +48,10 @@ const AGAIN_SECS: u64 = 60;
 const RETRY_SECS: u64 = 600;
 /// The file list of a pack is downloaded again after this long.
 const READ_SECS: u64 = 86_400;
-/// Seasons remembered, the oldest forgotten first.
+/// How long what a feed offered is set aside for the search it started.
+const OFFER_SECS: u64 = 21_600;
+/// Seasons remembered, the oldest forgotten first. As many episodes have a
+/// release of a feed set aside.
 const MAX_SEASONS: usize = 256;
 
 type Key = [u8; 32];
@@ -74,12 +80,22 @@ impl Pack {
 /// The episodes that wait, each with the releases its request refused.
 type Wanted = BTreeMap<u32, Vec<String>>;
 
-/// A pack whose file list was read, by the digest of its link. `None` when
-/// the link is refused or its files are not the season's.
+/// What came of reading the file list of a pack.
+#[derive(Clone)]
+enum List {
+    Fits(Arc<Pack>),
+    /// The link is refused, or its files are not the season's.
+    Unfit,
+    /// Nothing to read yet: each search tries again, and only the first one
+    /// that fails is unsure for it.
+    Failed,
+}
+
+/// The file lists read, by the digest of the pack's link.
 #[derive(Clone)]
 struct Read {
     at: u64,
-    pack: Option<Arc<Pack>>,
+    list: List,
 }
 type Reads = BTreeMap<[u8; 32], Read>;
 
@@ -127,10 +143,23 @@ struct Search {
     found: Found,
 }
 
-/// The last pack search of each season, by series, season and profile. Kept
-/// while the service runs.
+/// A release a feed offered for an episode whose packs come first.
+struct Aside {
+    at: u64,
+    key: Key,
+    release: WatchCandidate,
+}
+
+/// The last pack search of each season, by series, season and profile, and
+/// what feeds offered since. Kept while the service runs.
 #[derive(Default)]
-pub(crate) struct SeasonPacks(BTreeMap<Key, Search>);
+pub(crate) struct SeasonPacks {
+    searches: BTreeMap<Key, Search>,
+    /// The packs feeds offered, oldest first.
+    packs: Vec<(u64, Key, Offer)>,
+    /// The best release feeds offered for each request, by its ID.
+    releases: BTreeMap<String, Aside>,
+}
 
 /// What is known of the packs of an episode's season.
 #[derive(Debug, PartialEq, Eq)]
@@ -149,7 +178,7 @@ impl SeasonPacks {
     /// What a search at most `keep` seconds old says about `episode`, for a
     /// request that passes over the releases `refused`.
     fn recall(&self, key: &Key, episode: u32, refused: &[String], now: u64, keep: u64) -> Known {
-        let Some(search) = self.0.get(key) else {
+        let Some(search) = self.searches.get(key) else {
             return Known::Nothing;
         };
         if search.running {
@@ -175,24 +204,76 @@ impl SeasonPacks {
     }
 
     fn insert(&mut self, key: Key, search: Search) -> Option<Search> {
-        if self.0.len() >= MAX_SEASONS && !self.0.contains_key(&key) {
-            let idle = self.0.iter().filter(|(_, search)| !search.running);
+        if self.searches.len() >= MAX_SEASONS && !self.searches.contains_key(&key) {
+            let idle = self.searches.iter().filter(|(_, search)| !search.running);
             if let Some((&oldest, _)) = idle.min_by_key(|(_, search)| search.at) {
-                self.0.remove(&oldest);
+                self.searches.remove(&oldest);
             }
         }
-        self.0.insert(key, search)
+        self.searches.insert(key, search)
+    }
+
+    /// Sets aside the packs a feed offers for a season.
+    fn offer_packs(&mut self, key: &Key, now: u64, offers: Vec<Offer>) {
+        for offer in offers {
+            self.packs
+                .retain(|(at, _, known)| now.abs_diff(*at) < OFFER_SECS && known.url != offer.url);
+            if self.packs.len() >= MAX_SEASONS {
+                self.packs.remove(0);
+            }
+            self.packs.push((now, *key, offer));
+        }
+    }
+
+    /// The packs feeds offered for a season, the latest first.
+    fn offered(&self, key: &Key, now: u64) -> Vec<Offer> {
+        let packs = self.packs.iter().rev();
+        packs
+            .filter(|(at, known, _)| known == key && now.abs_diff(*at) < OFFER_SECS)
+            .take(MAX_INSPECTIONS)
+            .map(|(_, _, offer)| offer.clone())
+            .collect()
+    }
+
+    /// Sets aside the best release feeds offer for the request `id`.
+    fn offer_release(&mut self, id: &str, aside: Aside) {
+        let now = aside.at;
+        self.releases
+            .retain(|_, known| now.abs_diff(known.at) < OFFER_SECS);
+        if let Some(known) = self.releases.get(id)
+            && known.key == aside.key
+            && !aside.release.beats(&known.release)
+        {
+            return;
+        }
+        if self.releases.len() >= MAX_SEASONS && !self.releases.contains_key(id) {
+            let oldest = self.releases.iter().min_by_key(|(_, known)| known.at);
+            if let Some(oldest) = oldest.map(|(id, _)| id.clone()) {
+                self.releases.remove(&oldest);
+            }
+        }
+        self.releases.insert(id.into(), aside);
+    }
+
+    /// The release set aside for the request `id`, if its series and its
+    /// profile are still the same.
+    fn aside(&self, id: &str, key: &Key, now: u64) -> Option<WatchCandidate> {
+        let aside = self.releases.get(id)?;
+        (aside.key == *key && now.abs_diff(aside.at) < OFFER_SECS).then(|| aside.release.clone())
     }
 
     /// Has a season searched again when its last search is at least `age`
     /// seconds old. The packs read stay known, but not those that did not fit:
     /// their link may be granted now.
     fn forget(&mut self, key: &Key, now: u64, age: u64) {
-        if let Some(search) = self.0.get_mut(key)
+        if let Some(search) = self.searches.get_mut(key)
             && now.abs_diff(search.at) >= age
         {
             search.stale = true;
-            search.found.read.retain(|_, read| read.pack.is_some());
+            search
+                .found
+                .read
+                .retain(|_, read| matches!(read.list, List::Fits(_)));
         }
     }
 }
@@ -209,7 +290,7 @@ impl<'a> Running<'a> {
     /// Nothing is marked when another worker searches the season already.
     fn start(packs: &'a Mutex<SeasonPacks>, key: Key) -> Result<Option<Self>> {
         let mut held = lock(packs)?;
-        if held.0.get(&key).is_some_and(|search| search.running) {
+        if held.searches.get(&key).is_some_and(|search| search.running) {
             return Ok(None);
         }
         let search = Search {
@@ -239,7 +320,9 @@ impl<'a> Running<'a> {
         })
     }
 
-    fn finish(self, mut found: Found) -> Result<()> {
+    /// Keeps the result. Whether a new search is wanted already: a feed
+    /// offered a pack while this one ran.
+    fn finish(self, mut found: Found) -> Result<bool> {
         let at = store::now();
         let repeated = self.previous.as_ref().is_some_and(|search| {
             search.found.end == End::Unsure && !search.stale && at.abs_diff(search.at) < RETRY_SECS
@@ -247,26 +330,30 @@ impl<'a> Running<'a> {
         if found.end == End::Unsure && repeated {
             found.end = End::StillUnsure;
         }
+        let mut held = lock(self.packs)?;
+        let running = held.searches.get(&self.key);
+        let stale = running.is_some_and(|search| search.stale);
         let search = Search {
             at,
             running: false,
-            stale: false,
+            stale,
             found,
         };
-        lock(self.packs)?.insert(self.key, search);
-        Ok(())
+        held.insert(self.key, search);
+        Ok(stale)
     }
 }
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
         if let Ok(mut packs) = self.packs.lock()
-            && packs.0.get(&self.key).is_some_and(|search| search.running)
+            && let Some(search) = packs.searches.get(&self.key)
+            && search.running
         {
-            packs.0.remove(&self.key);
+            packs.searches.remove(&self.key);
             if let Some(mut previous) = self.previous.take() {
                 previous.stale = true;
-                packs.0.insert(self.key, previous);
+                packs.searches.insert(self.key, previous);
             }
         }
     }
@@ -320,6 +407,13 @@ fn key(config: &Config, request: &store::Request) -> Result<Key> {
     Ok(sha256(text.as_bytes()))
 }
 
+/// Whether new releases may still come from this indexer.
+fn acquires(config: &Config, source_id: Option<&str>) -> bool {
+    config.sources.iter().any(|source| {
+        source.options.acquires() && source_id == Some(&*crate::indexers::feed::source_id(source))
+    })
+}
+
 /// The series of an episode request, with its season.
 fn series_request(request: &store::Request) -> store::Request {
     let mut series = request.clone();
@@ -369,6 +463,7 @@ impl Engine {
         };
         let mut known = recall()?;
         let searched = known == Known::Nothing;
+        let mut outdated = false;
         if searched {
             let Some(running) = Running::start(&self.season_packs, key)? else {
                 return Ok(PackFirst::Later(BUSY_SECS));
@@ -392,10 +487,13 @@ impl Engine {
                             job.request.season
                         );
                     }
-                    Found::nothing(End::Unsure)
+                    Found {
+                        read: running.read(),
+                        ..Found::nothing(End::Unsure)
+                    }
                 }
             };
-            running.finish(found)?;
+            outdated = running.finish(found)?;
             known = recall()?;
         }
         // What a search finds goes to every episode that waits, the one that
@@ -404,6 +502,7 @@ impl Engine {
             return Ok(PackFirst::Taken);
         }
         Ok(match known {
+            _ if outdated => PackFirst::Later(BUSY_SECS),
             Known::Running => PackFirst::Later(BUSY_SECS),
             Known::Later(seconds) => PackFirst::Later(seconds),
             _ => PackFirst::Episode { after_packs: true },
@@ -415,7 +514,7 @@ impl Engine {
     fn give_files(&self, config: &Config, job: &mut Job, key: &Key) -> Result<bool> {
         let (record, packs) = {
             let known = lock(&self.season_packs)?;
-            let Some(search) = known.0.get(key).filter(|search| !search.running) else {
+            let Some(search) = known.searches.get(key).filter(|search| !search.running) else {
                 return Ok(false);
             };
             let Some(record) = search.found.record.clone() else {
@@ -593,14 +692,27 @@ impl Engine {
             .collect();
         wanted.insert(job.request.episode, job.rejected_releases.clone());
         let deadline = Instant::now() + SEARCH;
-        let (offers, answered) = integrations::search_season_packs(
+        let aside = lock(&self.season_packs)?.offered(key, store::now());
+        let (offers, answered) = match integrations::search_season_packs(
             config,
             &season_request(&record, number),
             season_size(&record, number),
             deadline,
             &self.stopped,
-        )?;
+        ) {
+            Ok(found) => found,
+            Err(_) if !aside.is_empty() && !self.network_waiting() => (Vec::new(), false),
+            Err(error) => return Err(error),
+        };
         let mut offers: Vec<Offer> = offers.into_iter().map(Offer::from).collect();
+        // What a feed offered and the search does not list yet.
+        for offer in aside {
+            if acquires(config, offer.source_id.as_deref())
+                && offers.iter().all(|known| known.url != offer.url)
+            {
+                offers.push(offer);
+            }
+        }
         offers.retain(|offer| {
             wanted
                 .values()
@@ -616,44 +728,47 @@ impl Engine {
                 return Err("Pack search stopped".into());
             }
             let link = sha256(offer.url.as_bytes());
-            let known = match read.get(&link) {
-                Some(known) => known.clone(),
-                None if inspected == MAX_INSPECTIONS => break,
-                None if Instant::now() >= deadline => {
+            let earlier = read.get(&link);
+            let known = match earlier {
+                Some(known) if !matches!(known.list, List::Failed) => known.clone(),
+                _ if inspected == MAX_INSPECTIONS => break,
+                _ if Instant::now() >= deadline => {
                     found.end = End::Unsure;
                     break;
                 }
-                None => {
+                _ => {
                     inspected += 1;
                     let title = offer.title.clone();
-                    let pack = match self.read_pack(config, &record, number, offer, deadline) {
-                        Ok(pack) => Some(Arc::new(pack)),
+                    let list = match self.read_pack(config, &record, number, offer, deadline) {
+                        Ok(pack) => List::Fits(Arc::new(pack)),
                         Err(Unread { error, again }) => {
                             crate::debug!("Season pack {title} is not used: {error}");
                             // A pack no network could read says nothing of the season.
                             if again && self.network_waiting() {
                                 return Err(error);
                             }
-                            if again {
+                            // One that failed before may never be there.
+                            if again && earlier.is_none() {
                                 found.end = End::Unsure;
-                                continue;
                             }
-                            None
+                            if again { List::Failed } else { List::Unfit }
                         }
                     };
                     Read {
                         at: store::now(),
-                        pack,
+                        list,
                     }
                 }
             };
-            found.packs.extend(known.pack.clone());
+            let pack = match &known.list {
+                List::Fits(pack) => Some(pack.clone()),
+                List::Unfit | List::Failed => None,
+            };
             found.read.insert(link, known);
-            if found
-                .packs
-                .last()
-                .is_some_and(|pack| pack.served(&wanted) == wanted.len())
-            {
+            let Some(pack) = pack else { continue };
+            let served = pack.served(&wanted);
+            found.packs.push(pack);
+            if served == wanted.len() {
                 found.end = End::Enough;
                 break;
             }
@@ -768,6 +883,44 @@ impl Engine {
         Ok(())
     }
 
+    /// Sets aside the release a feed offers for `job` while the packs of its
+    /// season come first: a search may not list it yet.
+    pub(crate) fn set_release_aside(
+        &self,
+        config: &Config,
+        job: &Job,
+        release: WatchCandidate,
+    ) -> Result<()> {
+        let at = store::now();
+        let key = key(config, &job.request)?;
+        lock(&self.season_packs)?.offer_release(&job.id, Aside { at, key, release });
+        Ok(())
+    }
+
+    /// The release set aside for `job`, whose own search `found` a release or
+    /// none: it is taken when it is better.
+    pub(crate) fn release_aside(
+        &self,
+        config: &Config,
+        job: &Job,
+        found: Option<&SelectedRelease>,
+    ) -> Result<Option<WatchCandidate>> {
+        if !config.series_packs_enabled || job.request.kind != "episode" {
+            return Ok(None);
+        }
+        let key = key(config, &job.request)?;
+        let aside = lock(&self.season_packs)?.aside(&job.id, &key, store::now());
+        let profile = config.selection.profile("episode")?.1;
+        Ok(aside.filter(|aside| {
+            acquires(config, aside.source_id.as_deref())
+                && !integrations::refused(&job.rejected_releases, &aside.title)
+                && found.is_none_or(|found| {
+                    let (new, old) = (&aside.assessment, &found.assessment);
+                    profile.is_upgrade(new, old, &aside.title, &found.title)
+                })
+        }))
+    }
+
     /// What the new `entries` of a feed mean for `job`, an episode that
     /// waits for a release. Asks nothing of the network.
     pub(crate) fn pack_in_feed(
@@ -794,22 +947,31 @@ impl Engine {
         if self.left_to_irc(job)? {
             return Ok(PackInFeed::Episode);
         }
-        // Its own search is about to come, and tries packs first.
+        let offers: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                super::season_title_matches(&request, &entry.release.title)
+                    && !integrations::refused(&job.rejected_releases, &entry.release.title)
+            })
+            .filter_map(|entry| {
+                integrations::assess_feed_pack(config, &request, entry, source, episodes)
+            })
+            .map(Offer::from)
+            .collect();
         let now = store::now();
+        let key = key(config, &job.request)?;
+        let mut packs = lock(&self.season_packs)?;
+        let offered = !offers.is_empty();
+        if offered {
+            // The last search of the season did not know this pack.
+            packs.offer_packs(&key, now, offers);
+            packs.forget(&key, now, 0);
+        }
+        // Its own search is about to come, and tries packs first.
         if job.state == "queued" && job.next_attempt_at <= now.saturating_add(AGAIN_SECS) {
             return Ok(PackInFeed::Search);
         }
-        let offered = entries.iter().any(|entry| {
-            super::season_title_matches(&request, &entry.release.title)
-                && !integrations::refused(&job.rejected_releases, &entry.release.title)
-                && integrations::assess_feed_pack(config, &request, entry, source, episodes)
-                    .is_some()
-        });
-        let key = key(config, &job.request)?;
-        let mut packs = lock(&self.season_packs)?;
         if offered {
-            // The last search of the season did not know this pack.
-            packs.forget(&key, now, 0);
             return Ok(PackInFeed::Offered);
         }
         // A season only the catalog can tell of may well be airing: what a
@@ -904,7 +1066,7 @@ mod tests {
         let unsure = || {
             let running = Running::start(&packs, SEASON).unwrap().unwrap();
             running.finish(Found::nothing(End::Unsure)).unwrap();
-            lock(&packs).unwrap().0[&SEASON].found.end
+            lock(&packs).unwrap().searches[&SEASON].found.end
         };
         assert!(unsure() == End::Unsure);
         assert!(unsure() == End::StillUnsure);
@@ -930,13 +1092,19 @@ mod tests {
         held().forget(&SEASON, u64::MAX, 0);
         assert!(Running::start(&packs, SEASON).unwrap().is_none());
         drop(running);
-        assert!(held().0.is_empty());
+        assert!(held().searches.is_empty());
 
         // The file lists it read stay known for a day, unlike its answer.
         let mut found = Found::nothing(End::Complete);
         let now = store::now();
         for (link, at) in [(1, now), (2, now - READ_SECS)] {
-            found.read.insert([link; 32], Read { at, pack: None });
+            found.read.insert(
+                [link; 32],
+                Read {
+                    at,
+                    list: List::Unfit,
+                },
+            );
         }
         let running = Running::start(&packs, SEASON).unwrap().unwrap();
         running.finish(found).unwrap();
@@ -955,6 +1123,41 @@ mod tests {
     }
 
     #[test]
+    fn a_pack_offered_while_its_season_is_searched_wants_a_new_search() {
+        let packs = Mutex::new(SeasonPacks::default());
+        let held = || lock(&packs).unwrap();
+        let now = store::now();
+        let running = Running::start(&packs, SEASON).unwrap().unwrap();
+        held().forget(&SEASON, now, 0);
+        assert!(running.finish(Found::nothing(End::Complete)).unwrap());
+        assert_eq!(recall(&held(), 1, &[], now), Known::Nothing);
+        let running = Running::start(&packs, SEASON).unwrap().unwrap();
+        assert!(!running.finish(Found::nothing(End::Complete)).unwrap());
+        assert_eq!(recall(&held(), 1, &[], now), Known::Missing);
+    }
+
+    #[test]
+    fn the_packs_feeds_offer_are_set_aside_for_their_season_and_bounded() {
+        let mut packs = SeasonPacks::default();
+        let offer = |title: &str| pack(title, &[1]).offer.clone();
+        let titles = |packs: &SeasonPacks, key: &Key, now| -> Vec<String> {
+            let offers = packs.offered(key, now).into_iter();
+            offers.map(|offer| offer.title).collect()
+        };
+        packs.offer_packs(&SEASON, 100, vec![offer("A"), offer("B")]);
+        packs.offer_packs(&SEASON, 200, vec![offer("A")]);
+        packs.offer_packs(&[2; 32], 200, vec![offer("C")]);
+        assert_eq!(titles(&packs, &SEASON, 200), ["A", "B"]);
+        assert_eq!(titles(&packs, &SEASON, 100 + OFFER_SECS), ["A"]);
+        for n in 0..MAX_SEASONS {
+            packs.offer_packs(&[3; 32], 300, vec![offer(&n.to_string())]);
+        }
+        assert_eq!(packs.packs.len(), MAX_SEASONS);
+        assert_eq!(titles(&packs, &[3; 32], 300).len(), MAX_INSPECTIONS);
+        assert!(titles(&packs, &SEASON, 300).is_empty());
+    }
+
+    #[test]
     fn remembered_seasons_are_bounded_and_a_running_search_is_never_dropped() {
         let mut packs = SeasonPacks::default();
         let key = |n: usize| {
@@ -968,10 +1171,10 @@ mod tests {
         for n in 1..=MAX_SEASONS {
             packs.insert(key(n), search(n as u64, End::Complete, &[]));
         }
-        assert_eq!(packs.0.len(), MAX_SEASONS);
-        assert!(packs.0.contains_key(&key(0)));
-        assert!(!packs.0.contains_key(&key(1)));
-        assert!(packs.0.contains_key(&key(MAX_SEASONS)));
+        assert_eq!(packs.searches.len(), MAX_SEASONS);
+        assert!(packs.searches.contains_key(&key(0)));
+        assert!(!packs.searches.contains_key(&key(1)));
+        assert!(packs.searches.contains_key(&key(MAX_SEASONS)));
     }
 
     #[test]

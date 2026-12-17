@@ -19,7 +19,7 @@ use std::{
     io::{Read, Write},
     net::TcpListener,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex, atomic::Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -1103,4 +1103,123 @@ fn two_seasons_searched_at_once_both_take_their_pack() {
     let found = jobs(&engine);
     assert_eq!(found.len(), 4);
     assert!(found.iter().all(|job| job.pack_file.is_some()));
+}
+
+/// An indexer whose search and feed list different releases, as right after a
+/// publication.
+#[derive(Clone, Default)]
+struct Lists {
+    search: Arc<Mutex<Vec<Value>>>,
+    feed: Arc<Mutex<Vec<Value>>>,
+}
+impl Lists {
+    fn watched(&self, stage: &Stage) -> Config {
+        let lists = self.clone();
+        let url = serve(Duration::ZERO, move |path, _| {
+            let searched = path.contains("q=");
+            let list = if searched { &lists.search } else { &lists.feed };
+            let offers = list.lock().unwrap().clone();
+            (200, json::stringify(&Value::Array(offers)).into_bytes())
+        });
+        let mut cfg = stage.settings("engine");
+        cfg.sources[0].url = format!("{url}/indexer");
+        cfg.sources[0].options.watch.enabled = true;
+        cfg
+    }
+}
+
+#[test]
+fn what_a_feed_offers_is_not_lost_when_the_search_does_not_list_it_yet() {
+    // Whether the episode is queued or wanted, and a release of its own or a
+    // pack of its season.
+    for (queued, offered) in [(true, 1), (false, 1), (true, 2), (false, 2)] {
+        let stage = Stage::open(2, 0);
+        let lists = Lists::default();
+        let cfg = lists.watched(&stage);
+        let engine = Engine::open(cfg.clone()).unwrap();
+        engine.feeds_poll(None, true).unwrap();
+        engine.track_series(&request(), false, false).unwrap();
+        if !queued {
+            run_queued(&engine);
+        }
+        // Nothing is known of the season's packs after a restart.
+        drop(engine);
+        let engine = Engine::open(cfg).unwrap();
+        let link = stage.pack("media", &[1, 2]);
+        let (title, taken_by) = match offered {
+            1 => (own(1), 1),
+            _ => (PACK.to_owned(), 2),
+        };
+        *lists.feed.lock().unwrap() = vec![release(&title, &link, 5)];
+        engine.feeds_poll(None, true).unwrap();
+        run_queued(&engine);
+        let found = jobs(&engine);
+        for job in &found[..taken_by] {
+            assert_eq!(taken(job).0, Some(title.as_str()), "{queued} {offered}");
+        }
+        assert!(found[taken_by..].iter().all(|job| job.state == "wanted"));
+    }
+}
+
+#[test]
+fn a_pack_offered_while_its_season_is_searched_is_not_missed() {
+    let stage = Stage::open(2, 0);
+    let lists = Lists::default();
+    let cfg = lists.watched(&stage);
+    let engine = Engine::open(cfg.clone()).unwrap();
+    engine.feeds_poll(None, true).unwrap();
+    engine.track_series(&request(), false, false).unwrap();
+    run_queued(&engine);
+    drop(engine);
+    let engine = Engine::open(cfg).unwrap();
+    // A worker reads a pack that does not fit.
+    let wrong = stage.pack("wrong", &[7]);
+    let wrong = release("Fixture.Series.S01.V2.1080p.WEB-DL", &wrong, 900);
+    let lone = release(&own(2), &stage.pack("lone", &[2]), 1);
+    *lists.search.lock().unwrap() = vec![wrong, lone];
+    stage.provider.blocked.store(true, Ordering::SeqCst);
+    engine.retry(&jobs(&engine)[0].id).unwrap();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| engine.tick().unwrap());
+        stage.provider.wait_metadata();
+        let good = release(PACK, &stage.pack("good", &[1, 2]), 500);
+        lists.search.lock().unwrap().push(good.clone());
+        *lists.feed.lock().unwrap() = vec![good];
+        engine.feeds_poll(None, true).unwrap();
+        stage.provider.blocked.store(false, Ordering::SeqCst);
+        worker.join().unwrap();
+    });
+    for job in jobs(&engine) {
+        if taken(&job).0.is_none() {
+            due(&engine, &job.id);
+        }
+    }
+    run_queued(&engine);
+    assert!(jobs(&engine).iter().all(|job| taken(job).0 == Some(PACK)));
+}
+
+#[test]
+fn a_pack_that_cannot_be_read_yet_is_tried_again_and_delays_the_season_once() {
+    let stage = Stage::open(1, 1);
+    stage.season(2, 0);
+    let page = b"<html>log in</html>".to_vec();
+    let link = stage.provider.metadata_url("full", page);
+    stage.provider.releases(vec![release(PACK, &link, 9)]);
+    let mut cfg = stage.settings("engine");
+    cfg.wanted.interval_secs = 2;
+    let engine = Engine::open(cfg).unwrap();
+    let id = engine.submit(single(1)).unwrap().remove(0).id;
+    // Unsure at first, then the episode is searched on its own.
+    for state in ["queued", "wanted", "wanted"] {
+        due(&engine, &id);
+        assert!(engine.tick().unwrap());
+        assert_eq!(job(&engine, &id).state, state);
+        thread::sleep(Duration::from_millis(1_100));
+    }
+    assert_eq!(stage.calls("/metadata-full"), 3);
+    let torrent = fs::read(&stage.torrent("media", &[1, 2]).path).unwrap();
+    stage.provider.response("/metadata-full", 200, torrent);
+    due(&engine, &id);
+    assert!(engine.tick().unwrap());
+    assert_eq!(taken(&job(&engine, &id)).0, Some(PACK));
 }
